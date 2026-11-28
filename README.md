@@ -50,14 +50,12 @@ Developing better electrolytes for aqueous zinc-ion batteries—to suppress hydr
 This project was built as an attempt to develop a functional software foundation for an **Autonomous Self-Driving Laboratory (SDL)** supporting accelerated materials discovery. In a fully autonomous laboratory, the entire research cycle can operate as a continuous closed loop:
 
 ```mermaid
-flowchart LR
+flowchart TD
     A["<b>1. Automated Literature Review</b><br>Build a structured knowledge base of additives & mechanisms"] --> B
-    B["<b>2. Data-Driven Experimental Planning (DoE)</b><br>Select concentration ranges & calculate exact pipetting volumes"]
-    B --> C
-    C["<b>3. Automated Robotic Execution & Electrochemical Testing</b><br>Direct liquid handlers (Opentrons OT-2) & battery cyclers"]
-    C --> D
+    B["<b>2. Data-Driven Experimental Planning (DoE)</b><br>Select concentration ranges & calculate exact pipetting volumes"] --> C
+    C["<b>3. Automated Robotic Execution & Electrochemical Testing</b><br>Direct liquid handlers (Opentrons OT-2) & battery cyclers"] --> D
     D["<b>4. Automated Data Analysis & Multi-Objective Optimization</b><br>Extract cycling metrics & feed new knowledge back to Step 2"]
-    
+
     %% The feedback loop back to Step 2
     D --"New Knowledge"--> B
 ```
