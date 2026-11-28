@@ -1,3 +1,9 @@
+<p align="center">
+  🌐 <strong>English</strong> &nbsp;|&nbsp;
+  <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp;
+  <a href="README.fr.md">Français</a>
+</p>
+
 # Autonomous Materials Acceleration Platform (MAP) for Aqueous Zinc-Ion Batteries
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
