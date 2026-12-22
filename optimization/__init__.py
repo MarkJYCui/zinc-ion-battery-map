@@ -6,18 +6,23 @@ Exports:
     - ConcentrationAnchorEngine: Dynamically shifts concentration anchors across electrolyte chemistries.
     - CANONICAL_ELECTROLYTE_PROFILES: Standard operating parameters for all 6 major aqueous ZIB salts.
     - ELECTROLYTE_SCALING_RULES: Mechanistic scaling coefficients and rationales.
-    - DoEEngine: Multi-factor sampling engine supporting LHS and CCD.
+    - parse_salt_string: Electrolyte salt & molarity parser.
+    - resolve_concentration_to_mM: MW-aware concentration unit resolver.
+    - DoEEngine: Multi-factor sampling engine supporting LHS, Sobol QMC, and inscribed CCD.
     - RoboticDispenserEngine: Generates physical pipetting schedules for robotic liquid handlers.
+    - normalize_rack_format: Canonical labware format normalizer.
     - run_planner: Main orchestrator execution entry point.
 """
 
 from .concentration_anchor import (
-    ConcentrationAnchorEngine,
     CANONICAL_ELECTROLYTE_PROFILES,
+    ConcentrationAnchorEngine,
     ELECTROLYTE_SCALING_RULES,
+    parse_salt_string,
+    resolve_concentration_to_mM,
 )
+from .dispenser import RoboticDispenserEngine, normalize_rack_format
 from .doe_engine import DoEEngine
-from .dispenser import RoboticDispenserEngine
 
 
 def __getattr__(name: str):
@@ -31,8 +36,10 @@ __all__ = [
     "ConcentrationAnchorEngine",
     "CANONICAL_ELECTROLYTE_PROFILES",
     "ELECTROLYTE_SCALING_RULES",
+    "parse_salt_string",
+    "resolve_concentration_to_mM",
     "DoEEngine",
     "RoboticDispenserEngine",
+    "normalize_rack_format",
     "run_planner",
 ]
-

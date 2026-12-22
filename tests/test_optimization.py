@@ -13,12 +13,16 @@ Tests cover:
 """
 
 import json
+import math
+import warnings
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
 from models import (
     ConcentrationAnchor,
     DoEParameter,
+    FormulationConstraints,
     FormulationPoint,
     DoEPlan,
     RoboticVial,
@@ -31,23 +35,19 @@ from models import (
     PaperMetadata,
     FormulatedCellResult,
 )
+import optimization.concentration_anchor as anchor_mod
 from optimization.concentration_anchor import (
     ConcentrationAnchorEngine,
     CANONICAL_ELECTROLYTE_PROFILES,
     ELECTROLYTE_SCALING_RULES,
-)
-from unittest.mock import patch, MagicMock
-from optimization.doe_engine import DoEEngine
-from optimization.dispenser import RoboticDispenserEngine
-from optimization.planner_cli import run_planner, parse_args
-from optimization.concentration_anchor import (
-    fetch_pubchem_data,
-    get_solubility,
-    calculate_target_concentration,
-    scale_additive,
     DEMAND_RATIOS,
+    parse_salt_string,
 )
+from optimization.doe_engine import DoEEngine
+from optimization.dispenser import RoboticDispenserEngine, normalize_rack_format
+from optimization.planner_cli import run_planner, parse_args
 from core.exceptions import OversaturatedFormulationWarning
+from core.formulation_utils import is_point_feasible
 
 
 
@@ -160,7 +160,8 @@ def test_canonical_electrolyte_profiles():
     assert profiles["ZnCl2"]["molarity_range"] == [2.0, 10.0]
     assert "Zn(CH3COO)2" in profiles
     assert profiles["Zn(CH3COO)2"]["default_molarity"] == 1.0
-    assert profiles["Zn(CH3COO)2"]["molarity_range"] == [0.5, 2.5]
+    assert profiles["Zn(CH3COO)2"]["molarity_range"] == [0.5, 1.8]
+    assert profiles["Zn(CH3COO)2"]["molarity_range"][1] < profiles["Zn(CH3COO)2"]["default_stock_molarity"]
 
 
 def test_polyol_scaling_znso4_to_znotf2():
@@ -757,10 +758,19 @@ def test_robotic_dispenser_deck_capacity_and_negative_water_alerts():
             salt_stock_conc_M=0.5,
         )
     assert len(warn_record) > 0
-    assert any("Clamping diluent volume to 0.0" in str(w.message) for w in warn_record)
+    assert any("Marking vial" in str(w.message) and "infeasible" in str(w.message) for w in warn_record)
     assert any("Stock feasibility alert" in w for w in sched_bad_stock.warnings)
     assert any("Negative water balance alert" in w for w in sched_bad_stock.warnings)
-    assert all(v.water_uL >= 0.0 for v in sched_bad_stock.vials)
+    # Infeasible vials are flagged is_feasible=False with 0.0 uL dispense volumes (zero overflow!)
+    assert any(not v.is_feasible for v in sched_bad_stock.vials)
+    for v in sched_bad_stock.vials:
+        assert v.water_uL >= 0.0
+        if not v.is_feasible:
+            assert v.additive_stock_uL == 0.0
+            assert v.salt_stock_uL == 0.0
+            assert v.water_uL == 0.0
+        else:
+            assert (v.additive_stock_uL + v.salt_stock_uL + v.water_uL) == pytest.approx(v.target_volume_uL, abs=0.01)
 
 
 
@@ -1281,7 +1291,9 @@ def test_adaptive_doe_delaney_esol_ceiling_guardrail():
     assert concs[1] == 22.0  # Capped at ceiling rather than 25.0 mM!
 
     assert adaptive_plan.metadata["is_capped_by_solubility"] is True
-    assert anchor.is_capped_by_solubility is True
+    assert adaptive_plan.anchor.is_capped_by_solubility is True
+    # Caller's original anchor object is NOT mutated in place
+    assert anchor.is_capped_by_solubility is False
 
     warnings = adaptive_plan.metadata["warnings"]
     assert any("Delaney ESOL" in w and "capped at ceiling" in w for w in warnings)
@@ -1361,10 +1373,11 @@ def test_robotic_dispenser_vial_offset_and_continuity():
     sched_round0 = dispenser.generate_schedule(plan=plan_round0)
     assert len(sched_round0.vials) == 3
     assert [v.vial_id for v in sched_round0.vials] == ["A1", "A2", "A3"]
-    assert [f.coordinate for f in plan_round0.formulations] == ["A1", "A2", "A3"]
+    assert [v.sample_id for v in sched_round0.vials] == ["S01", "S02", "S03"]
+    # generate_schedule MUST NOT mutate plan.formulations in place
+    assert all(f.coordinate is None for f in plan_round0.formulations)
 
     # Round 1 schedule passing existing vials
-    plan_round1 = FormulationPoint(sample_id="S04", additive_conc_mM=15.0, salt_conc_M=1.0, point_type="adaptive")
     plan1 = DoEPlan(
         plan_id="DOE_ADAPTIVE_R1",
         additive_name="D-Sorbitol",
@@ -1375,8 +1388,8 @@ def test_robotic_dispenser_vial_offset_and_continuity():
         anchor=anchor,
         parameters=plan_round0.parameters,
         formulations=[
-            FormulationPoint(sample_id="S04", additive_conc_mM=15.0, salt_conc_M=1.0, point_type="adaptive_interpolation"),
-            FormulationPoint(sample_id="S05", additive_conc_mM=25.0, salt_conc_M=1.0, point_type="adaptive_exploitation"),
+            FormulationPoint(sample_id="S04", additive_conc_mM=15.0, salt_conc_M=1.0, temperature_C=30.0, point_type="adaptive_interpolation"),
+            FormulationPoint(sample_id="S05", additive_conc_mM=25.0, salt_conc_M=1.0, temperature_C=35.0, point_type="adaptive_exploitation"),
         ],
         electrolyte_adjustment_rationale="Adaptive round 1",
         iteration_round=1,
@@ -1384,7 +1397,9 @@ def test_robotic_dispenser_vial_offset_and_continuity():
     sched_round1 = dispenser.generate_schedule(plan=plan1, existing_vials=sched_round0.vials)
     assert len(sched_round1.vials) == 2
     assert [v.vial_id for v in sched_round1.vials] == ["A4", "A5"]
-    assert [f.coordinate for f in plan1.formulations] == ["A4", "A5"]
+    assert [v.sample_id for v in sched_round1.vials] == ["S04", "S05"]
+    assert [v.temperature_C for v in sched_round1.vials] == [30.0, 35.0]
+    assert all(f.coordinate is None for f in plan1.formulations)
     assert sched_round1.iteration_round == 1
 
     # Deck capacity overflow detection
@@ -1403,91 +1418,535 @@ def test_robotic_dispenser_vial_offset_and_continuity():
         )
 
 
-def test_fetch_pubchem_data_caching():
-    """Verify that fetch_pubchem_data caches results with LRU cache."""
-    fetch_pubchem_data.cache_clear()
-    with patch("requests.get") as mock_get:
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"Record": {"RecordNumber": 5780}}
-        mock_get.return_value = mock_response
+# ==============================================================================
+# Stage 3 T7 / A2-10 Phase 2 Physical & Mathematical Invariant Tests
+# ==============================================================================
 
-        res1 = fetch_pubchem_data("D-Sorbitol")
-        res2 = fetch_pubchem_data("D-Sorbitol")
-
-        assert res1 == {"Record": {"RecordNumber": 5780}}
-        assert res2 == res1
-        # Due to @lru_cache, requests.get is called only once
-        assert mock_get.call_count == 1
+def test_dead_concentration_anchor_helpers_removed():
+    """Verify A2-09 dead/broken PubChem & scaling helpers were removed cleanly."""
+    for dead_name in ("fetch_pubchem_data", "get_solubility", "calculate_target_concentration", "scale_additive"):
+        assert not hasattr(anchor_mod, dead_name)
+        assert not hasattr(ConcentrationAnchorEngine, dead_name)
+    assert not hasattr(RoboticDispenserEngine, "_assign_coordinates")
 
 
-def test_fetch_pubchem_data_exponential_backoff_retry():
-    """Verify that HTTP 429 triggers exponential backoff and retries."""
-    fetch_pubchem_data.cache_clear()
-    with patch("requests.get") as mock_get, patch("time.sleep") as mock_sleep:
-        resp_429 = MagicMock()
-        resp_429.status_code = 429
-
-        resp_200 = MagicMock()
-        resp_200.status_code = 200
-        resp_200.json.return_value = {"success": True}
-
-        # First two calls return 429, third returns 200
-        mock_get.side_effect = [resp_429, resp_429, resp_200]
-
-        res = fetch_pubchem_data("Thiourea")
-        assert res == {"success": True}
-        assert mock_get.call_count == 3
-        # Backoff delays: 1.0 * (2^0) = 1.0, 1.0 * (2^1) = 2.0
-        assert mock_sleep.call_count == 2
-        mock_sleep.assert_any_call(1.0)
-        mock_sleep.assert_any_call(2.0)
+def test_parse_salt_string_synonyms_molality_and_precedence():
+    """Verify A2-08 salt aliases, earliest-match precedence, and case-sensitive M vs molal m."""
+    assert parse_salt_string("1 M Zn(CF3SO3)2") == ("Zn(OTf)2", 1.0)
+    assert parse_salt_string("Zinc Bis(trifluoromethanesulfonyl)imide (WiSE)") == ("Zn(TFSI)2", 4.0)
+    assert parse_salt_string("1.5 M Zn(Ac)2") == ("Zn(CH3COO)2", 1.5)
+    assert parse_salt_string("1.2 M Zn(CH3CO2)2") == ("Zn(CH3COO)2", 1.2)
+    assert parse_salt_string("2 M Zn(OTf)2 vs ZnSO4") == ("Zn(OTf)2", 2.0)
+    # Molality 'm' must NOT be misparsed as molarity 'M'
+    assert parse_salt_string("30 m ZnCl2") == ("ZnCl2", 5.0)
+    assert parse_salt_string("20 m LiTFSI + 1 m Zn(TFSI)2") == ("Zn(TFSI)2", 4.0)
+    # Mixed molar string picks the Zn salt clause's molarity
+    assert parse_salt_string("20 M LiTFSI + 1 M Zn(TFSI)2") == ("Zn(TFSI)2", 1.0)
 
 
-def test_fetch_pubchem_data_persistent_failure_raises():
-    """Verify that persistent 429/503 raises ConnectionError after max_retries."""
-    fetch_pubchem_data.cache_clear()
-    with patch("requests.get") as mock_get, patch("time.sleep"):
-        resp_503 = MagicMock()
-        resp_503.status_code = 503
-        mock_get.return_value = resp_503
+def test_anchor_unconvertible_units_zero_width_esol_and_ionic_disclosure():
+    """Verify A2-06 and A2-08 ConcentrationAnchorEngine invariants."""
+    engine = ConcentrationAnchorEngine()
 
-        with pytest.raises(ConnectionError) as exc_info:
-            fetch_pubchem_data("UnreachableAdditive")
-
-        assert "persistent after 4 retries" in str(exc_info.value)
-        assert mock_get.call_count == 4
-
-
-def test_relative_cross_salt_scaling_logic():
-    """Verify relative cross-salt demand ratio scaling calculation."""
-    # ZnCl2 (1.2) -> Zn(TFSI)2 (0.6): relative_ratio = 0.6 / 1.2 = 0.5
-    conc_scaled = calculate_target_concentration(
-        parent_concentration=15.0,
-        parent_salt="ZnCl2",
-        target_salt="Zn(TFSI)2",
-        functional_group_multiplier=1.0,
+    # 1. Unconvertible wt% / vol% / mg/mL without MW are NEVER silently relabeled as 'mM'
+    add_wt = ExtractedAdditive(
+        name="Glucose",
+        smiles="OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+        optimal_concentration=Concentration(value=2.0, unit="wt%", raw_text="2.0 wt%"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
     )
-    assert conc_scaled == 7.5
+    anchor_wt = engine.anchor_from_extracted_additive(add_wt, target_electrolyte="2 M ZnSO4")
+    assert anchor_wt.published_unit == "wt%"
+    assert anchor_wt.published_concentration == pytest.approx(2.0)
+    assert anchor_wt.unit_conversion_warning is not None
+    assert "wt%" in anchor_wt.unit_conversion_warning
+    assert "wt%" in anchor_wt.electrolyte_adjustment_rationale
+    assert anchor_wt.is_baseline_unspecified is True
+    # Uses fallback baseline (10.0 mM) instead of falsely treating 2.0 wt% as 2.0 mM
+    assert anchor_wt.shifted_anchor_conc == pytest.approx(10.0)
 
-    # ZnSO4 (1.0) -> Zn(OTf)2 (0.7): relative_ratio = 0.7 / 1.0 = 0.7
-    conc_otf = scale_additive(
-        parent_concentration=20.0,
-        parent_salt="ZnSO4",
-        target_salt="Zn(OTf)2",
-        functional_group_multiplier=1.0,
+    # 2. Post-capped min_conc prevents zero-width collapse (min_conc == max_conc)
+    anchor_capped = engine.calculate_anchor(
+        additive_name="SparinglySoluble",
+        published_conc_mM=100.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnSO4",
+        esol_logs_override=-1.60206,  # sat ~ 25.0 mM, 80% ceiling ~ 20.0 mM
     )
-    assert conc_otf == 14.0
+    assert anchor_capped.is_capped_by_solubility is True
+    assert anchor_capped.max_conc == pytest.approx(20.0, abs=0.05)
+    assert anchor_capped.shifted_anchor_conc == pytest.approx(20.0, abs=0.05)
+    assert anchor_capped.min_conc < anchor_capped.max_conc
+    assert anchor_capped.min_conc == pytest.approx(0.2 * anchor_capped.shifted_anchor_conc, abs=0.01)
 
-    # With functional group multiplier (e.g., 1.2)
-    conc_mult = calculate_target_concentration(
-        parent_concentration=10.0,
-        parent_salt="ZnCl2",
-        target_salt="Zn(TFSI)2",
-        functional_group_multiplier=1.2,
+    # 3. esol_logs_override works whenever mol is None (including empty or unparseable SMILES)
+    anchor_empty_smi = engine.calculate_anchor(
+        additive_name="NoSmilesOverride",
+        published_conc_mM=10.0,
+        smiles="",
+        esol_logs_override=-3.0,  # sat = 1.0 mM, ceil = 0.8 mM
     )
-    # 10.0 * 0.5 * 1.2 = 6.0
-    assert conc_mult == 6.0
+    assert anchor_empty_smi.solubility_ceiling_mM == pytest.approx(0.8, abs=0.01)
+    assert anchor_empty_smi.is_capped_by_solubility is True
+
+    # 4. Ionic salt ESOL inapplicability is explicitly disclosed in rationale
+    anchor_quat = engine.calculate_anchor(
+        additive_name="TMABr",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="4 M Zn(TFSI)2",
+        smiles="C[N+](C)(C)C.[Br-]",
+    )
+    assert anchor_quat.solubility_ceiling_mM is None
+    assert "not applicable" in anchor_quat.electrolyte_adjustment_rationale.lower()
+
+    # 5. Same-salt molarity shift emits dedicated rationale (NOT 'Cross-salt transition from ZnCl2 to ZnCl2')
+    anchor_shift = engine.calculate_anchor(
+        additive_name="Thiourea",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnCl2",
+        target_electrolyte="5 M ZnCl2",
+        smiles="NC(=S)N",
+    )
+    assert anchor_shift.scaling_factor == 1.0
+    assert "same-salt molarity shift" in anchor_shift.electrolyte_adjustment_rationale.lower()
+    assert "cross-salt transition from zncl2 to zncl2" not in anchor_shift.electrolyte_adjustment_rationale.lower()
+
+    # 6. Hydroxylated quaternary ammonium prioritizes quaternary_ammonium over polyol
+    anchor_hyd_quat = engine.calculate_anchor(
+        additive_name="Dihydroxyethyl-dimethylammonium chloride",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="5 M ZnCl2",
+        smiles="C[N+](C)(CCO)CCO.[Cl-]",
+    )
+    assert "polyol" in anchor_hyd_quat.functional_groups
+    assert "quaternary_ammonium" in anchor_hyd_quat.functional_groups
+    assert anchor_hyd_quat.scaling_factor == pytest.approx(1.75, abs=0.01)
+
+    # 7. anchor_from_candidate_molecule honors candidate.reported_concentration (with unit conversion)
+    cand = CandidateMolecule(
+        name="Urea",
+        smiles="NC(=O)N",
+        similarity_score=1.0,
+        molecular_weight=60.06,
+        logp=-1.0,
+        logs=0.5,
+        tpsa=69.1,
+        hbd=2,
+        hba=1,
+        rotatable_bonds=0,
+        rationale="Literature urea",
+        parent_baseline_electrolyte="2 M ZnSO4",
+        reported_concentration=0.05,
+        reported_concentration_unit="M",
+    )
+    anchor_cand = engine.anchor_from_candidate_molecule(cand, target_electrolyte="2 M ZnSO4")
+    assert anchor_cand.published_concentration == pytest.approx(50.0)
+    assert anchor_cand.shifted_anchor_conc == pytest.approx(50.0)
+
+    # 8. Input validation rejects non-positive / NaN / inverted ratios
+    with pytest.raises(ValueError, match="published_conc_mM"):
+        engine.calculate_anchor("D-Sorbitol", published_conc_mM=0.0)
+    with pytest.raises(ValueError, match="published_conc_mM"):
+        engine.calculate_anchor("D-Sorbitol", published_conc_mM=float("nan"))
+    with pytest.raises(ValueError, match="exploration ratios"):
+        engine.calculate_anchor("D-Sorbitol", published_conc_mM=10.0, ratio_min=2.0, ratio_max=1.0)
+
+
+def test_lhs_marginal_stratification_and_sobol_constrained_round0():
+    """Verify A2-10 LHS 1-per-stratum marginal stratification, Sobol QMC, and constrained Round 0 feasibility."""
+    anchor_engine = ConcentrationAnchorEngine()
+    doe_engine = DoEEngine()
+    dispenser = RoboticDispenserEngine()
+
+    anchor = anchor_engine.calculate_anchor(
+        additive_name="D-Sorbitol",
+        published_conc_mM=15.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="1 M Zn(OTf)2",
+        smiles="C(C(C(C(C(CO)O)O)O)O)O",
+    )
+
+    # 1. LHS 1-sample-per-stratum marginal stratification (3D with temperature)
+    n = 10
+    plan_lhs = doe_engine.create_plan(
+        anchor=anchor,
+        method="lhs",
+        num_samples=n,
+        seed=42,
+        temperature_range=[20.0, 60.0],
+    )
+    add_p = next(p for p in plan_lhs.parameters if p.name == "additive_conc_mM")
+    salt_p = next(p for p in plan_lhs.parameters if p.name == "salt_conc_M")
+    temp_p = next(p for p in plan_lhs.parameters if p.name == "temperature_C")
+
+    add_bins = [min(n - 1, int((f.additive_conc_mM - add_p.min_val) / ((add_p.max_val - add_p.min_val) / n))) for f in plan_lhs.formulations]
+    salt_bins = [min(n - 1, int((f.salt_conc_M - salt_p.min_val) / ((salt_p.max_val - salt_p.min_val) / n))) for f in plan_lhs.formulations]
+    temp_bins = [min(n - 1, int((f.temperature_C - temp_p.min_val) / ((temp_p.max_val - temp_p.min_val) / n))) for f in plan_lhs.formulations]
+    assert sorted(add_bins) == list(range(n))
+    assert sorted(salt_bins) == list(range(n))
+    assert sorted(temp_bins) == list(range(n))
+
+    # 2. Sobol QMC + tight locked stocks -> ALL Round 0 LHS, Sobol, and CCD plans have 0 negative diluent overflows!
+    tight_constraints = FormulationConstraints.from_anchor(
+        anchor=anchor,
+        salt_range=(0.5, 2.5),
+        additive_stock_conc_mM=50.0,
+        salt_stock_conc_M=3.0,
+        total_volume_uL=2000.0,
+        min_pipette_uL=5.0,
+        enforce_stock_balance=True,
+        enforce_min_pipette=True,
+    )
+
+    for method_name in ("lhs", "sobol", "ccd"):
+        with warnings.catch_warnings(record=True) as wrec:
+            warnings.simplefilter("always")
+            plan = doe_engine.create_plan(
+                anchor=anchor,
+                method=method_name,
+                num_samples=9,
+                seed=42,
+                constraints=tight_constraints,
+            )
+            sched = dispenser.generate_schedule(
+                plan=plan,
+                rack_format="24-vial rack",
+                total_volume_uL=2000.0,
+                additive_stock_conc_mM=50.0,
+                salt_stock_conc_M=3.0,
+            )
+        assert plan.method == method_name
+        assert not any(issubclass(w.category, OversaturatedFormulationWarning) for w in wrec)
+        for pt in plan.formulations:
+            assert is_point_feasible(pt.additive_conc_mM, pt.salt_conc_M, tight_constraints, tol=1e-9)
+        assert all(v.is_feasible for v in sched.vials)
+        assert all(
+            (v.additive_stock_uL + v.salt_stock_uL + v.water_uL) == pytest.approx(2000.0, abs=0.01)
+            for v in sched.vials
+        )
+
+
+def test_doe_ccd_face_orthogonal_rotatable_are_distinct_and_validated():
+    """Verify A2-03 inscribed CCD produces genuinely distinct face/orthogonal/rotatable designs + validation."""
+    anchor_engine = ConcentrationAnchorEngine()
+    doe_engine = DoEEngine()
+
+    anchor = anchor_engine.calculate_anchor(
+        additive_name="Thiourea",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="1 M Zn(OTf)2",
+        smiles="NC(=S)N",
+    )
+
+    plan_face = doe_engine.create_plan(anchor=anchor, method="ccd", alpha_mode="face", ccd_center_points=3)
+    plan_ortho = doe_engine.create_plan(anchor=anchor, method="ccd", alpha_mode="orthogonal", ccd_center_points=3)
+    plan_rot = doe_engine.create_plan(anchor=anchor, method="ccd", alpha_mode="rotatable", ccd_center_points=3)
+
+    pts_face = [(f.additive_conc_mM, f.salt_conc_M) for f in plan_face.formulations]
+    pts_ortho = [(f.additive_conc_mM, f.salt_conc_M) for f in plan_ortho.formulations]
+    pts_rot = [(f.additive_conc_mM, f.salt_conc_M) for f in plan_rot.formulations]
+
+    # All three designs MUST be genuinely distinct!
+    assert pts_face != pts_ortho
+    assert pts_face != pts_rot
+    assert pts_ortho != pts_rot
+
+    # Verify exact alpha formulas (2D, n_c=3 -> rotatable=sqrt(2), orthogonal=sqrt((sqrt(44)-4)/2))
+    assert plan_face.metadata["ccd_alpha"] == pytest.approx(1.0, abs=1e-5)
+    assert plan_rot.metadata["ccd_alpha"] == pytest.approx(math.sqrt(2.0), abs=1e-5)
+    assert plan_ortho.metadata["ccd_alpha"] == pytest.approx(math.sqrt((math.sqrt(44.0) - 4.0) / 2.0), abs=1e-5)
+
+    # 3D rotatable alpha MUST be 2^(3/4) ≈ 1.681793 (NOT sqrt(3) ≈ 1.73205)
+    plan_rot_3d = doe_engine.create_plan(
+        anchor=anchor,
+        method="ccd",
+        alpha_mode="rotatable",
+        temperature_range=[20.0, 60.0],
+        ccd_center_points=3,
+    )
+    assert plan_rot_3d.metadata["ccd_alpha"] == pytest.approx(2.0 ** 0.75, abs=1e-5)
+
+    # All inscribed CCD points remain strictly within bounds
+    for plan in (plan_face, plan_ortho, plan_rot, plan_rot_3d):
+        for f in plan.formulations:
+            assert anchor.min_conc <= f.additive_conc_mM <= anchor.max_conc
+            assert 0.5 <= f.salt_conc_M <= 2.5
+
+    # Input validation
+    with pytest.raises(ValueError, match="num_samples"):
+        doe_engine.create_plan(anchor=anchor, method="lhs", num_samples=0)
+    with pytest.raises(ValueError, match="ccd_center_points"):
+        doe_engine.create_plan(anchor=anchor, method="ccd", ccd_center_points=-1)
+    with pytest.raises(ValueError, match="salt_range_override"):
+        doe_engine.create_plan(anchor=anchor, method="lhs", salt_range_override=[2.5, 0.5])
+    with pytest.raises(ValueError, match="temperature_range"):
+        doe_engine.create_plan(anchor=anchor, method="lhs", temperature_range=[60.0, 20.0])
+
+
+def test_adaptive_doe_bounded_batch_and_no_exploration_explosion():
+    """Verify A2-01: adaptive backfill never explodes to multi-molar concentrations and has no exploration duplicates."""
+    anchor_engine = ConcentrationAnchorEngine()
+    doe_engine = DoEEngine()
+
+    # Highly soluble D-Sorbitol (ESOL ceiling ~ 33,000 mM, anchor.max_conc = 45.0 mM)
+    anchor = anchor_engine.calculate_anchor(
+        additive_name="D-Sorbitol",
+        published_conc_mM=15.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnSO4",
+        smiles="C(C(C(C(C(CO)O)O)O)O)O",
+    )
+    priors = [
+        FormulatedCellResult(sample_id="S01", vial_id="A1", additive_conc_mM=5.0, salt_conc_M=2.0, performance_score=50.0),
+        FormulatedCellResult(sample_id="S02", vial_id="A2", additive_conc_mM=15.0, salt_conc_M=2.0, performance_score=75.0),
+        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=25.0, salt_conc_M=2.0, performance_score=95.0),
+    ]
+
+    # Upward exploration with num_samples=5 previously exploded to 16,657.57 mM!
+    plan_exp = doe_engine.generate_adaptive_plan(
+        anchor=anchor,
+        prior_results=priors,
+        num_samples=5,
+        al_strategy="exploration",
+    )
+    concs_exp = [f.additive_conc_mM for f in plan_exp.formulations]
+    assert len(concs_exp) == 5
+    assert len(set(round(c, 3) for c in concs_exp)) == 5
+    assert all(anchor.min_conc <= c <= anchor.max_conc for c in concs_exp)
+
+    # Interior peak with num_samples=6 also stays strictly bounded
+    priors_int = [
+        FormulatedCellResult(sample_id="S01", vial_id="A1", additive_conc_mM=5.0, salt_conc_M=2.0, performance_score=50.0),
+        FormulatedCellResult(sample_id="S02", vial_id="A2", additive_conc_mM=15.0, salt_conc_M=2.0, performance_score=100.0),
+        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=30.0, salt_conc_M=2.0, performance_score=60.0),
+    ]
+    plan_int6 = doe_engine.generate_adaptive_plan(
+        anchor=anchor,
+        prior_results=priors_int,
+        num_samples=6,
+        al_strategy="exploration",
+    )
+    assert len(plan_int6.formulations) == 6
+    assert all(anchor.min_conc <= f.additive_conc_mM <= anchor.max_conc for f in plan_int6.formulations)
+
+    # Stock-constrained adaptive plan respects stock_feasible_max
+    tight_fc = FormulationConstraints.from_anchor(
+        anchor=anchor,
+        salt_range=(1.0, 3.0),
+        additive_stock_conc_mM=40.0,
+        salt_stock_conc_M=3.5,
+        total_volume_uL=2000.0,
+        enforce_stock_balance=True,
+    )
+    # At salt=2.0 M with 3.5 M stock, rem_frac = 1 - 2/3.5 = 0.42857 -> stock_feasible_max = 17.1429 mM
+    plan_stock_capped = doe_engine.generate_adaptive_plan(
+        anchor=anchor,
+        prior_results=priors,
+        num_samples=4,
+        al_strategy="exploration",
+        constraints=tight_fc,
+    )
+    assert all(f.additive_conc_mM <= (40.0 * (1.0 - 2.0 / 3.5)) + 1e-3 for f in plan_stock_capped.formulations)
+
+
+def test_dispenser_rack_aliases_solubility_zero_round_viscosity_and_validation():
+    """Verify A2-04, A2-05, and A2-09 RoboticDispenserEngine invariants."""
+    anchor_engine = ConcentrationAnchorEngine()
+    doe_engine = DoEEngine()
+    dispenser = RoboticDispenserEngine()
+
+    # 1. Alias 'well_plate_96' normalizes to '96-well plate' and defaults to 200 uL (NOT 2000 uL!)
+    anchor_sorb = anchor_engine.calculate_anchor(
+        additive_name="D-Sorbitol",
+        published_conc_mM=15.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="1 M Zn(OTf)2",
+        smiles="C(C(C(C(C(CO)O)O)O)O)O",
+    )
+    plan = doe_engine.create_plan(anchor=anchor_sorb, method="lhs", num_samples=4, seed=42)
+    sched_plate = dispenser.generate_schedule(plan=plan, rack_format="well_plate_96")
+    assert sched_plate.rack_format == "96-well plate"
+    assert sched_plate.total_volume_per_vial_uL == pytest.approx(200.0)
+    assert all(v.rack_format == "96-well plate" and v.target_volume_uL == pytest.approx(200.0) for v in sched_plate.vials)
+    assert normalize_rack_format("vial_rack_24")[0] == "24-vial rack"
+
+    # 2. Negative offset & collision with existing_vials & invalid positive stock/volume validation
+    with pytest.raises(ValueError, match="initial_vial_offset"):
+        dispenser.generate_schedule(plan=plan, initial_vial_offset=-1)
+    with pytest.raises(ValueError, match="Deck coordinate collision"):
+        dispenser.generate_schedule(plan=plan, existing_vials=sched_plate.vials, initial_vial_offset=2)
+    with pytest.raises(ValueError, match="total_volume_uL"):
+        dispenser.generate_schedule(plan=plan, total_volume_uL=0.0)
+    with pytest.raises(ValueError, match="additive_stock_conc_mM"):
+        dispenser.generate_schedule(plan=plan, additive_stock_conc_mM=-10.0)
+    with pytest.raises(ValueError, match="salt_stock_conc_M"):
+        dispenser.generate_schedule(plan=plan, salt_stock_conc_M=0.0)
+
+    # 3. Sparingly soluble 1-Octanol (solubility ~ 18.8 mM): auto-stock & custom supersaturated stock flag co-solvent/solid dosing!
+    anchor_oct = anchor_engine.calculate_anchor(
+        additive_name="1-Octanol",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnSO4",
+        smiles="CCCCCCCCO",
+    )
+    plan_oct = doe_engine.create_plan(anchor=anchor_oct, method="lhs", num_samples=4, seed=42)
+    sched_oct = dispenser.generate_schedule(plan=plan_oct, rack_format="24-vial rack")
+    assert sched_oct.requires_cosolvent_or_solid_dosing is True
+    assert any("Aqueous stock solubility alert" in w for w in sched_oct.warnings)
+
+    # Custom supersaturated stock also flags co-solvent/solid dosing
+    sched_oct_custom = dispenser.generate_schedule(
+        plan=plan_oct, rack_format="24-vial rack", additive_stock_conc_mM=100.0
+    )
+    assert sched_oct_custom.requires_cosolvent_or_solid_dosing is True
+    assert any("Aqueous stock solubility alert" in w for w in sched_oct_custom.warnings)
+
+    # When low target concentrations allow a sub-saturation aqueous stock, auto-stock stays <= 80% ESOL ceiling!
+    anchor_oct_low = anchor_engine.calculate_anchor(
+        additive_name="1-Octanol",
+        published_conc_mM=1.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnSO4",
+        smiles="CCCCCCCCO",
+    )
+    plan_oct_low = doe_engine.create_plan(
+        anchor=anchor_oct_low, method="lhs", num_samples=4, seed=42, salt_range_override=[1.0, 2.0]
+    )
+    sched_oct_low = dispenser.generate_schedule(plan=plan_oct_low, rack_format="24-vial rack")
+    assert sched_oct_low.requires_cosolvent_or_solid_dosing is False
+    assert sched_oct_low.additive_stock_conc_mM <= anchor_oct_low.solubility_ceiling_mM + 1e-6
+
+    # 4. Trace concentration rounding to 0.0 uL still triggers < 5.0 uL accuracy warning!
+    plan_trace = plan.model_copy(
+        update={
+            "formulations": [
+                FormulationPoint(sample_id="S01", additive_conc_mM=0.001, salt_conc_M=1.0, point_type="lhs"),
+            ]
+        }
+    )
+    sched_trace = dispenser.generate_schedule(
+        plan=plan_trace,
+        rack_format="96-well plate",
+        total_volume_uL=200.0,
+        additive_stock_conc_mM=1000.0,
+    )
+    assert sched_trace.vials[0].additive_stock_uL == 0.0
+    assert any("below robotic accuracy threshold" in w for w in sched_trace.vials[0].warnings)
+    assert any("5.0 uL" in w for w in sched_trace.warnings)
+
+    # 5. Aligned ZnCl2 / Zn(TFSI)2 viscosity warning & flow-rate throttling + 2-decimal salt_stock_name
+    anchor_cl = anchor_engine.calculate_anchor(
+        additive_name="Thiourea",
+        published_conc_mM=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnCl2",
+        smiles="NC(=S)N",
+    )
+    plan_cl_low = doe_engine.create_plan(anchor=anchor_cl, method="lhs", num_samples=3, salt_range_override=[1.0, 3.0])
+    sched_cl_45 = dispenser.generate_schedule(plan=plan_cl_low, salt_stock_conc_M=4.5)
+    # 4.5 M ZnCl2 stock (< 5.0 M) & max_salt <= 3.0 M (< 4.0 M) -> neither warning nor silent throttling!
+    assert sched_cl_45.default_aspiration_rate_ul_s == 50.0
+    assert not any("High viscosity alert" in w for w in sched_cl_45.warnings)
+
+    sched_2dec = dispenser.generate_schedule(plan=plan, salt_stock_conc_M=2.88)
+    assert "2.88 M" in sched_2dec.salt_stock_name
+
+
+def test_planner_cli_unit_conversion_override_precedence_and_candidate_fallback(tmp_path, capsys):
+    """Verify A2-07: MW-aware M/uM/g/L conversion, CLI override precedence, candidate fallback, and sample_id/temp."""
+    # 1. Phase 1 JSON with 0.1 M (= 100 mM) and 500 uM (= 0.5 mM)
+    payload_molar = {
+        "paper_metadata": {"paper_id": "p_molar", "title": "Molar concentration test"},
+        "additives": [
+            {
+                "name": "D-Sorbitol",
+                "smiles": "C(C(C(C(C(CO)O)O)O)O)O",
+                "optimal_concentration": {"value": 0.1, "unit": "M", "raw_text": "0.1 M"},
+                "battery_context": {"baseline_electrolyte": "2 M ZnSO4"},
+            }
+        ],
+        "candidate_molecules": [],
+        "extraction_summary": "0.1 M D-Sorbitol",
+        "source_type": "pdf",
+    }
+    p1 = tmp_path / "molar.json"
+    p1.write_text(json.dumps(payload_molar), encoding="utf-8")
+
+    code = run_planner([
+        "--from-extraction", str(p1),
+        "--target-electrolyte", "2 M ZnSO4",
+        "--method", "sobol",
+        "--samples", "4",
+        "--temperature", "20", "50",
+        "--json",
+    ])
+    assert code == 0
+    out1 = json.loads(capsys.readouterr().out)
+    # 0.1 M = 100 mM -> bounds [20, 300] mM (NOT [0.02, 0.3] mM 1000x bug!)
+    assert all(20.0 <= v["additive_conc_mM"] <= 300.0 for v in out1["vials"])
+    assert all(v["sample_id"] is not None for v in out1["vials"])
+    assert all(v["temperature_C"] is not None and 20.0 <= v["temperature_C"] <= 50.0 for v in out1["vials"])
+
+    # 2. Explicit CLI --published-conc & --parent-electrolyte override --from-extraction JSON!
+    code2 = run_planner([
+        "--from-extraction", str(p1),
+        "--published-conc", "50",
+        "--parent-electrolyte", "1 M Zn(OTf)2",
+        "--target-electrolyte", "2 M ZnSO4",
+        "--samples", "4",
+        "--json",
+    ])
+    assert code2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    # 50 mM in Zn(OTf)2 -> ZnSO4 scales by 1/0.7 = 1.4286x -> anchor ~71.43 mM, bounds [14.29, 214.29]
+    assert "without Zn(OTf)2" in out2["electrolyte_adjustment_rationale"]
+    assert all(14.0 <= v["additive_conc_mM"] <= 215.0 for v in out2["vials"])
+
+    # 3. Empty additives=[] falls back to candidate_molecules honoring reported_concentration (500 uM -> 0.5 mM)
+    payload_cand_only = {
+        "paper_metadata": {"paper_id": "p_cand", "title": "Candidate-only fallback test"},
+        "additives": [],
+        "candidate_molecules": [
+            {
+                "name": "Thiourea",
+                "smiles": "NC(=S)N",
+                "similarity_score": 0.95,
+                "molecular_weight": 76.12,
+                "logp": -0.9,
+                "logs": 0.2,
+                "tpsa": 52.0,
+                "hbd": 2,
+                "hba": 2,
+                "rotatable_bonds": 0,
+                "rationale": "Candidate fallback",
+                "parent_baseline_electrolyte": "2 M ZnSO4",
+                "reported_concentration": 500.0,
+                "reported_concentration_unit": "uM",
+            }
+        ],
+        "extraction_summary": "Candidate only",
+        "source_type": "pdf",
+    }
+    p2 = tmp_path / "cand_only.json"
+    p2.write_text(json.dumps(payload_cand_only), encoding="utf-8")
+
+    code3 = run_planner([
+        "--from-extraction", str(p2),
+        "--target-electrolyte", "2 M ZnSO4",
+        "--samples", "4",
+        "--temperature", "25", "45",
+    ])
+    assert code3 == 0
+    printed = capsys.readouterr().out
+    assert "Thiourea" in printed
+    assert "0.5 mM" in printed
+    assert "Temp (C)" in printed
+    assert "Sample" in printed
+
 
 
 

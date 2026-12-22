@@ -471,6 +471,18 @@ class ConcentrationAnchor(BaseModel):
         default=True,
         description="True if concentration and baseline salt were explicitly reported in uploaded file",
     )
+    unit_conversion_warning: Optional[str] = Field(
+        default=None,
+        description="Warning recorded when reported concentration unit could not be converted to molar (mM)",
+    )
+
+    @model_validator(mode="after")
+    def _validate_conc_bounds(self) -> "ConcentrationAnchor":
+        if self.min_conc > self.max_conc:
+            raise ValueError(
+                f"ConcentrationAnchor has min_conc ({self.min_conc}) > max_conc ({self.max_conc})"
+            )
+        return self
 
 
 class DoEParameter(BaseModel):
@@ -1036,6 +1048,10 @@ class RoboticVial(BaseModel):
     additive_stock_uL: float = Field(ge=0.0, allow_inf_nan=False)
     salt_stock_uL: float = Field(ge=0.0, allow_inf_nan=False)
     water_uL: float = Field(ge=0.0, allow_inf_nan=False)
+    is_feasible: bool = Field(
+        default=True,
+        description="False when required stock volumes exceed target_volume_uL and dispense volumes are zeroed",
+    )
     warnings: List[str] = Field(default_factory=list)
     slot: int = Field(default=1, ge=1)
     aspiration_rate_ul_s: float = Field(default=50.0, gt=0.0, allow_inf_nan=False)
@@ -1054,6 +1070,10 @@ class DispensingSchedule(BaseModel):
     salt_stock_name: str
     vials: List[RoboticVial]
     warnings: List[str] = Field(default_factory=list)
+    requires_cosolvent_or_solid_dosing: bool = Field(
+        default=False,
+        description="True when required additive stock concentration exceeds aqueous ESOL saturation limit",
+    )
     ot2_deck_slot: int = Field(default=1, ge=1)
     default_aspiration_rate_ul_s: float = Field(default=50.0, gt=0.0, allow_inf_nan=False)
     default_dispense_rate_ul_s: float = Field(default=50.0, gt=0.0, allow_inf_nan=False)
