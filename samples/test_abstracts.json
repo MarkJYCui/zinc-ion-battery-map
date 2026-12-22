@@ -1,10 +1,41 @@
 [
   {
-    "title": "Regulating Solvation Sheaths via Trehalose Additive in High-Reversibility Aqueous Zinc-Ion Batteries",
-    "abstract": "Parasitic side reactions including hydrogen evolution and zinc dendrite proliferation severely shorten the cycle life of aqueous zinc-ion batteries. Here, we demonstrate that trehalose as a multifunctional electrolyte additive reconstructs the inner Zn2+ coordination sphere in 2 M ZnSO4 baseline electrolytes. By replacing active water molecules and elevating the desolvation barrier, 10 mM trehalose achieves >1800 hours of dendrite-free zinc stripping/plating at 1 mA cm-2 and a high Coulombic efficiency of 99.6%."
+    "paper_id": "https://openalex.org/W4392662794",
+    "title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
+    "authors": [
+      "Xin Liu",
+      "Liang Yue",
+      "Weixu Dong",
+      "Yifan Qu",
+      "Xianzhong Sun",
+      "Lifeng Chen"
+    ],
+    "year": 2024,
+    "venue": "Batteries",
+    "doi": "10.3390/batteries10030097",
+    "license": "CC-BY-4.0",
+    "open_access_pdf_url": "https://www.mdpi.com/2313-0105/10/3/97/pdf?version=1710138854",
+    "abstract": "Despite features of cost-effectiveness, high safety, and superior capacity, aqueous zinc-ion batteries (ZIBs) have issues of uncontrolled dendritic cell failure and poor Zn utilization, resulting in inferior cycling reversibility. Herein, the environmentally friendly and naturally abundant sodium citrate (SC) was adopted as a dual-functional additive for ZnSO4-based (ZSO) electrolytes. Owing to the abundant hydrogen-bond donors and hydrogen-bond acceptors of SC, the Zn2+-solvation shell is interrupted to facilitate Zn desolvation, resulting in inhibited corrosion reactions. Additionally, sodium ions (Na+) from the SC additive with a lower effective reduction potential than that of zinc ions (Zn2+) form an electrostatic shield inhibiting the formation of initial surface protuberances and subsequent Zn dendrite growth. This assists in the Zn three-dimensional (3D) diffusion and deposition, thereby effectively enhancing cycling stability. Specifically, a long cycling lifespan (more than 760 h) of the Zn//Zn symmetric cell is achieved with a 2 M ZSO-1.0 SC electrolyte at a current density of 1 mA cm−2. When coupled with the NaV3O8·1.5 H2O (NVO) cathode, the full battery containing SC additive exhibited a capacity retention rate (40.0%) and a cycling life of 400 cycles at a current density of 1 A g−1 compared with that of pure ZnSO4 electrolyte (23.8%). This work provides a protocol for selecting an environmentally friendly and naturally abundant dual-functional electrolyte additive to achieve solvation shell regulation and Zn anode protection for the practical large-scale application of ZIBs."
   },
   {
-    "title": "Dynamic Electrostatic Shielding Layer of Tetraethylammonium Additives for Stable Zinc Anodes",
-    "abstract": "Zinc dendrite growth is driven by localized high electric fields at anode protuberances. In this work, tetraethylammonium bromide (TEABr) is investigated as a self-healing additive in 2 M ZnSO4 electrolyte. The quaternary ammonium TEA+ cations form a dynamic electrostatic shield that repels incoming Zn2+ ions away from dendrite tips, steering uniform planar zinc deposition along the (002) crystallographic plane. Symmetrical Zn//Zn cells with 50 mM TEABr deliver a remarkable lifespan of 1650 hours at 2 mA cm-2."
+    "paper_id": "https://openalex.org/W4391910403",
+    "title": "Electrolyte Optimization Strategy: Enabling Stable and Eco-Friendly Zinc Adaptive Interfacial Layer in Zinc Ion Batteries",
+    "authors": [
+      "Bozhong Cao",
+      "Chunyan Xu",
+      "Bingchun Jiang",
+      "Biao Jin",
+      "Jincheng Zhang",
+      "Lei Ling",
+      "Yusheng Lu",
+      "Tianyu Zou",
+      "Tong Zhang"
+    ],
+    "year": 2024,
+    "venue": "Molecules",
+    "doi": "10.3390/molecules29040874",
+    "license": "CC-BY-4.0",
+    "open_access_pdf_url": "https://www.mdpi.com/1420-3049/29/4/874/pdf?version=1708323707",
+    "abstract": "Aqueous zinc ion batteries (AZIBs) have emerged as a promising battery technology due to their excellent safety, high capacity, low cost, and eco-friendliness. However, the cycle life of AZIBs is limited by severe side reactions and zinc dendrite growth on the zinc electrode surface, hindering large-scale application. Here, an electrolyte optimization strategy utilizing the simplest dipeptide glycylglycine (Gly-Gly) additive is first proposed. Theoretical calculations and spectral analysis revealed that, due to the strong interaction between the amino group and Zn atoms, Gly-Gly preferentially adsorbs on zinc's surface, constructing a stable and adaptive interfacial layer that inhibits zinc side reactions and dendrite growth. Furthermore, Gly-Gly can regulate zinc ion solvation, leading to a deposition mode shift from dendritic to lamellar and limiting two-dimensional dendrite diffusion. The symmetric cell with the addition of a 20 g/L Gly-Gly additive exhibits a cycle life of up to 1100 h. Under a high current density of 10 mA cm−2, a cycle life of 750 cycles further demonstrates the reliable adaptability of the interfacial layer. This work highlights the potential of Gly-Gly as a promising solution for improving the performance of AZIBs."
   }
 ]

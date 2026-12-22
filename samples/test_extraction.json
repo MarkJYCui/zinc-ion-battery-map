@@ -1,255 +1,392 @@
 {
   "paper_metadata": {
-    "paper_id": "demo_zib_2024",
-    "title": "Polyol-Mediated Solvation Sheath Regulation for Highly Reversible Zinc Metal Anodes",
+    "paper_id": "https://openalex.org/W4392662794",
+    "title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
     "authors": [
-      "Jian Zhang",
-      "Wei Sun",
-      "Linda Chen"
+      "Xin Liu",
+      "Liang Yue",
+      "Weixu Dong",
+      "Yifan Qu",
+      "Xianzhong Sun",
+      "Lifeng Chen"
     ],
     "year": 2024,
-    "venue": "Nature Energy",
-    "doi": "10.1038/s41560-024-00000-0",
-    "abstract": "Aqueous zinc batteries are hindered by hydrogen evolution and dendrites. Here, we reveal that 15 mM D-sorbitol effectively modifies the Zn2+ solvation structure, yielding 2500 hours of dendrite-free Zn plating/stripping at 2 mA cm-2.",
-    "open_access_pdf_url": null
+    "venue": "Batteries",
+    "doi": "10.3390/batteries10030097",
+    "abstract": "Despite features of cost-effectiveness, high safety, and superior capacity, aqueous zinc-ion batteries (ZIBs) have issues of uncontrolled dendritic cell failure and poor Zn utilization, resulting in inferior cycling reversibility. Herein, the environmentally friendly and naturally abundant sodium citrate (SC) was adopted as a dual-functional additive for ZnSO4-based (ZSO) electrolytes. Owing to the abundant hydrogen-bond donors and hydrogen-bond acceptors of SC, the Zn2+-solvation shell is interrupted to facilitate Zn desolvation, resulting in inhibited corrosion reactions. Additionally, sodium ions (Na+) from the SC additive with a lower effective reduction potential than that of zinc ions (Zn2+) form an electrostatic shield inhibiting the formation of initial surface protuberances and subsequent Zn dendrite growth. This assists in the Zn three-dimensional (3D) diffusion and deposition, thereby effectively enhancing cycling stability. Specifically, a long cycling lifespan (more than 760 h) of the Zn//Zn symmetric cell is achieved with a 2 M ZSO-1.0 SC electrolyte at a current density of 1 mA cm−2. When coupled with the NaV3O8·1.5 H2O (NVO) cathode, the full battery containing SC additive exhibited a capacity retention rate (40.0%) and a cycling life of 400 cycles at a current density of 1 A g−1 compared with that of pure ZnSO4 electrolyte (23.8%). This work provides a protocol for selecting an environmentally friendly and naturally abundant dual-functional electrolyte additive to achieve solvation shell regulation and Zn anode protection for the practical large-scale application of ZIBs.",
+    "open_access_pdf_url": "https://www.mdpi.com/2313-0105/10/3/97/pdf?version=1710138854",
+    "citation_count": 48,
+    "license": "CC-BY-4.0",
+    "data_origin": "verified_oa_sample"
   },
   "additives": [
     {
-      "name": "D-Sorbitol",
-      "iupac_name": "(2R,3R,4R,5S)-hexane-1,2,3,4,5,6-hexol",
-      "smiles": "C(C(C(C(C(CO)O)O)O)O)O",
+      "name": "Sodium citrate",
+      "iupac_name": "trisodium 2-hydroxypropane-1,2,3-tricarboxylate",
+      "smiles": "[Na+].[Na+].[Na+].O=C([O-])CC(O)(C(=O)[O-])CC(=O)[O-]",
       "optimal_concentration": {
-        "value": 15.0,
+        "value": 1.0,
         "unit": "mM",
-        "raw_text": "15 mM"
+        "raw_text": "1.0 mM"
       },
       "concentration_range_tested": [
         {
+          "value": 0.5,
+          "unit": "mM",
+          "raw_text": "0.5 mM"
+        },
+        {
+          "value": 1.0,
+          "unit": "mM",
+          "raw_text": "1.0 mM"
+        },
+        {
           "value": 5.0,
           "unit": "mM",
-          "raw_text": "5 mM"
+          "raw_text": "5.0 mM"
         },
         {
           "value": 10.0,
           "unit": "mM",
-          "raw_text": "10 mM"
-        },
-        {
-          "value": 15.0,
-          "unit": "mM",
-          "raw_text": "15 mM"
+          "raw_text": "10.0 mM"
         },
         {
           "value": 30.0,
           "unit": "mM",
-          "raw_text": "30 mM"
+          "raw_text": "30.0 mM"
         }
       ],
       "functional_groups": [
+        "carboxylate",
         "hydroxyl",
-        "polyol"
+        "organic salt"
       ],
       "primary_mechanisms": [
         "Zn2+ solvation sheath modulation",
+        "Dynamic electrostatic shielding",
         "HER suppression",
-        "Preferred (002) texture deposition",
-        "Dendrite inhibition"
+        "Dendrite suppression"
       ],
-      "mechanism_summary": "Displaces active water from Zn2+ inner solvation sheath and promotes (002) plane texturing.",
+      "mechanism_summary": "Citrate interrupts the Zn2+ hydration sheath via abundant H-bond donors/acceptors to facilitate Zn2+ desolvation and inhibit corrosion, while Na+ forms an electrostatic shield at surface protuberances to promote uniform 3D Zn deposition.",
       "battery_context": {
         "baseline_electrolyte": "2 M ZnSO4",
         "solvent": "H2O",
-        "electrolyte_pH": 4.0,
+        "electrolyte_pH": null,
         "anode_material": "Zn foil",
-        "cathode_material": "V2O5",
-        "cell_format": "Symmetric Zn//Zn & Zn//V2O5 full cell",
-        "temperature_celsius": 25.0,
-        "separator_material": null
+        "cathode_material": "NaV3O8·1.5H2O",
+        "cell_format": "Symmetric Zn//Zn, Asymmetric Zn//Cu, and Zn//NaV3O8·1.5H2O full cell",
+        "temperature_celsius": null,
+        "separator_material": "Glass fiber"
       },
       "performance_metrics": {
         "symmetric_cell_performance": [
           {
-            "current_density_mA_cm2": 2.0,
-            "areal_capacity_mAh_cm2": 1.0,
-            "lifespan_hours": 2500.0
+            "current_density_mA_cm2": 1.0,
+            "areal_capacity_mAh_cm2": null,
+            "lifespan_hours": 760.0
+          },
+          {
+            "current_density_mA_cm2": 5.0,
+            "areal_capacity_mAh_cm2": null,
+            "lifespan_hours": 830.0
           }
         ],
-        "coulombic_efficiency_percent": 99.7,
-        "capacity_retention_percent": 92.4,
-        "full_cell_cycle_count": 800,
-        "overpotential_mV": 28.0
+        "coulombic_efficiency_percent": 97.7,
+        "capacity_retention_percent": 40.0,
+        "full_cell_cycle_count": 400,
+        "overpotential_mV": 37.0
       },
-      "confidence_score": 0.98,
-      "extraction_evidence": "Through systematic concentration screening, we determined that 15 mM D-sorbitol exhibits optimal performance."
+      "confidence_score": 1.0,
+      "extraction_evidence": "The results show that the cycle life varies greatly (only 37 h with ZSO electrolyte, 54 h with 0.5 mM SC, 830 h with 1.0 mM SC, 421 h with 5.0 mM SC, and 328 h with 10.0 mM SC).",
+      "extraction_method": "manual_verified",
+      "evidence_verified": true,
+      "data_origin": "verified_oa_sample"
     }
   ],
   "candidate_molecules": [
     {
-      "name": "Glycerol",
-      "smiles": "OCC(O)CO",
-      "similarity_score": 0.42857142857142855,
-      "similarity_metric": "Tanimoto (Morgan R=2)",
-      "molecular_weight": 92.09,
-      "logp": -1.67,
-      "logs": 0.772,
-      "tpsa": 60.69,
-      "hbd": 3,
+      "name": "Sodium citrate",
+      "smiles": "[Na+].[Na+].[Na+].O=C([O-])CC(O)(C(=O)[O-])CC(=O)[O-]",
+      "similarity_score": 1.0,
+      "similarity_metric": "Direct Literature Finding",
+      "molecular_weight": 258.07,
+      "logp": -14.24,
+      "logs": null,
+      "tpsa": 140.62,
+      "hbd": 1,
+      "hba": 7,
+      "rotatable_bonds": 5,
+      "rationale": "Direct literature finding: Sodium citrate (1.0 mM) in 2 M ZnSO4.",
+      "sdl_formulation_notes": "Outside Delaney ESOL applicability domain (Ionic salt (outside ESOL domain)); verify empirical aqueous solubility.",
+      "parent_baseline_electrolyte": "2 M ZnSO4",
+      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; evaluate electrolyte-specific solvation and interphase behavior.",
+      "electrolyte_compatibility_breakdown": {
+        "ZnSO4": {
+          "salt": "ZnSO4",
+          "status": "Validated",
+          "expected_effectiveness": "High",
+          "notes": "Validated baseline in ZnSO4 chemistry; confirms experimental efficacy in reported cell format."
+        },
+        "Zn(OTf)2": {
+          "salt": "Zn(OTf)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Triflate electrolyte; assess interfacial synergy with in situ formed ZnF2-rich protective interphase."
+        },
+        "Zn(ClO4)2": {
+          "salt": "Zn(ClO4)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Perchlorate system with weakly coordinated ClO4-; check compatibility with high desolvation rate and fast mass transport."
+        },
+        "Zn(TFSI)2": {
+          "salt": "Zn(TFSI)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Water-in-salt / concentrated TFSI- regime; evaluate compatibility with expanded electrochemical stability window and solubility in high-concentration salt."
+        },
+        "ZnCl2": {
+          "salt": "ZnCl2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Concentrated chloride complexation; evaluate stability against chlorozinc coordination and acidic solution environments."
+        },
+        "Zn(CH3COO)2": {
+          "salt": "Zn(CH3COO)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Acetate buffer system; evaluate additive interaction with weakly acidic pH environment and acetate ligands."
+        }
+      },
+      "chemical_formula": "Na₃C₆H₅O₇",
+      "reported_concentration": 1.0,
+      "reported_concentration_unit": "mM",
+      "reported_mechanisms": [
+        "Zn2+ solvation sheath modulation",
+        "Dynamic electrostatic shielding",
+        "HER suppression",
+        "Dendrite suppression"
+      ],
+      "mechanism_summary": "Citrate interrupts the Zn2+ hydration sheath via abundant H-bond donors/acceptors to facilitate Zn2+ desolvation and inhibit corrosion, while Na+ forms an electrostatic shield at surface protuberances to promote uniform 3D Zn deposition.",
+      "source_paper_title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
+      "is_literature_additive": true,
+      "citation_count": 1,
+      "parent_scaffold_name": null,
+      "parent_scaffold_smiles": null,
+      "parent_scaffold_similarity": null,
+      "ai_rationale": null,
+      "functional_motif_rationale": null,
+      "physical_hypothesis": null
+    },
+    {
+      "name": "Citric Acid",
+      "smiles": "C(C(=O)O)C(CC(=O)O)(C(=O)O)O",
+      "similarity_score": 0.3333333333333333,
+      "similarity_metric": "Tanimoto (Morgan R=2, Curated DB)",
+      "molecular_weight": 192.12,
+      "logp": -1.25,
+      "logs": 0.085,
+      "tpsa": 132.13,
+      "hbd": 4,
+      "hba": 7,
+      "rotatable_bonds": 5,
+      "rationale": "Tanimoto similarity of 0.33 to target [Curated DB]. Shares structural motifs with 4 H-bond donors and 7 acceptors.",
+      "sdl_formulation_notes": "Aqueous solubility limits optimal for automated liquid handling.",
+      "parent_baseline_electrolyte": "2 M ZnSO4",
+      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; evaluate electrolyte-specific solvation and interphase behavior.",
+      "electrolyte_compatibility_breakdown": {
+        "ZnSO4": {
+          "salt": "ZnSO4",
+          "status": "Validated",
+          "expected_effectiveness": "High",
+          "notes": "Validated baseline in ZnSO4 chemistry; confirms experimental efficacy in reported cell format."
+        },
+        "Zn(OTf)2": {
+          "salt": "Zn(OTf)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Triflate electrolyte; assess interfacial synergy with in situ formed ZnF2-rich protective interphase."
+        },
+        "Zn(ClO4)2": {
+          "salt": "Zn(ClO4)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Perchlorate system with weakly coordinated ClO4-; check compatibility with high desolvation rate and fast mass transport."
+        },
+        "Zn(TFSI)2": {
+          "salt": "Zn(TFSI)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Water-in-salt / concentrated TFSI- regime; evaluate compatibility with expanded electrochemical stability window and solubility in high-concentration salt."
+        },
+        "ZnCl2": {
+          "salt": "ZnCl2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Concentrated chloride complexation; evaluate stability against chlorozinc coordination and acidic solution environments."
+        },
+        "Zn(CH3COO)2": {
+          "salt": "Zn(CH3COO)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Acetate buffer system; evaluate additive interaction with weakly acidic pH environment and acetate ligands."
+        }
+      },
+      "chemical_formula": "C₆H₈O₇",
+      "reported_concentration": null,
+      "reported_concentration_unit": "mM",
+      "reported_mechanisms": null,
+      "mechanism_summary": null,
+      "source_paper_title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
+      "is_literature_additive": false,
+      "citation_count": 1,
+      "parent_scaffold_name": "Sodium citrate",
+      "parent_scaffold_smiles": "[Na+].[Na+].[Na+].O=C([O-])CC(O)(C(=O)[O-])CC(=O)[O-]",
+      "parent_scaffold_similarity": 0.3333333333333333,
+      "ai_rationale": "Anchored to literature scaffold **Sodium citrate** (Tanimoto Similarity: **0.33**). Chelating carboxylate groups guide uniform Zn²⁺ interfacial migration and promote in situ organic-inorganic composite protective interphase (SEI) formation. Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (1216.2 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites.",
+      "functional_motif_rationale": "Chelating carboxylate groups guide uniform Zn²⁺ interfacial migration and promote in situ organic-inorganic composite protective interphase (SEI) formation.",
+      "physical_hypothesis": "Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (1216.2 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites."
+    },
+    {
+      "name": "Copper disodium ethylenediaminetetraacetate",
+      "smiles": "[Na+].[Na+].[Cu+2].[O-]C(=O)CN(CCN(CC(=O)[O-])CC(=O)[O-])CC(=O)[O-]",
+      "similarity_score": 0.3076923076923077,
+      "similarity_metric": "Tanimoto (Morgan R=2, Curated DB)",
+      "molecular_weight": 397.74,
+      "logp": -13.4,
+      "logs": null,
+      "tpsa": 167.0,
+      "hbd": 0,
+      "hba": 10,
+      "rotatable_bonds": 11,
+      "rationale": "Tanimoto similarity of 0.31 to target [Curated DB]. Shares structural motifs with 0 H-bond donors and 10 acceptors.",
+      "sdl_formulation_notes": "Outside Delaney ESOL applicability domain (Ionic salt (outside ESOL domain)); verify empirical aqueous solubility.",
+      "parent_baseline_electrolyte": "2 M ZnSO4",
+      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; evaluate electrolyte-specific solvation and interphase behavior.",
+      "electrolyte_compatibility_breakdown": {
+        "ZnSO4": {
+          "salt": "ZnSO4",
+          "status": "Validated",
+          "expected_effectiveness": "High",
+          "notes": "Validated baseline in ZnSO4 chemistry; confirms experimental efficacy in reported cell format."
+        },
+        "Zn(OTf)2": {
+          "salt": "Zn(OTf)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Triflate electrolyte; assess interfacial synergy with in situ formed ZnF2-rich protective interphase."
+        },
+        "Zn(ClO4)2": {
+          "salt": "Zn(ClO4)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Perchlorate system with weakly coordinated ClO4-; check compatibility with high desolvation rate and fast mass transport."
+        },
+        "Zn(TFSI)2": {
+          "salt": "Zn(TFSI)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Water-in-salt / concentrated TFSI- regime; evaluate compatibility with expanded electrochemical stability window and solubility in high-concentration salt."
+        },
+        "ZnCl2": {
+          "salt": "ZnCl2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Concentrated chloride complexation; evaluate stability against chlorozinc coordination and acidic solution environments."
+        },
+        "Zn(CH3COO)2": {
+          "salt": "Zn(CH3COO)2",
+          "status": "Compatible",
+          "expected_effectiveness": "Moderate",
+          "notes": "Acetate buffer system; evaluate additive interaction with weakly acidic pH environment and acetate ligands."
+        }
+      },
+      "chemical_formula": "C₁₀H₁₂CuN₂Na₂O₈",
+      "reported_concentration": null,
+      "reported_concentration_unit": "mM",
+      "reported_mechanisms": null,
+      "mechanism_summary": null,
+      "source_paper_title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
+      "is_literature_additive": false,
+      "citation_count": 1,
+      "parent_scaffold_name": "Sodium citrate",
+      "parent_scaffold_smiles": "[Na+].[Na+].[Na+].O=C([O-])CC(O)(C(=O)[O-])CC(=O)[O-]",
+      "parent_scaffold_similarity": 0.3076923076923077,
+      "ai_rationale": "Anchored to literature scaffold **Sodium citrate** (Tanimoto Similarity: **0.31**). Chelating carboxylate groups guide uniform Zn²⁺ interfacial migration and promote in situ organic-inorganic composite protective interphase (SEI) formation. Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (7328245331.4 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites.",
+      "functional_motif_rationale": "Chelating carboxylate groups guide uniform Zn²⁺ interfacial migration and promote in situ organic-inorganic composite protective interphase (SEI) formation.",
+      "physical_hypothesis": "Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (7328245331.4 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites."
+    },
+    {
+      "name": "Betaine",
+      "smiles": "C[N+](C)(C)CC(=O)[O-]",
+      "similarity_score": 0.28,
+      "similarity_metric": "Tanimoto (Morgan R=2, Curated DB)",
+      "molecular_weight": 117.15,
+      "logp": -1.56,
+      "logs": null,
+      "tpsa": 40.13,
+      "hbd": 0,
       "hba": 3,
       "rotatable_bonds": 2,
-      "rationale": "Tanimoto similarity of 0.43 to target. Shares structural motifs with 3 H-bond donors and 3 acceptors.",
-      "sdl_formulation_notes": "Aqueous solubility limits optimal for automated liquid handling.",
+      "rationale": "Tanimoto similarity of 0.28 to target [Curated DB]. Shares structural motifs with 0 H-bond donors and 3 acceptors.",
+      "sdl_formulation_notes": "Outside Delaney ESOL applicability domain (Zwitterion / ionic species (outside ESOL domain)); verify empirical aqueous solubility.",
       "parent_baseline_electrolyte": "2 M ZnSO4",
-      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation.",
+      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; theoretically compatible with Zn(OTf)2; caution with Zn(TFSI)2 due to possible ion-pair precipitation.",
       "electrolyte_compatibility_breakdown": {
         "ZnSO4": {
           "salt": "ZnSO4",
           "status": "Validated",
           "expected_effectiveness": "High",
-          "notes": "Validated for sulfate chemistry; reconstructs Zn2+ solvation sheath by displacing active water, suppresses byproduct basic zinc sulfate (BZS) passivation, and elevates HER overpotential for uniform (002) deposition."
+          "notes": "Validated for sulfate chemistry; classic dynamic electrostatic shielding layer (DESL); selectively adsorbs at electric-field concentrations to eliminate dendrite initiation."
         },
         "Zn(OTf)2": {
           "salt": "Zn(OTf)2",
           "status": "Highly Compatible",
           "expected_effectiveness": "High",
-          "notes": "Theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation; works synergistically with bulky OTf- anions to promote in situ ZnF2-rich SEI while displacing coordinated water."
+          "notes": "Cationic shielding operates synergistically with OTf- anion decomposition, creating a dual electrostatic and fluorinated interphase barrier against dendrites."
         },
         "Zn(ClO4)2": {
           "salt": "Zn(ClO4)2",
           "status": "Highly Compatible",
           "expected_effectiveness": "High",
-          "notes": "Weakly coordinating ClO4- enables rapid Zn2+ desolvation kinetics; neutral polyols modulate water activity and suppress HER without impeding the ultrafast charge transfer kinetics of perchlorate."
+          "notes": "Counteracts perchlorate's high ionic conductivity and fast kinetics by preventing localized charge clustering and rapid tip growth."
         },
         "Zn(TFSI)2": {
           "salt": "Zn(TFSI)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "In water-in-salt (WiSE) or concentrated Zn(TFSI)2 systems, polyols bind residual free water molecules, expanding the electrochemical stability window (ESW > 2.2 V) and suppressing water splitting."
+          "status": "Caution / Conditional",
+          "expected_effectiveness": "Conditional",
+          "notes": "Bulky organic quaternary ammonium cations may form low-solubility hydrophobic ion pairs [NR4][TFSI] with bulky TFSI- anions, risking phase separation or precipitation; verify solubility limits before robotic formulation."
         },
         "ZnCl2": {
           "salt": "ZnCl2",
           "status": "Compatible",
           "expected_effectiveness": "Moderate",
-          "notes": "Concentrated ZnCl2 exhibits rich chlorozinc complex anions ([ZnCl4]2-); polyols intercalate into the complex network to reduce solution viscosity, though high acidity at elevated ZnCl2 concentrations must be monitored."
+          "notes": "Electrostatic shielding is active, but high ionic strength in concentrated ZnCl2 compacts the electric double layer (EDL); additive dosage may need upward adjustment to sustain effective shielding."
         },
         "Zn(CH3COO)2": {
           "salt": "Zn(CH3COO)2",
           "status": "Compatible",
           "expected_effectiveness": "Moderate",
-          "notes": "Acetate buffers electrolyte pH (~5-6); polyols synergistically regulate Zn2+ nucleation morphology without perturbing the mild acetate buffer equilibrium."
+          "notes": "Fully compatible with acetate buffer electrolytes; electrostatic shielding functions without altering bulk electrolyte equilibrium."
         }
-      }
-    },
-    {
-      "name": "Ethylene Glycol",
-      "smiles": "OCCO",
-      "similarity_score": 0.23076923076923078,
-      "similarity_metric": "Tanimoto (Morgan R=2)",
-      "molecular_weight": 62.07,
-      "logp": -1.03,
-      "logs": 0.489,
-      "tpsa": 40.46,
-      "hbd": 2,
-      "hba": 2,
-      "rotatable_bonds": 1,
-      "rationale": "Tanimoto similarity of 0.23 to target. Shares structural motifs with 2 H-bond donors and 2 acceptors.",
-      "sdl_formulation_notes": "Aqueous solubility limits optimal for automated liquid handling.",
-      "parent_baseline_electrolyte": "2 M ZnSO4",
-      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation.",
-      "electrolyte_compatibility_breakdown": {
-        "ZnSO4": {
-          "salt": "ZnSO4",
-          "status": "Validated",
-          "expected_effectiveness": "High",
-          "notes": "Validated for sulfate chemistry; reconstructs Zn2+ solvation sheath by displacing active water, suppresses byproduct basic zinc sulfate (BZS) passivation, and elevates HER overpotential for uniform (002) deposition."
-        },
-        "Zn(OTf)2": {
-          "salt": "Zn(OTf)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "Theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation; works synergistically with bulky OTf- anions to promote in situ ZnF2-rich SEI while displacing coordinated water."
-        },
-        "Zn(ClO4)2": {
-          "salt": "Zn(ClO4)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "Weakly coordinating ClO4- enables rapid Zn2+ desolvation kinetics; neutral polyols modulate water activity and suppress HER without impeding the ultrafast charge transfer kinetics of perchlorate."
-        },
-        "Zn(TFSI)2": {
-          "salt": "Zn(TFSI)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "In water-in-salt (WiSE) or concentrated Zn(TFSI)2 systems, polyols bind residual free water molecules, expanding the electrochemical stability window (ESW > 2.2 V) and suppressing water splitting."
-        },
-        "ZnCl2": {
-          "salt": "ZnCl2",
-          "status": "Compatible",
-          "expected_effectiveness": "Moderate",
-          "notes": "Concentrated ZnCl2 exhibits rich chlorozinc complex anions ([ZnCl4]2-); polyols intercalate into the complex network to reduce solution viscosity, though high acidity at elevated ZnCl2 concentrations must be monitored."
-        },
-        "Zn(CH3COO)2": {
-          "salt": "Zn(CH3COO)2",
-          "status": "Compatible",
-          "expected_effectiveness": "Moderate",
-          "notes": "Acetate buffers electrolyte pH (~5-6); polyols synergistically regulate Zn2+ nucleation morphology without perturbing the mild acetate buffer equilibrium."
-        }
-      }
-    },
-    {
-      "name": "Ascorbic Acid",
-      "smiles": "C(C(C1C(=C(C(=O)O1)O)O)O)O",
-      "similarity_score": 0.2,
-      "similarity_metric": "Tanimoto (Morgan R=2)",
-      "molecular_weight": 176.12,
-      "logp": -1.41,
-      "logs": 0.087,
-      "tpsa": 107.22,
-      "hbd": 4,
-      "hba": 6,
-      "rotatable_bonds": 2,
-      "rationale": "Tanimoto similarity of 0.20 to target. Shares structural motifs with 4 H-bond donors and 6 acceptors.",
-      "sdl_formulation_notes": "Aqueous solubility limits optimal for automated liquid handling.",
-      "parent_baseline_electrolyte": "2 M ZnSO4",
-      "electrolyte_compatibility_note": "Validated for sulfate chemistry; verify compatibility before using in other electrolytes; theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation.",
-      "electrolyte_compatibility_breakdown": {
-        "ZnSO4": {
-          "salt": "ZnSO4",
-          "status": "Validated",
-          "expected_effectiveness": "High",
-          "notes": "Validated for sulfate chemistry; reconstructs Zn2+ solvation sheath by displacing active water, suppresses byproduct basic zinc sulfate (BZS) passivation, and elevates HER overpotential for uniform (002) deposition."
-        },
-        "Zn(OTf)2": {
-          "salt": "Zn(OTf)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "Theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation; works synergistically with bulky OTf- anions to promote in situ ZnF2-rich SEI while displacing coordinated water."
-        },
-        "Zn(ClO4)2": {
-          "salt": "Zn(ClO4)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "Weakly coordinating ClO4- enables rapid Zn2+ desolvation kinetics; neutral polyols modulate water activity and suppress HER without impeding the ultrafast charge transfer kinetics of perchlorate."
-        },
-        "Zn(TFSI)2": {
-          "salt": "Zn(TFSI)2",
-          "status": "Highly Compatible",
-          "expected_effectiveness": "High",
-          "notes": "In water-in-salt (WiSE) or concentrated Zn(TFSI)2 systems, polyols bind residual free water molecules, expanding the electrochemical stability window (ESW > 2.2 V) and suppressing water splitting."
-        },
-        "ZnCl2": {
-          "salt": "ZnCl2",
-          "status": "Compatible",
-          "expected_effectiveness": "Moderate",
-          "notes": "Concentrated ZnCl2 exhibits rich chlorozinc complex anions ([ZnCl4]2-); polyols intercalate into the complex network to reduce solution viscosity, though high acidity at elevated ZnCl2 concentrations must be monitored."
-        },
-        "Zn(CH3COO)2": {
-          "salt": "Zn(CH3COO)2",
-          "status": "Compatible",
-          "expected_effectiveness": "Moderate",
-          "notes": "Acetate buffers electrolyte pH (~5-6); polyols synergistically regulate Zn2+ nucleation morphology without perturbing the mild acetate buffer equilibrium."
-        }
-      }
+      },
+      "chemical_formula": "C₅H₁₁NO₂",
+      "reported_concentration": null,
+      "reported_concentration_unit": "mM",
+      "reported_mechanisms": null,
+      "mechanism_summary": null,
+      "source_paper_title": "Sodium Citrate Electrolyte Additive to Improve Zinc Anode Behavior in Aqueous Zinc-Ion Batteries",
+      "is_literature_additive": false,
+      "citation_count": 1,
+      "parent_scaffold_name": "Sodium citrate",
+      "parent_scaffold_smiles": "[Na+].[Na+].[Na+].O=C([O-])CC(O)(C(=O)[O-])CC(=O)[O-]",
+      "parent_scaffold_similarity": 0.28,
+      "ai_rationale": "Anchored to literature scaffold **Sodium citrate** (Tanimoto Similarity: **0.28**). Cationic quaternary ammonium heads establish a dynamic electrostatic shield on zinc protuberances, repelling incoming Zn²⁺ toward planar valleys for uniform deposition. Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (3523.7 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites.",
+      "functional_motif_rationale": "Cationic quaternary ammonium heads establish a dynamic electrostatic shield on zinc protuberances, repelling incoming Zn²⁺ toward planar valleys for uniform deposition.",
+      "physical_hypothesis": "Preserves the zincophilic interfacial adsorption and solvation structure of Sodium citrate while maintaining favorable aqueous solubility (3523.7 mM theoretical saturation) to eliminate pipetting channel precipitation and inhibit crystal-nucleated dendrites."
     }
   ],
-  "extraction_summary": "15 mM D-sorbitol in 2 M ZnSO4 restructures Zn2+ solvation, enabling >2500 h symmetric cell life.",
-  "source_type": "text"
+  "extraction_summary": "1.0 mM sodium citrate in 2 M ZnSO4 modulates the Zn2+ solvation sheath and creates a Na+ electrostatic shield, enabling 760 h (1 mA cm-2) and 830 h (5 mA cm-2) Zn//Zn symmetric cycling and 97.7% Zn//Cu CE over 514 cycles (Liu et al., Batteries 2024, 10, 97; CC BY 4.0).",
+  "source_type": "pdf",
+  "data_origin": "verified_oa_sample"
 }

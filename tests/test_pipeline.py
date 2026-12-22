@@ -48,10 +48,10 @@ from map_orchestrator import MAPOrchestrator, create_benchmark_cycler_file
 def test_phase1_to_phase2_handoff_with_extraction_result(tmp_path):
     """
     Verify hand-off from Phase 1 ExtractionResult JSON to Phase 2 formulation:
-    - Loads published D-Sorbitol (15 mM in 2 M ZnSO4).
-    - Shifts to 1 M Zn(OTf)2 (0.7x scaling factor -> 10.5 mM anchor).
-    - Exploration bounds [2.1 mM, 31.5 mM].
-    - Delaney ESOL ceiling computed.
+    - Loads verified CC-BY 4.0 Sodium citrate extraction (1.0 mM in 2 M ZnSO4).
+    - Shifts to 1 M Zn(OTf)2 (0.7x scaling factor -> 0.7 mM anchor).
+    - Exploration bounds [0.14 mM, 2.1 mM].
+    - Honest ESOL domain gating for ionic organic salt (solubility_ceiling_mM is None).
     - Generates 9-sample LHS DoE plan.
     - Generates 24-vial dispensing schedule with OT-2 coordinates and flow rates.
     - Asserts zero data loss in model transitions.
@@ -78,27 +78,26 @@ def test_phase1_to_phase2_handoff_with_extraction_result(tmp_path):
 
     # Verify ConcentrationAnchor calculations
     anchor = plan.anchor
-    assert anchor.additive_name == "D-Sorbitol"
-    assert anchor.published_concentration == 15.0
+    assert anchor.additive_name == "Sodium citrate"
+    assert anchor.published_concentration == pytest.approx(1.0, abs=0.01)
     assert anchor.parent_salt == "ZnSO4"
     assert anchor.target_electrolyte_salt == "Zn(OTf)2"
     assert anchor.scaling_factor == 0.7
-    assert anchor.shifted_anchor_conc == pytest.approx(10.5, abs=0.01)
-    assert anchor.min_conc == pytest.approx(2.1, abs=0.01)
-    assert anchor.max_conc == pytest.approx(31.5, abs=0.01)
-    assert "polyol" in anchor.functional_groups
-    assert "Synergistic" in anchor.electrolyte_adjustment_rationale
+    assert anchor.shifted_anchor_conc == pytest.approx(0.7, abs=0.01)
+    assert anchor.min_conc == pytest.approx(0.14, abs=0.01)
+    assert anchor.max_conc == pytest.approx(2.1, abs=0.01)
+    assert "carboxylate" in anchor.functional_groups or "hydroxyl" in anchor.functional_groups
+    assert anchor.electrolyte_adjustment_rationale
 
-    # Delaney ESOL ceiling
-    assert anchor.solubility_ceiling_mM is not None
-    assert anchor.solubility_ceiling_mM > 0
+    # Ionic organic salt is outside Delaney ESOL domain (not capped)
+    assert anchor.solubility_ceiling_mM is None
     assert not anchor.is_capped_by_solubility
 
     # Verify DoE Plan
     assert plan.method == "lhs"
     assert len(plan.formulations) == 9
     for pt in plan.formulations:
-        assert 2.1 <= pt.additive_conc_mM <= 31.5
+        assert 0.14 <= pt.additive_conc_mM <= 2.1
         assert 0.5 <= pt.salt_conc_M <= 2.5
 
     # Verify Robotic Dispensing Schedule & OT-2 details

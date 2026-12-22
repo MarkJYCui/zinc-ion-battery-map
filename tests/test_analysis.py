@@ -475,8 +475,8 @@ def test_eis_analyzer():
 
 def test_asymmetric_cell_analyzer():
     # Plating (negative current) followed by stripping (positive current)
-    # 2 cycles
-    n_cycle = 40
+    # 2 cycles (20 points per cycle -> 40 points total)
+    n_cycle = 20
     times = list(range(n_cycle * 2))
     # Cycle 1: plate then strip
     pol1 = [-1.0] * 10 + [1.0] * 10
