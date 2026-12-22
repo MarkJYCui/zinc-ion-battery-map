@@ -16,6 +16,10 @@ import logging
 from pathlib import Path
 from typing import Optional, List
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from map_orchestrator import MAPOrchestrator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")

@@ -18,6 +18,10 @@ import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import streamlit as st
 import pandas as pd
 import numpy as np

@@ -6,6 +6,8 @@ on:
     - cron: '17 */4 * * *'
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: keep-alive-battery-map
   cancel-in-progress: true
@@ -15,7 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      STREAMLIT_APP_URL: https://zinc-ion-battery-map-bvpghpfevrln9egmrecfgr.streamlit.app
+      STREAMLIT_APP_URL: ${{ vars.STREAMLIT_APP_URL || 'https://zinc-ion-battery-map-bvpghpfevrln9egmrecfgr.streamlit.app' }}
+      PLAYWRIGHT_VERSION: '1.66.1'
 
     steps:
       - name: Log trigger time
@@ -29,11 +32,22 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ env.PLAYWRIGHT_VERSION }}
+
       - name: Install Playwright
         run: |
           npm init -y
-          npm install --no-save playwright
-          npx playwright install --with-deps chromium
+          npm install --no-save "playwright@${PLAYWRIGHT_VERSION}"
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install-deps chromium
+          fi
 
       - name: Visit and wake Streamlit app
         run: |

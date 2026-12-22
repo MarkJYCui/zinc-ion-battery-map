@@ -1928,8 +1928,7 @@ def test_cycle_summary_excel_and_csv_ingestion(tmp_path):
     (Cycle number, Capacity, Coulombic Efficiency) are properly ingested and
     analyzed as Full Cell tests with dual-axis capacity and CE profiles.
     """
-    import zipfile
-    import xml.etree.ElementTree as ET
+    import openpyxl
 
     # 1. Create a 3-column summary CSV file with 'Columbic Efficiency' spelling variant
     csv_file = tmp_path / "full_cell_summary.csv"
@@ -1962,18 +1961,30 @@ def test_cycle_summary_excel_and_csv_ingestion(tmp_path):
     assert "Discharge Capacity" in html
     assert "plot_cap" in html
 
-    # 3. If the user's uploaded temp xlsx exists, test it directly
-    user_temp_xlsx = Path(r"C:\Users\10073\AppData\Local\Temp\tmpoxv2snar.xlsx")
-    if user_temp_xlsx.is_file():
-        report_xlsx = run_analysis(user_temp_xlsx, technique_str="auto")
-        assert report_xlsx.technique == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
-        assert report_xlsx.full_cell is not None
-        assert report_xlsx.full_cell.total_cycles == 36
-        assert len(report_xlsx.full_cell.coulombic_efficiencies) == 36
-        assert len(report_xlsx.full_cell.discharge_capacities_mah_g) == 36
-        html_xlsx = plot_engine._render_full_cell_dashboard(report_xlsx)
-        assert "yaxis2" in html_xlsx
-        assert "plot_cap" in html_xlsx
+    # 3. Create a self-contained 36-cycle 3-column summary XLSX workbook in tmp_path
+    xlsx_file = tmp_path / "full_cell_summary_36cycles.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Cycle number", "Capacity", "Columbic Efficiency"])
+    ws.append([None, "mAh g-1", "%"])
+    for cyc in range(1, 37):
+        cap = round(170.0 - 0.5 * (cyc - 1), 2)
+        ce = 100.0 if cyc == 1 else round(98.0 + 0.04 * cyc, 2)
+        ws.append([cyc, cap, ce])
+    wb.save(xlsx_file)
+    wb.close()
+
+    report_xlsx = run_analysis(xlsx_file, technique_str="auto")
+    assert report_xlsx.technique == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
+    assert report_xlsx.full_cell is not None
+    assert report_xlsx.full_cell.total_cycles == 36
+    assert len(report_xlsx.full_cell.coulombic_efficiencies) == 36
+    assert len(report_xlsx.full_cell.discharge_capacities_mah_g) == 36
+    assert report_xlsx.full_cell.initial_discharge_capacity_mah_g == pytest.approx(170.0, abs=0.01)
+    assert report_xlsx.full_cell.final_discharge_capacity_mah_g == pytest.approx(152.5, abs=0.01)
+    html_xlsx = plot_engine._render_full_cell_dashboard(report_xlsx)
+    assert "yaxis2" in html_xlsx
+    assert "plot_cap" in html_xlsx
 
 
 def test_generate_electrochemical_dataset_csv():

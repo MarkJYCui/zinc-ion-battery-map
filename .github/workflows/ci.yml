@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries from packages.txt
+        run: |
+          if [ -f packages.txt ]; then
+            sudo apt-get update
+            sudo xargs -r apt-get install -y --no-install-recommends < packages.txt
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "requirements*.txt"
+
+      - name: Create project venv and install dependencies
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
+
+      - name: Verify primary package imports
+        run: |
+          .venv/bin/python -c "import scipy, sklearn, pydantic, rdkit, streamlit, plotly, pandas, numpy, openpyxl, psutil, dotenv; from google import genai; print('Primary imports OK')"
+
+      - name: Run offline pytest suite
+        run: |
+          .venv/bin/pytest -q -m "not network"
