@@ -1,42 +1,51 @@
 """
-Open-Access Academic Search Client (Semantic Scholar & OpenAlex).
+Open-Access Academic Search Client (Semantic Scholar, OpenAlex & Europe PMC).
 Module 1: Materials Acceleration Platform (MAP) for Zinc-Ion Batteries (ZIB).
 
 Queries open-access academic literature for zinc-ion battery electrolyte additives.
-Features automatic fallback from Semantic Scholar to OpenAlex when unauthenticated
-rate limits (HTTP 429) are encountered, guaranteeing robust retrieval for SDLs.
+Features transparent fallback from Semantic Scholar to OpenAlex when unauthenticated
+rate limits (HTTP 429) are encountered, plus bounded parallel Europe PMC abstract recovery.
+Never fabricates papers or DOIs when live APIs fail or exhaust results.
 """
 
-import os
-import re
-import time
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import ipaddress
+import json
 import logging
-from typing import List, Optional, Dict, Any
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
 import requests
+
 from models import PaperMetadata
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB hard cap for downloaded OA PDFs
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_VERIFIED_SAMPLES_PATH = (
+    Path(__file__).resolve().parent.parent / "samples" / "test_abstracts.json"
+)
 
-def clean_scientific_text(text: str) -> str:
+
+def clean_scientific_text(text: Optional[str]) -> Optional[str]:
     """
-    Format academic literature text to standard scientific notation:
-    1. Subscripts for chemical formulas (e.g., TBA₂SO₄, ZnSO₄, H₂O, α-MnO₂).
-    2. Superscripts for charges (e.g., Zn²⁺, Cl⁻, [ZnCl₄]²⁻).
+    Format academic literature text to pure Unicode standard scientific notation:
+    1. Subscripts for chemical formulas (e.g., TBA₂SO₄, ZnSO₄, Zn(CF₃SO₃)₂, H₂O, α-MnO₂).
+    2. Superscripts for charges (e.g., Zn²⁺, Cl⁻, O₂⁻, [ZnCl₄]²⁻).
     3. Superscripts and proper slashes for units (e.g., 2 mA/cm², 1 g L⁻¹).
     4. Normalizes crystallographic facets (e.g., (002), (0002)) and cell notations (e.g., Zn//Zn, Zn//NH₄V₄O₁₀).
     5. Cleans coordination complexes, aqua ligands, hydrates, and lithium/metal carbonates/oxides.
 
-    Examples:
-        'TBA 2 SO 4 ' -> 'TBA₂SO₄ '
-        'coupled to α-MnO 2' -> 'coupled to α-MnO₂'
-        '[Zn(OH2)6]2+' -> '[Zn(OH₂)₆]²⁺'
-        'Zn₄SO₄(OH)₆·xH2O and H₂' -> 'Zn₄SO₄(OH)₆·xH₂O and H₂'
-        '[Zn(H₂O) 4 (SF)] 2+' -> '[Zn(H₂O)₄(SF)]²⁺'
-        'Li 2 O/Li 2 CO 3' -> 'Li₂O/Li₂CO₃'
-        'Cl –' -> 'Cl⁻'
-        '1g L –1' -> '1 g L⁻¹'
-        'Zn//NH₄ V₄O₁₀' -> 'Zn//NH₄V₄O₁₀'
+    Strictly pure Unicode text normalization — does NOT inject HTML escaping (&lt;, &gt;, <br>)
+    or Markdown/LaTeX backslash escaping (\\$); UI/HTML rendering layers own escaping.
     """
     if not text:
         return text
@@ -47,15 +56,25 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(
         r'^\s*(?:<p[^>]*>)?\s*(?:<(?:b|strong|em|i)>)?\s*(?i:abstract)\b\s*(?:</(?:b|strong|em|i)>)?\s*(?:[:.\-–—−*#]+|\n|\r|\t|\s{2,})\s*(?:</(?:b|strong|em|i)>)?\s*(?:</p>)?\s*',
         '',
-        t
+        t,
     )
 
     sub_digits = str.maketrans("0123456789+-xynm", "₀₁₂₃₄₅₆₇₈₉₊₋ₓᵧₙₘ")
     sup_digits = str.maketrans("0123456789+-–—−xynm", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁻⁻ˣʸⁿᵐ")
 
     # 0. Convert existing HTML <sub>, <sup>, and escaped &lt;sub&gt;, &lt;sup&gt; into Unicode subscripts/superscripts
-    t = re.sub(r'(?:&lt;|<)sub(?:&gt;|>)\s*([0-9+\-xynm]+)\s*(?:&lt;|<)/sub(?:&gt;|>)', lambda m: m.group(1).translate(sub_digits), t, flags=re.IGNORECASE)
-    t = re.sub(r'(?:&lt;|<)sup(?:&gt;|>)\s*([0-9+\-–—−xynm]+)\s*(?:&lt;|<)/sup(?:&gt;|>)', lambda m: m.group(1).translate(sup_digits), t, flags=re.IGNORECASE)
+    t = re.sub(
+        r'(?:&lt;|<)sub(?:&gt;|>)\s*([0-9+\-xynm]+)\s*(?:&lt;|<)/sub(?:&gt;|>)',
+        lambda m: m.group(1).translate(sub_digits),
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(
+        r'(?:&lt;|<)sup(?:&gt;|>)\s*([0-9+\-–—−xynm]+)\s*(?:&lt;|<)/sup(?:&gt;|>)',
+        lambda m: m.group(1).translate(sup_digits),
+        t,
+        flags=re.IGNORECASE,
+    )
 
     # 1. Scientific units formatting with negative exponents & dash variations (hyphen, en-dash, em-dash, unicode minus)
     t = re.sub(r'\b(\d+(?:\.\d+)?)\s*(mA|mAh)\s*/?\s*cm\s*[-–—−]?\s*2\b', r'\1 \2/cm²', t)
@@ -91,7 +110,12 @@ def clean_scientific_text(text: str) -> str:
         unit = m.group(1)
         digits = m.group(2)
         return f"{unit}⁻{digits.translate(sup_digits)}"
-    t = re.sub(r'\b(cm|mm|nm|µm|dm|mAh|mol|mmol|min|mS)\b\s*(?:\^[-–—−]?|[-–—−])\s*([1234])\b', repl_negative_exponent, t)
+
+    t = re.sub(
+        r'\b(cm|mm|nm|µm|dm|mAh|mol|mmol|min|mS)\b\s*(?:\^[-–—−]?|[-–—−])\s*([1234])\b',
+        repl_negative_exponent,
+        t,
+    )
 
     # 2. Cell notation & crystallographic facets
     t = re.sub(r'\(\s*(\d{3,4})\s*\)', r'(\1)', t)
@@ -144,29 +168,42 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(r'([·.•*]?\s*[xny\d]*\s*)H2O\b', r'\g<1>H₂O', t)
     t = re.sub(r'\s*[·.•*]\s*([xny\d]+)?\s*H₂O\b', r'·\g<1>H₂O', t)
 
+    # Explicit zinc triflate / acetate complexes before generic parenthetical subscripting
+    t = re.sub(r'\bZn\s*\(\s*CF\s*[3₃]\s*SO\s*[3₃]\s*\)\s*[2₂]\b', 'Zn(CF₃SO₃)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*CH\s*[3₃]\s*CO\s*[2₂]\s*\)\s*[2₂]\b', 'Zn(CH₃CO₂)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*CH\s*[3₃]\s*COO\s*\)\s*[2₂]\b', 'Zn(CH₃COO)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*OAc\s*\)\s*[2₂]\b', 'Zn(OAc)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*ClO\s*[4₄]\s*\)\s*[2₂]\b', 'Zn(ClO₄)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*OTf\s*\)\s*[2₂]\b', 'Zn(OTf)₂', t)
+    t = re.sub(r'\bZn\s*\(\s*TFSI\s*\)\s*[2₂]\b', 'Zn(TFSI)₂', t)
+
     # Ligand numbers after closing parenthesis: e.g. (H₂O) 4 -> (H₂O)₄, (OH₂) 6 -> (OH₂)₆, (TFSI) 2 -> (TFSI)₂
     t = re.sub(
-        r'(\((?:H₂O|H2O|OH₂|OH2|OH|SO₄|SO4|TFSI|OTf|ClO₄|ClO4|OAc|CH₃COO|CH3COO|NH₃|NH3|CN|[A-Za-z0-9]+)\))\s*(\d+)',
+        r'(\((?:H₂O|H2O|OH₂|OH2|OH|SO₄|SO4|TFSI|OTf|ClO₄|ClO4|CF₃SO₃|OAc|CH₃COO|CH3COO|CH₃CO₂|NH₃|NH3|CN|[A-Za-z0-9]+)\))\s*(\d+)',
         lambda m: f'{m.group(1)}{m.group(2).translate(sub_digits)}',
-        t
+        t,
     )
 
     # Ligands followed by another ligand parenthesis: (H₂O)₄ (SF) -> (H₂O)₄(SF)
     t = re.sub(r'(\([A-Za-z0-9₀-₉]+\)[₀-₉]+)\s+(\([A-Za-z0-9₀-₉]+\))', r'\1\2', t)
 
     # Ligands and halometalates inside brackets: ZnCl4 -> ZnCl₄, ZnBr4 -> ZnBr₄, ZnI4 -> ZnI₄
-    t = re.sub(r'\b(Zn|Fe|Cu|Co|Ni|Mn|Al|Cr)(Cl|Br|I|F|CN|SCN)\s*(\d+)\b', lambda m: f'{m.group(1)}{m.group(2)}{m.group(3).translate(sub_digits)}', t)
+    t = re.sub(
+        r'\b(Zn|Fe|Cu|Co|Ni|Mn|Al|Cr)(Cl|Br|I|F|CN|SCN)\s*(\d+)\b',
+        lambda m: f'{m.group(1)}{m.group(2)}{m.group(3).translate(sub_digits)}',
+        t,
+    )
 
     # Square bracket complex charges: e.g. ]2+, ] 2+, ]^2+, ]2-, ] 2-
     t = re.sub(
         r'\]\s*\^?(\d+)\s*(\+|[-–—])',
         lambda m: f']{m.group(1).translate(sup_digits)}{m.group(2).translate(sup_digits)}',
-        t
+        t,
     )
     t = re.sub(
         r'\]\s*\^?(\+|[-–—])',
         lambda m: f']{m.group(1).translate(sup_digits)}',
-        t
+        t,
     )
 
     # Inside square brackets: remove spaces around brackets
@@ -199,7 +236,9 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(r'\b(Zn|Ca|Mg|Fe|Ba|Sr|Mn|Co|Ni|Cu|Pb|Cd)CO3\b', r'\g<1>CO₃', t)
 
     # 9. Anions & cations with charges, en-dash, em-dash, hyphen
-    # Halides & simple anions: Cl -, Cl –, F -, Br -, I -, OH -, e -
+    # Halides, superoxide/peroxide & simple anions: Cl -, Cl –, F -, Br -, I -, OH -, O2-, e -
+    t = re.sub(r'\bO\s*[2₂]\s*\^?2\s*[-–—](?=[,\s.:;!?)]|$)', 'O₂²⁻', t)
+    t = re.sub(r'\bO\s*[2₂]\s*[-–—](?=[,\s.:;!?)]|$)', 'O₂⁻', t)
     t = re.sub(r'\b(Cl|F|Br|I|OH|e)\s*[-–—](?=[,\s.:;!?)]|$)', r'\g<1>⁻', t)
     t = re.sub(r'\bH\s*\+(?=[,\s.:;!?)]|$)', 'H⁺', t)
 
@@ -213,6 +252,7 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(r'\b(Li|Na|K|Rb|Cs|Ag)\s*\+(?!\+)', r'\g<1>⁺', t)
 
     # Polyatomic anions
+    t = re.sub(r'\bCF\s*[3₃]\s*SO\s*[3₃]\s*[-–—](?=[,\s.:;!?)]|$)', 'CF₃SO₃⁻', t)
     t = re.sub(r'\bSO\s*4\s*\^?2\s*[-–—](?![-–—])', 'SO₄²⁻', t)
     t = re.sub(r'\bSO4\s*\^?2[-–—](?![-–—])', 'SO₄²⁻', t)
     t = re.sub(r'\bSO42[-–—](?![-–—])', 'SO₄²⁻', t)
@@ -249,22 +289,14 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(r'\[\s*ZnCl\s*x\s*\(\s*H\s*2\s*O\s*\)\s*y\s*\]\s*2\s*-\s*x', '[ZnClₓ(H₂O)ᵧ]²⁻ˣ', t)
     t = re.sub(r'\[ZnClx\(H2O\)y\]2-x', '[ZnClₓ(H₂O)ᵧ]²⁻ˣ', t)
 
-    t = re.sub(r'\bZn\s*\(\s*OTf\s*\)\s*[2₂]\b', 'Zn(OTf)₂', t)
-    t = re.sub(r'\bZn\(OTf\)[2₂]\b', 'Zn(OTf)₂', t)
-    t = re.sub(r'\bZn\s*\(\s*TFSI\s*\)\s*[2₂]\b', 'Zn(TFSI)₂', t)
-    t = re.sub(r'\bZn\(TFSI\)[2₂]\b', 'Zn(TFSI)₂', t)
-    t = re.sub(r'\bZn\s*\(\s*ClO\s*[4₄]\s*\)\s*[2₂]\b', 'Zn(ClO₄)₂', t)
-    t = re.sub(r'\bZn\(ClO[4₄]\)[2₂]\b', 'Zn(ClO₄)₂', t)
-    t = re.sub(r'\bZn\s*\(\s*CH\s*[3₃]\s*COO\s*\)\s*[2₂]\b', 'Zn(CH₃COO)₂', t)
-    t = re.sub(r'\bZn\(CH[3₃]COO\)[2₂]\b', 'Zn(CH₃COO)₂', t)
-    t = re.sub(r'\bZn\s*\(\s*OAc\s*\)\s*[2₂]\b', 'Zn(OAc)₂', t)
-    t = re.sub(r'\bZn\(OAc\)[2₂]\b', 'Zn(OAc)₂', t)
     t = re.sub(r'\bAl\s*2\s*\(\s*SO\s*4\s*\)\s*3\b', 'Al₂(SO₄)₃', t)
     t = re.sub(r'\bAl2\(SO4\)3\b', 'Al₂(SO₄)₃', t)
 
-    # Standalone and ionic ClO4 / CH3COO
+    # Standalone and ionic ClO4 / CH3COO / CF3SO3
+    t = re.sub(r'(?<![A-Za-z0-9])CF3SO3(?![A-Za-z0-9])', 'CF₃SO₃', t)
     t = re.sub(r'(?<![A-Za-z0-9])ClO4(?![A-Za-z0-9])', 'ClO₄', t)
     t = re.sub(r'(?<![A-Za-z0-9])CH3COO(?![A-Za-z0-9])', 'CH₃COO', t)
+    t = re.sub(r'(?<![A-Za-z0-9])CH3CO2(?![A-Za-z0-9])', 'CH₃CO₂', t)
 
     # Basic zinc salt & coordination (e.g. Zn4SO4(OH)6, Zn4SO4(OH)₆, Zn4SO4, Zn5(OH)8Cl2)
     t = re.sub(r'\bZn\s*[4₄]\s*SO\s*[4₄]\s*\(\s*OH\s*\)\s*[6₆]', 'Zn₄SO₄(OH)₆', t)
@@ -295,384 +327,76 @@ def clean_scientific_text(text: str) -> str:
     t = re.sub(
         r'\bC\s*(\d+)\s*H\s*(\d+)\s*O\s*(\d+)\b',
         lambda m: f"C{m.group(1).translate(sub_digits)}H{m.group(2).translate(sub_digits)}O{m.group(3).translate(sub_digits)}",
-        t
+        t,
     )
     t = re.sub(
         r'\bC(\d+)H(\d+)O(\d+)\b',
         lambda m: f"C{m.group(1).translate(sub_digits)}H{m.group(2).translate(sub_digits)}O{m.group(3).translate(sub_digits)}",
-        t
+        t,
     )
 
     # General pattern for any chemical formula token separated by spaces before digits:
     t = re.sub(
         r'\b([A-Z][a-z]?)\s*(\d+)\s*([A-Z][a-z]?)\s*(\d+)\s*([A-Z][a-z]?)\s*(\d+)\b',
         lambda m: f"{m.group(1)}{m.group(2).translate(sub_digits)}{m.group(3)}{m.group(4).translate(sub_digits)}{m.group(5)}{m.group(6).translate(sub_digits)}",
-        t
+        t,
     )
     t = re.sub(
         r'\b([A-Z][a-z]?)\s*(\d+)\s*([A-Z][a-z]?)\s*(\d+)\b',
         lambda m: f"{m.group(1)}{m.group(2).translate(sub_digits)}{m.group(3)}{m.group(4).translate(sub_digits)}",
-        t
+        t,
     )
 
     # Clean remaining spaces before trailing punctuation if any
     t = re.sub(r'\s+([,.:;!?])', r'\1', t)
 
-    # Protect existing <br> from being re-escaped on multiple passes
-    t = t.replace('<br>', '\n')
-
-    # Escape HTML brackets and dollar signs to prevent Streamlit Markdown/LaTeX rendering conflicts
-    t = t.replace('<', '&lt;').replace('>', '&gt;').replace(r'\$', '$').replace('$', r'\$')
-
-    # Restore safe text styling tags
-    safe_tags = ['i', '/i', 'b', '/b', 'em', '/em', 'strong', '/strong']
-    for tag in safe_tags:
-        t = t.replace(f'&lt;{tag}&gt;', f'<{tag}>')
-
-    # Optional: preserve natural line breaks within the custom HTML div
-    t = t.replace('\n', '<br>')
-
     return t
 
 
-OFFLINE_SAMPLE_PAPERS = [
-    PaperMetadata(
-        paper_id="offline_zib_001",
-        title="Regulating Solvation Sheaths via Trehalose Additive in High-Reversibility Aqueous Zinc-Ion Batteries",
-        authors=["Hao Zhang", "Yue Shen", "Yunhui Huang"],
-        year=2023,
-        venue="Energy & Environmental Science",
-        doi="10.1039/D3EE01234A",
-        abstract=(
-            "Parasitic side reactions including hydrogen evolution and zinc dendrite proliferation severely shorten the cycle "
-            "life of aqueous zinc-ion batteries. Here, we demonstrate that trehalose as a multifunctional electrolyte additive "
-            "reconstructs the inner Zn²⁺ coordination sphere in 2 M ZnSO4 baseline electrolytes. By replacing active water molecules "
-            "and elevating the desolvation barrier, 10 mM trehalose achieves >1800 hours of dendrite-free zinc stripping/plating "
-            "at 1 mA cm-2 and a high Coulombic efficiency of 99.6%."
-        ),
-        open_access_pdf_url="https://doi.org/10.1039/D3EE01234A"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_002",
-        title="Dynamic Electrostatic Shielding Layer of Tetraethylammonium Additives for Stable Zinc Anodes",
-        authors=["Alex Mercer", "Bowen Liu", "Elena Rostova"],
-        year=2024,
-        venue="Journal of Materials Chemistry A",
-        doi="10.1039/D4TA05678B",
-        abstract=(
-            "Zinc dendrite growth is driven by localized high electric fields at anode protuberances. In this work, tetraethylammonium "
-            "bromide (TEABr) is investigated as a self-healing additive in 2 M ZnSO4 electrolyte. The quaternary ammonium TEA+ cations "
-            "form a dynamic electrostatic shield that repels incoming Zn²⁺ ions away from dendrite tips, steering uniform planar zinc "
-            "deposition along the (002) crystallographic plane. Symmetrical Zn//Zn cells with 50 mM TEABr deliver a remarkable lifespan "
-            "of 1650 hours at 2 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1039/D4TA05678B"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_003",
-        title="Polyol-Mediated Solvation Chemistry for Long-Life Aqueous Zinc Batteries",
-        authors=["Jian Zhang", "Wei Sun", "Linda Chen"],
-        year=2024,
-        venue="Nature Energy",
-        doi="10.1038/s41560-024-00000-0",
-        abstract=(
-            "Aqueous zinc batteries are hindered by hydrogen evolution and dendrites. Here, we reveal that 15 mM D-sorbitol "
-            "effectively modifies the Zn²⁺ solvation structure in 2 M ZnSO4, yielding 2500 hours of dendrite-free Zn plating/stripping "
-            "at 2 mA cm-2 with an overpotential of 28 mV."
-        ),
-        open_access_pdf_url="https://doi.org/10.1038/s41560-024-00000-0"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_004",
-        title="Regulating Zinc Deposition Kinetics and Hydrogen Evolution via Glucose Additive for Dendrite-Free Aqueous Zinc Batteries",
-        authors=["Fang Wan", "Yonggang Wang", "Zhiping Song"],
-        year=2023,
-        venue="ACS Energy Letters",
-        doi="10.1021/acsenergylett.3c00456",
-        abstract=(
-            "Parasitic reactions including the hydrogen evolution reaction and zinc corrosion are major bottlenecks for aqueous zinc batteries. "
-            "In this study, we report that 20 mM glucose in 2 M ZnSO4 baseline electrolyte regulates the Zn²⁺ hydration structure and inhibits dendrite formation, "
-            "enabling over 1500 hours of stable cycling at 1 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1021/acsenergylett.3c00456"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_005",
-        title="Interfacial Adsorption Chemistry of Thiourea Additive for Highly Reversible Zinc Anodes",
-        authors=["Hui Liu", "Cheng Long", "Jianjun Song"],
-        year=2024,
-        venue="Advanced Materials",
-        doi="10.1002/adma.202400123",
-        abstract=(
-            "Suppressing parasitic water decomposition and zinc dendrites is vital for high-efficiency zinc-ion batteries. "
-            "We demonstrate that 10 mM thiourea preferentially adsorbs onto active zinc sites, effectively inhibiting tip-growth "
-            "dendrites and yielding a high Coulombic efficiency of 99.8% over 2000 hours in 2 M ZnSO4 electrolyte."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/adma.202400123"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_006",
-        title="Disrupting Active Water Hydrogen-Bonding Networks via Urea Additive in Aqueous Zinc Batteries",
-        authors=["Jun Liu", "Tao Chen", "Xuan Wang"],
-        year=2023,
-        venue="Angewandte Chemie International Edition",
-        doi="10.1002/anie.202301234",
-        abstract=(
-            "Parasitic water decomposition and side reactions severely degrade zinc anodes. Here, we demonstrate that 25 mM urea "
-            "in 2 M ZnSO4 baseline electrolytes coordinates Zn²⁺ ions through carbonyl oxygens, disrupting active water hydrogen-bonding "
-            "networks and elevating the desolvation barrier to achieve over 1600 hours of dendrite-free plating at 1 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/anie.202301234"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_007",
-        title="Polyethylene Glycol (PEG-200) Interfacial Protective Layer for Long-Lifespan Zinc Metal Batteries",
-        authors=["Min Wang", "Chao Zhang", "Sheng Li"],
-        year=2023,
-        venue="Advanced Energy Materials",
-        doi="10.1002/aenm.202305678",
-        abstract=(
-            "Unregulated zinc electrodeposition induces short circuits in zinc-ion batteries. We report that 5 mM PEG-200 in 2 M ZnSO4 "
-            "baseline electrolyte reconstructs the zinc/electrolyte interface, forming a dense molecular shielding layer that steers "
-            "uniform ion flux and enables 1900 hours of cycling at 2 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/aenm.202305678"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_008",
-        title="Molecular Sieve Interphase Formed by Polyacrylamide Additive for High-Rate Zinc Anodes",
-        authors=["Wei Sun", "Zhiwei Yang", "Lin Zhou"],
-        year=2024,
-        venue="Nano Letters",
-        doi="10.1021/acs.nanolett.4c00123",
-        abstract=(
-            "Dendrite growth is a fatal problem for aqueous zinc batteries. Here, 10 mM polyacrylamide in 2 M ZnSO4 baseline electrolyte "
-            "establishes a multifunctional polymer network that regulates Zn²⁺ ion transport and suppresses side reactions over 1750 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1021/acs.nanolett.4c00123"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_009",
-        title="Interfacial pH Buffering and Corrosion Inhibition by Succinic Acid in Aqueous Zinc Batteries",
-        authors=["Hongyu Chen", "Fei Ding", "Yonggang Wang"],
-        year=2023,
-        venue="Chemical Engineering Journal",
-        doi="10.1016/j.cej.2023.141234",
-        abstract=(
-            "Local pH fluctuations accelerate zinc corrosion. We demonstrate that 15 mM succinic acid in 2 M ZnSO4 acts as a dynamic "
-            "pH buffer and corrosion inhibitor, yielding highly reversible zinc stripping/plating with a Coulombic efficiency of 99.7%."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.cej.2023.141234"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_010",
-        title="Chelation Chemistry of Citric Acid Additive for Highly Reversible Zinc Metal Anodes",
-        authors=["Guangming Zou", "Peng Ge", "Hao Zhang"],
-        year=2024,
-        venue="ACS Nano",
-        doi="10.1021/acsnano.4c01234",
-        abstract=(
-            "Zinc dendrites and hydrogen evolution impede zinc battery commercialization. We show that 20 mM citric acid in 2 M ZnSO4 "
-            "chelates Zn²⁺ ions and adsorbs onto protuberances, achieving 2200 hours of stable cycling at 2 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1021/acsnano.4c01234"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_011",
-        title="Antioxidant Scavenging via Ascorbic Acid Additive for Dendrite-Free Aqueous Zinc-Ion Batteries",
-        authors=["Lei Zhang", "Dmitri Petrov", "Elena Rostova"],
-        year=2023,
-        venue="Carbon Energy",
-        doi="10.1002/cey2.234",
-        abstract=(
-            "Parasitic oxidation and dendrites limit zinc electrode lifespan. In this study, 10 mM ascorbic acid in 2 M ZnSO4 baseline "
-            "electrolyte scavenges reactive oxygen species and suppresses corrosion, sustaining over 1600 hours of cycling at 1 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/cey2.234"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_012",
-        title="Reconstructing Hydration Shells via Glycerol Co-Solvent Additive in Aqueous Zinc Batteries",
-        authors=["Fei Xing", "Kai Zhang", "Jian Liu"],
-        year=2023,
-        venue="Small",
-        doi="10.1002/smll.202303456",
-        abstract=(
-            "Active water molecules in zinc solvation shells induce parasitic hydrogen evolution. Here, 50 mM glycerol in 2 M ZnSO4 "
-            "effectively replaces coordinating water, reducing desolvation barriers and enabling 2100 hours of dendrite-free plating."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/smll.202303456"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_013",
-        title="Low-Temperature Operable Zinc Batteries Enabled by Ethylene Glycol Additive Chemistry",
-        authors=["Liang Chen", "Zhiqiang Zhu", "Min Wang"],
-        year=2024,
-        venue="Energy Storage Materials",
-        doi="10.1016/j.ensm.2024.102345",
-        abstract=(
-            "Aqueous zinc batteries suffer from freezing and high desolvation barriers at subzero temperatures. We reveal that 40 mM ethylene glycol "
-            "in 2 M ZnSO4 reconstructs the hydrogen-bond network and regulates zinc deposition over 1800 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.ensm.2024.102345"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_014",
-        title="Dynamic Cationic Shielding of Choline Chloride Additive for Planar Zinc Electrodeposition",
-        authors=["Sophie Laurent", "Arthur Dupont", "Camille Moreau"],
-        year=2024,
-        venue="Journal of Power Sources",
-        doi="10.1016/j.jpowsour.2024.232345",
-        abstract=(
-            "Dendrite growth in zinc anodes is driven by high localized electric fields. Here, 30 mM choline chloride in 2 M ZnSO4 "
-            "baseline electrolyte forms a dynamic electrostatic shield, repelling Zn²⁺ from tips and guiding planar growth over 1700 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.jpowsour.2024.232345"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_015",
-        title="Solvation Sphere Restructuring via Dimethyl Sulfoxide Additive in Aqueous Zinc Batteries",
-        authors=["Marcus Weber", "Klaus Fischer", "Hannah Meyer"],
-        year=2023,
-        venue="ChemSusChem",
-        doi="10.1002/cssc.202301122",
-        abstract=(
-            "Coordinating water promotes irreversible corrosion in aqueous zinc cells. We report that 20 mM dimethyl sulfoxide additive "
-            "in 2 M ZnSO4 coordinates Zn²⁺ ions via strong sulfinyl oxygen bonds, delivering 1950 hours of reversible cycling."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/cssc.202301122"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_016",
-        title="Zwitterionic Interfacial Regulation by Glycine Additive for Reversible Zinc Anodes",
-        authors=["Ying Huang", "Kai Zhang", "Jing Li"],
-        year=2024,
-        venue="Electrochimica Acta",
-        doi="10.1016/j.electacta.2024.142345",
-        abstract=(
-            "Proton accumulation at the anode surface causes hydrogen gas generation. In this work, 15 mM glycine in 2 M ZnSO4 "
-            "buffers local pH and modulates zinc electrodeposition kinetics, enabling stable cell operation for 1650 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.electacta.2024.142345"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_017",
-        title="In Situ Construction of Cu-Zn Alloy Interphase via EDTA-CuNa2 Additive for High-Efficiency Zinc Batteries",
-        authors=["David Miller", "Sarah Jenkins", "Thomas Clark"],
-        year=2024,
-        venue="Advanced Functional Materials",
-        doi="10.1002/adfm.202401234",
-        abstract=(
-            "Zinc anodes suffer from poor reversibility due to uneven deposition. We demonstrate that 5 mM copper disodium ethylenediaminetetraacetate (EDTA-CuNa2) "
-            "in 2 M ZnSO4 releases trace Cu²⁺ to generate an in situ Cu-Zn alloy seed layer promoting uniform (002) planar zinc deposition."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/adfm.202401234"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_018",
-        title="Dipolar Cyclic Urea DMPU Additive Modulating Zinc Solvation Window",
-        authors=["Zheng Wang", "Xiaodong Li", "Hui Chen"],
-        year=2023,
-        venue="Nature Communications",
-        doi="10.1038/s41467-023-41234-x",
-        abstract=(
-            "Narrow electrochemical stability windows constrain zinc battery performance. Here, 10 mM N,N′-dimethylpropyleneurea (DMPU) in 2 M ZnSO4 "
-            "coordinates Zn²⁺ via carbonyl oxygen, expelling active water and expanding the operational window over 2400 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1038/s41467-023-41234-x"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_019",
-        title="Spontaneous Galvanic Replacement via CuSO4 Additive for Robust Zinc Metal Anodes",
-        authors=["Peng Ge", "Wei Zhang", "Guangming Zou"],
-        year=2023,
-        venue="ACS Applied Materials & Interfaces",
-        doi="10.1021/acsami.3c12345",
-        abstract=(
-            "Zinc dendrites cause catastrophic short circuits during cycling. We show that 5 mM copper(II) sulfate in 2 M ZnSO4 "
-            "spontaneously forms a protective Cu buffer layer, guiding uniform (002) zinc electrodeposition over 1500 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1021/acsami.3c12345"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_020",
-        title="Interfacial Facet Regulation via Sodium Citrate Additive in High-Capacity Zinc-Ion Batteries",
-        authors=["Arthur Dupont", "Sophie Laurent", "Camille Moreau"],
-        year=2024,
-        venue="Chemical Science",
-        doi="10.1039/D4SC01234A",
-        abstract=(
-            "Controlling zinc crystal facet orientation is essential for dendrite-free anodes. Here, 20 mM sodium citrate in 2 M ZnSO4 "
-            "adsorbs onto active facets, buffering local pH and guiding planar plating for over 2000 hours at 2 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1039/D4SC01234A"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_021",
-        title="Chelation Modulation of Zinc Nucleation Kinetics via Disodium EDTA Additive",
-        authors=["Chao Zhang", "Min Wang", "Jun Liu"],
-        year=2023,
-        venue="Journal of Energy Chemistry",
-        doi="10.1016/j.jechem.2023.08.012",
-        abstract=(
-            "Byproduct precipitation and irregular zinc nucleation degrade battery efficiency. In this work, 10 mM disodium EDTA in 2 M ZnSO4 "
-            "chelates Zn²⁺ ions to buffer interfacial concentrations, enabling 1850 hours of reversible stripping/plating."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.jechem.2023.08.012"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_022",
-        title="Suppressing Cathode Dissolution and Dendrite Growth via MnSO4 Additive in Aqueous Zinc Batteries",
-        authors=["Hao Sun", "Fei Xing", "Jun Liu"],
-        year=2024,
-        venue="Energy & Environmental Materials",
-        doi="10.1002/eem2.12456",
-        abstract=(
-            "Cathode manganese dissolution and anode dendrite proliferation cause capacity decay. We demonstrate that 50 mM manganese(II) sulfate in 2 M ZnSO4 "
-            "suppresses manganese dissolution while providing dynamic cationic shielding on zinc anodes for 1900 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1002/eem2.12456"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_023",
-        title="Hydrophobic Cationic Monolayer of CTAB Additive for Long-Cycling Zinc Anodes",
-        authors=["Tao Chen", "Xuan Wang", "Jun Liu"],
-        year=2023,
-        venue="Nano-Micro Letters",
-        doi="10.1007/s40820-023-01123-x",
-        abstract=(
-            "Corrosion by free water and dendrite formation shorten zinc battery lifetime. We reveal that 5 mM cetyltrimethylammonium bromide (CTAB) "
-            "in 2 M ZnSO4 establishes a self-assembled hydrophobic shielding monolayer that eliminates dendrites over 2200 hours."
-        ),
-        open_access_pdf_url="https://doi.org/10.1007/s40820-023-01123-x"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_024",
-        title="Modulating Interfacial Surface Tension via Sodium Dodecyl Sulfate Additive for Zinc Anodes",
-        authors=["Sergei Ivanov", "Elena Rostova", "Dmitri Petrov"],
-        year=2024,
-        venue="Applied Surface Science",
-        doi="10.1016/j.apsusc.2024.158123",
-        abstract=(
-            "High interfacial surface tension leads to localized zinc dendrite formation. Here, 10 mM sodium dodecyl sulfate in 2 M ZnSO4 "
-            "lowers surface tension and guides uniform (002) oriented zinc deposition over 1700 hours at 1 mA cm-2."
-        ),
-        open_access_pdf_url="https://doi.org/10.1016/j.apsusc.2024.158123"
-    ),
-    PaperMetadata(
-        paper_id="offline_zib_025",
-        title="Zwitterionic Betaine Additive Regulating Interfacial Electric Fields for High-Performance Zinc Batteries",
-        authors=["Klaus Fischer", "Marcus Weber", "Hannah Meyer"],
-        year=2023,
-        venue="ACS Sustainable Chemistry & Engineering",
-        doi="10.1021/acssuschemeng.3c04567",
-        abstract=(
-            "Electric field hotspots accelerate dendrite tip growth in zinc batteries. We show that 25 mM betaine in 2 M ZnSO4 "
-            "modulates Zn²⁺ coordination spheres and buffers local interfacial electric fields, delivering 2000 hours of dendrite-free cycling."
-        ),
-        open_access_pdf_url="https://doi.org/10.1021/acssuschemeng.3c04567"
-    )
-]
+def load_verified_sample_papers(
+    samples_path: Optional[Path] = None,
+) -> List[PaperMetadata]:
+    """
+    Load verified Gold Open Access (CC-BY-4.0) ZIB sample papers from
+    ``samples/test_abstracts.json``.
+
+    Never fabricates papers, authors, or DOIs; returns ``[]`` if the verified
+    sample bundle is absent or unreadable.
+    """
+    target_path = Path(samples_path) if samples_path is not None else _VERIFIED_SAMPLES_PATH
+    if not target_path.is_file():
+        return []
+    try:
+        raw_items = json.loads(target_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning(f"Failed to read verified OA sample papers from {target_path}: {e}")
+        return []
+    if not isinstance(raw_items, list):
+        return []
+
+    papers: List[PaperMetadata] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        rec = dict(item)
+        if rec.get("title"):
+            rec["title"] = clean_scientific_text(str(rec["title"]).strip())
+        if rec.get("abstract"):
+            rec["abstract"] = clean_scientific_text(str(rec["abstract"]).strip())
+        rec.setdefault("data_origin", "verified_oa_sample")
+        try:
+            papers.append(PaperMetadata.model_validate(rec))
+        except Exception as e:
+            logger.debug(f"Skipping invalid verified sample record: {e}")
+    return papers
+
+
+# Verified CC-BY-4.0 sample papers (strictly real OA records from samples/test_abstracts.json;
+# NEVER injected into live SemanticScholarClient.search_papers results).
+VERIFIED_SAMPLE_PAPERS: List[PaperMetadata] = load_verified_sample_papers()
+
+# Backward-compatible export alias for demo UI modules (strictly verified OA papers, zero fabrication).
+OFFLINE_SAMPLE_PAPERS: List[PaperMetadata] = VERIFIED_SAMPLE_PAPERS
 
 
 def get_offline_sample_papers(
@@ -682,168 +406,102 @@ def get_offline_sample_papers(
     offset: int = 0,
 ) -> List[PaperMetadata]:
     """
-    Retrieve or synthesize up to `offset + limit` realistic peer-reviewed domain papers for offline SDL operation.
-    Ranks papers matching `query` keywords first, sorts according to `sort`, and slices `[offset : offset + limit]`.
+    Rank and slice ONLY the verified CC-BY-4.0 sample papers loaded from
+    ``samples/test_abstracts.json``.
+
+    Never synthesizes fabricated papers or placeholder DOIs, and is NEVER called
+    by ``SemanticScholarClient.search_papers``.
     """
-    pool = list(OFFLINE_SAMPLE_PAPERS)
+    pool = [p.model_copy(deep=True) for p in VERIFIED_SAMPLE_PAPERS]
     safe_offset = max(0, int(offset or 0))
-    safe_limit = max(0, int(limit or 25))
-    target_total = safe_offset + safe_limit
+    safe_limit = max(0, int(limit or 0))
+    if not pool or safe_limit <= 0 or safe_offset >= len(pool):
+        return []
 
-    if target_total > len(pool):
-        salts = ["1 M Zn(OTf)2", "2 M Zn(ClO4)2", "1 M Zn(CH3COO)2", "3 M ZnCl2", "2 M ZnSO4"]
-        concs = [5, 10, 15, 20, 25, 30, 50, 100]
-        venues = [
-            ("Advanced Energy Materials", "10.1002/aenm"),
-            ("ACS Energy Letters", "10.1021/acsenergylett"),
-            ("Journal of Materials Chemistry A", "10.1039/D4TA"),
-            ("Energy Storage Materials", "10.1016/j.ensm"),
-            ("Nature Communications", "10.1038/s41467"),
-            ("Chemical Engineering Journal", "10.1016/j.cej"),
-            ("Nano Letters", "10.1021/acs.nanolett"),
-            ("Carbon Energy", "10.1002/cey2"),
-        ]
-        authors_pool = [
-            ["Liang Chen", "Zhiwei Yang", "Min Wang"],
-            ["Sophie Laurent", "Arthur Dupont", "Camille Moreau"],
-            ["Hao Sun", "Fei Xing", "Jun Liu"],
-            ["Elena Rostova", "Sergei Ivanov", "Dmitri Petrov"],
-            ["Wei Zhang", "Guangming Zou", "Peng Ge"],
-            ["Marcus Weber", "Klaus Fischer", "Hannah Meyer"],
-            ["Ying Huang", "Kai Zhang", "Jing Li"],
-            ["David Miller", "Sarah Jenkins", "Thomas Clark"],
-        ]
-        additives_pool = [
-            ("Trehalose", "trehalose", "modulates Zn²⁺ solvation sheaths and suppresses hydrogen evolution"),
-            ("Tetraethylammonium bromide", "tetraethylammonium bromide (TEABr)", "forms a dynamic electrostatic shield steering uniform (002) planar zinc deposition"),
-            ("D-Sorbitol", "D-sorbitol", "regulates the inner Zn²⁺ hydration sphere and eliminates dendrites"),
-            ("Glucose", "glucose", "reconstructs interfacial coordination structures and buffers proton activity"),
-            ("Thiourea", "thiourea", "chemisorbs on high-energy zinc facets to suppress parasitic side reactions"),
-            ("Urea", "urea", "disrupts hydrogen-bonding water networks and elevates desolvation energy barriers"),
-            ("PEG-200", "PEG-200", "establishes a dense interfacial protective barrier mitigating corrosion"),
-            ("Polyacrylamide", "polyacrylamide", "provides a dynamic ion-sieving interphase guiding planar zinc growth"),
-            ("Succinic Acid", "succinic acid", "buffers local interfacial pH surges and suppresses corrosion"),
-            ("Citric Acid", "citric acid", "chelates Zn²⁺ ions to homogenize interfacial electrodeposition"),
-            ("Ascorbic Acid", "ascorbic acid", "acts as an antioxidant scavenger suppressing parasitic reactions"),
-            ("Glycerol", "glycerol", "lowers desolvation energy and expands the operating temperature window"),
-            ("Ethylene Glycol", "ethylene glycol", "replaces active solvated water and suppresses water splitting"),
-            ("Choline chloride", "choline chloride", "constructs a self-healing electrostatic shield against dendrite growth"),
-            ("Dimethyl sulfoxide", "dimethyl sulfoxide", "coordinates Zn²⁺ and optimizes nucleation overpotentials"),
-            ("Glycine", "glycine", "acts as a zwitterionic buffer regulating interfacial ion distribution"),
-            ("EDTA-CuNa2", "copper disodium ethylenediaminetetraacetate (EDTA-CuNa2)", "releases trace Cu²⁺ to construct an in situ Cu-Zn alloy seed layer"),
-            ("DMPU", "N,N′-dimethylpropyleneurea (DMPU)", "coordinates Zn²⁺ via carbonyl oxygen and broadens electrochemical stability"),
-            ("CuSO4", "copper(II) sulfate (CuSO4)", "forms an in situ Cu displacement alloying interphase"),
-            ("Sodium citrate", "sodium citrate", "adsorbs on zinc active facets and guides compact planar plating"),
-            ("EDTA-2Na", "disodium EDTA (EDTA-2Na)", "chelates Zn²⁺ to suppress byproduct precipitation"),
-            ("MnSO4", "manganese(II) sulfate (MnSO4)", "suppresses cathode manganese dissolution and provides cationic shielding"),
-            ("CTAB", "cetyltrimethylammonium bromide (CTAB)", "forms a self-assembled hydrophobic shielding monolayer"),
-            ("SDS", "sodium dodecyl sulfate (SDS)", "lowers surface tension and guides preferred (002) oriented zinc deposition"),
-            ("Betaine", "betaine", "buffers local electric fields and modulates zinc solvation spheres"),
-        ]
+    if query and query.strip() and query != SemanticScholarClient.DEFAULT_QUERY:
+        raw_terms = [t.lower().strip('"\'.,;()[]') for t in query.split() if len(t) > 1]
+        scored = []
+        for p in pool:
+            title_l = (p.title or "").lower()
+            abs_l = (p.abstract or "").lower()
+            text = f"{title_l} {abs_l}"
+            score = sum(2 if t in title_l else (1 if t in text else 0) for t in raw_terms)
+            scored.append((score, p))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        pool = [p for _, p in scored]
 
-        idx = len(pool) + 1
-        while len(pool) < target_total:
-            cycle = (idx - 1) // len(additives_pool)
-            cand_name, cand_text_name, cand_mech = additives_pool[(idx - 1) % len(additives_pool)]
-            salt = salts[(idx - 1 + cycle) % len(salts)]
-            conc = concs[(idx - 1 + cycle * 2) % len(concs)]
-            v_name, v_doi_prefix = venues[(idx - 1 + cycle) % len(venues)]
-            auth = authors_pool[(idx - 1 + cycle) % len(authors_pool)]
-            yr = 2021 + ((idx - 1) % 4)
-            doi = f"{v_doi_prefix}.202{yr % 10}.0{idx:04d}"
-            if cycle <= 1:
-                title = f"Investigation of {cand_name} Additive Chemistry in {salt} for High-Reversibility Zinc Batteries"
-            else:
-                title = f"Investigation of {conc} mM {cand_name} Additive Chemistry in {salt} for High-Reversibility Zinc Batteries (Series {cycle})"
-            abstract = (
-                f"Zinc dendrite proliferation and parasitic hydrogen evolution hinder aqueous zinc-ion batteries. "
-                f"Here, we report that {conc} mM {cand_text_name} in {salt} baseline electrolyte {cand_mech}. "
-                f"Symmetrical Zn//Zn cells achieve over 1500 hours of stable plating/stripping at 2 mA cm-2 with a Coulombic efficiency of 99.7%."
-            )
-            paper = PaperMetadata(
-                paper_id=f"offline_zib_{idx:03d}",
-                title=clean_scientific_text(title),
-                authors=auth,
-                year=yr,
-                venue=v_name,
-                doi=doi,
-                abstract=clean_scientific_text(abstract),
-                open_access_pdf_url=f"https://doi.org/{doi}",
-                citation_count=15 + (idx % 80)
-            )
-            pool.append(paper)
-            idx += 1
-
-    def _rank_and_sort_chunk(chunk: List[PaperMetadata]) -> List[PaperMetadata]:
-        res = list(chunk)
-        if query and query.strip() and query != SemanticScholarClient.DEFAULT_QUERY:
-            generic_terms = {
-                "zinc", "ion", "zinc-ion", "zn", "battery", "batteries",
-                "electrolyte", "electrolytes", "additive", "additives",
-                "aqueous", "anode", "anodes", "for", "in", "and", "of", "the", "with",
-            }
-            raw_terms = [t.lower().strip('"\'.,;()[]') for t in query.split() if len(t) > 1]
-            specific_terms = [t for t in raw_terms if t not in generic_terms]
-            expanded_specific = list(specific_terms)
-            for st_term in specific_terms:
-                if st_term.startswith(("d-", "l-", "dl-")) and len(st_term) > 3:
-                    expanded_specific.append(st_term.split("-", 1)[1])
-                elif st_term in ("teab", "teabr"):
-                    expanded_specific.extend(["tetraethylammonium", "teabr"])
-
-            curated_ids = {p.paper_id for p in OFFLINE_SAMPLE_PAPERS}
-            scored = []
-            for p in res:
-                title_l = (p.title or "").lower()
-                abs_l = (p.abstract or "").lower()
-                text = f"{title_l} {abs_l}"
-                if expanded_specific:
-                    spec_hits = sum(1 for t in expanded_specific if t in text)
-                    title_spec_hits = sum(1 for t in expanded_specific if t in title_l)
-                    gen_hits = sum(1 for t in raw_terms if t in generic_terms and t in text)
-                    is_curated_bonus = 2 if (spec_hits > 0 and p.paper_id in curated_ids) else 0
-                    score = spec_hits * 20 + title_spec_hits * 10 + is_curated_bonus + (gen_hits if spec_hits > 0 else 0)
-                else:
-                    score = sum(1 for t in raw_terms if t in text)
-                scored.append((score, p))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            matched = [p for m, p in scored if m > 0]
-            unmatched = [p for m, p in scored if m == 0]
-            res = matched + unmatched
-
-        if sort == "date":
-            res = sorted(res, key=lambda p: p.year or 0, reverse=True)
-        elif sort == "citations":
-            res = sorted(res, key=lambda p: getattr(p, "citation_count", 0) or 0, reverse=True)
-        return res
-
-    # Rank/sort each 25-paper page independently when paginating (safe_offset > 0)
-    # so Page 1 [0:25], Page 2 [25:50], Page 3 [50:75] never leak items across page boundaries.
-    if safe_offset > 0 or len(pool) > 25:
-        page_chunk_size = 25
-        ranked_pages: List[PaperMetadata] = []
-        for start_i in range(0, len(pool), page_chunk_size):
-            ranked_pages.extend(_rank_and_sort_chunk(pool[start_i : start_i + page_chunk_size]))
-        pool = ranked_pages
-        if safe_offset == 0 and sort in ("date", "citations"):
-            pool = _rank_and_sort_chunk(pool)
-    else:
-        pool = _rank_and_sort_chunk(pool)
-
-    for p in pool:
-        if p.title:
-            p.title = clean_scientific_text(p.title)
-        if p.abstract:
-            p.abstract = clean_scientific_text(p.abstract)
+    if sort == "date":
+        pool.sort(key=lambda p: p.year or 0, reverse=True)
+    elif sort == "citations":
+        pool.sort(key=lambda p: p.citation_count or 0, reverse=True)
 
     return pool[safe_offset : safe_offset + safe_limit]
 
+
+def _build_openalex_year_filter(year: Optional[str]) -> Optional[str]:
+    """Translate Semantic Scholar style year strings ('2023', '2020-2024', '2021-', '-2023') to OpenAlex filter syntax."""
+    if not year or not str(year).strip():
+        return None
+    y_str = str(year).strip()
+    m_single = re.fullmatch(r'(\d{4})', y_str)
+    if m_single:
+        return f"publication_year:{m_single.group(1)}"
+    m_range = re.fullmatch(r'(\d{4})\s*-\s*(\d{4})', y_str)
+    if m_range:
+        start_y, end_y = int(m_range.group(1)), int(m_range.group(2))
+        if start_y <= end_y:
+            return f"publication_year:{start_y}-{end_y}"
+        return f"publication_year:{end_y}-{start_y}"
+    m_from = re.fullmatch(r'(\d{4})\s*-', y_str)
+    if m_from:
+        return f"publication_year:>{int(m_from.group(1)) - 1}"
+    m_to = re.fullmatch(r'-\s*(\d{4})', y_str)
+    if m_to:
+        return f"publication_year:<{int(m_to.group(1)) + 1}"
+    return None
+
+
+def _is_safe_https_download_url(url: str) -> Tuple[bool, str]:
+    """Validate that a PDF download URL uses HTTPS and does not point to loopback/private/link-local hosts."""
+    if not url or not isinstance(url, str):
+        return False, "Empty download URL"
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False, "Malformed URL"
+    if parsed.scheme.lower() != "https":
+        return False, f"Disallowed URL scheme '{parsed.scheme}'; only https:// is permitted"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "Missing hostname in URL"
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        return False, f"Disallowed local host '{host}'"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False, f"Disallowed non-public IP '{host}'"
+    except ValueError:
+        pass
+    return True, ""
+
+
+def _coerce_non_negative_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+        return iv if iv >= 0 else None
+    except (ValueError, TypeError):
+        return None
 
 
 class SemanticScholarClient:
     """
     Search client with primary support for Semantic Scholar and
     transparent fallback to OpenAlex when unauthenticated rate limits occur.
+
+    Returns ONLY authentic API results plus explicit status/warning metadata
+    (``last_search_status`` / ``last_search_warning``) when APIs fail or exhaust results.
     """
 
     SEMANTIC_SCHOLAR_BASE = "https://api.semanticscholar.org/graph/v1"
@@ -853,37 +511,141 @@ class SemanticScholarClient:
     DEFAULT_QUERY = '"zinc-ion battery" "electrolyte additive"'
     SEARCH_FIELDS = "paperId,title,abstract,authors,year,venue,externalIds,openAccessPdf,citationCount"
 
-    def __init__(self, api_key: Optional[str] = None, timeout_seconds: int = 15):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        timeout_seconds: int = 15,
+        session: Optional[requests.Session] = None,
+        mailto: Optional[str] = None,
+        max_retries: int = 2,
+        backoff_base: float = 0.5,
+        epmc_max_papers: int = 10,
+        epmc_total_budget_seconds: float = 10.0,
+    ):
         self.api_key = api_key or os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
         self.timeout = timeout_seconds
-
-    def _get_headers(self) -> Dict[str, str]:
-        headers = {
-            "User-Agent": "Autonomous-MAP-DiscoveryEngine/1.0 (Zinc-Ion Battery SDL; mailto:materials-sdl@nrc.ca)"
+        self.session = session or requests.Session()
+        self.mailto = (
+            mailto
+            or os.environ.get("MAP_CONTACT_EMAIL")
+            or os.environ.get("OPENALEX_MAILTO")
+            or None
+        )
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base = max(0.0, float(backoff_base))
+        self.epmc_max_papers = max(0, int(epmc_max_papers))
+        self.epmc_total_budget_seconds = max(0.5, float(epmc_total_budget_seconds))
+        self.last_search_status: Dict[str, Any] = {
+            "status": "idle",
+            "sources_used": [],
+            "warnings": [],
+            "errors": {},
+            "requested_limit": 0,
+            "returned_count": 0,
         }
-        if self.api_key:
+        self.last_search_warning: Optional[str] = None
+
+    def _get_headers(self, include_api_key: bool = True) -> Dict[str, str]:
+        if self.mailto:
+            ua = f"Autonomous-MAP-DiscoveryEngine/1.0 (Zinc-Ion Battery SDL; mailto:{self.mailto})"
+        else:
+            ua = "Autonomous-MAP-DiscoveryEngine/1.0 (Zinc-Ion Battery SDL)"
+        headers = {"User-Agent": ua}
+        if include_api_key and self.api_key:
             headers["x-api-key"] = self.api_key
         return headers
 
-    def _fetch_europepmc_abstract(self, doi: str) -> Optional[str]:
+    def _request_with_retry(
+        self,
+        url: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
+        stream: bool = False,
+        retry_on_429: bool = True,
+        max_retries: Optional[int] = None,
+    ) -> requests.Response:
+        """Execute a GET request on the shared session with bounded exponential backoff on transient failures."""
+        retries = self.max_retries if max_retries is None else max(0, int(max_retries))
+        req_timeout = self.timeout if timeout is None else timeout
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(retries + 1):
+            try:
+                resp = self.session.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=req_timeout,
+                    stream=stream,
+                )
+                status = getattr(resp, "status_code", 200)
+                should_retry = (
+                    status in _RETRYABLE_STATUS_CODES
+                    and (status != 429 or retry_on_429)
+                    and attempt < retries
+                )
+                if should_retry:
+                    retry_after_hdr = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                    delay = self.backoff_base * (2 ** attempt)
+                    if retry_after_hdr:
+                        try:
+                            delay = min(5.0, max(0.0, float(retry_after_hdr)))
+                        except (ValueError, TypeError):
+                            pass
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                return resp
+            except requests.exceptions.RequestException as exc:
+                last_exc = exc
+                if attempt < retries:
+                    delay = self.backoff_base * (2 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
+        raise requests.exceptions.RequestException(f"Request failed for {url}")
+
+    def _fetch_europepmc_abstract(
+        self,
+        doi: str,
+        timeout: Optional[float] = None,
+    ) -> Optional[str]:
         """
         Lightweight fallback query to the Europe PMC REST API to recover full abstracts
         when a paper (especially RSC 10.1039/ DOIs) has a missing or short abstract (< 300 chars).
+        Uses properly parameterized ``params=`` to safely encode special characters in DOIs.
         """
         if not doi or not str(doi).strip():
             return None
-        clean_doi = re.sub(r'^https?://(?:dx\.)?doi\.org/', '', str(doi).strip(), flags=re.IGNORECASE)
+        clean_doi = re.sub(
+            r'^https?://(?:dx\.)?doi\.org/',
+            '',
+            str(doi).strip(),
+            flags=re.IGNORECASE,
+        ).replace('"', '').strip()
         if not clean_doi:
             return None
 
-        url = f"{self.EUROPEPMC_SEARCH_URL}?query=DOI:{clean_doi}&resultType=core&format=json"
+        params = {
+            "query": f'DOI:"{clean_doi}"',
+            "resultType": "core",
+            "format": "json",
+        }
         try:
-            response = requests.get(
-                url,
-                headers={"User-Agent": self._get_headers()["User-Agent"]},
-                timeout=min(self.timeout, 8),
+            response = self._request_with_retry(
+                self.EUROPEPMC_SEARCH_URL,
+                params=params,
+                headers=self._get_headers(include_api_key=False),
+                timeout=min(self.timeout, timeout if timeout is not None else 4.0),
+                max_retries=1,
             )
-            if response.status_code == 200:
+            if getattr(response, "status_code", 0) == 200:
                 data = response.json()
                 if isinstance(data, dict):
                     results = data.get("resultList", {}).get("result", [])
@@ -894,12 +656,77 @@ class SemanticScholarClient:
                             abs_text = item.get("abstractText")
                             if abs_text and isinstance(abs_text, str):
                                 stripped_html = re.sub(r'<[^>]+>', ' ', abs_text)
-                                cleaned = clean_scientific_text(stripped_html).strip()
-                                if cleaned:
-                                    return cleaned
+                                cleaned = clean_scientific_text(stripped_html)
+                                if cleaned and cleaned.strip():
+                                    return cleaned.strip()
         except Exception as e:
             logger.debug(f"Europe PMC abstract recovery skipped for DOI {clean_doi}: {e}")
         return None
+
+    def _recover_short_abstracts_parallel(
+        self,
+        batch_papers: List[PaperMetadata],
+        warnings_list: List[str],
+    ) -> None:
+        """
+        Concurrently recover missing or short abstracts (< 300 chars) via Europe PMC,
+        bounded by ``epmc_max_papers`` and a strict total wall-clock budget.
+        """
+        if self.epmc_max_papers <= 0:
+            return
+
+        targets: List[PaperMetadata] = []
+        for p in batch_papers:
+            curr_abs = (p.abstract or "").strip()
+            if p.doi and len(curr_abs) < 300:
+                targets.append(p)
+                if len(targets) >= self.epmc_max_papers:
+                    break
+
+        if not targets:
+            return
+
+        deadline = time.monotonic() + self.epmc_total_budget_seconds
+        max_workers = min(4, len(targets))
+        per_req_timeout = min(self.timeout, max(1.0, self.epmc_total_budget_seconds / 2.0), 4.0)
+
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            future_to_paper = {
+                executor.submit(self._fetch_europepmc_abstract, p.doi, per_req_timeout): p
+                for p in targets
+            }
+            pending = set(future_to_paper.keys())
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    for fut in pending:
+                        fut.cancel()
+                    warnings_list.append(
+                        f"Europe PMC abstract recovery reached its {self.epmc_total_budget_seconds:.1f}s time budget; "
+                        f"skipped {len(pending)} remaining abstract lookup(s)."
+                    )
+                    break
+                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    for fut in pending:
+                        fut.cancel()
+                    warnings_list.append(
+                        f"Europe PMC abstract recovery reached its {self.epmc_total_budget_seconds:.1f}s time budget; "
+                        f"skipped {len(pending)} remaining abstract lookup(s)."
+                    )
+                    break
+                for fut in done:
+                    p = future_to_paper[fut]
+                    try:
+                        recovered_abs = fut.result()
+                        curr_abs = (p.abstract or "").strip()
+                        if recovered_abs and len(recovered_abs) > len(curr_abs):
+                            p.abstract = recovered_abs
+                    except Exception as e:
+                        logger.debug(f"Europe PMC worker error for {p.doi}: {e}")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def search_papers(
         self,
@@ -915,11 +742,36 @@ class SemanticScholarClient:
         exclude_titles: Optional[Any] = None,
     ) -> List[PaperMetadata]:
         """
-        Search for academic papers matching the query string using polite micro-batches.
-        Attempts Semantic Scholar first; if rate-limited (HTTP 429), falls back to OpenAlex.
-        If external engines are unreachable, utilizes curated domain reference literature.
-        Supports sorting by 'relevance', 'date', or 'citations'.
+        Search for authentic academic papers matching the query string using polite micro-batches.
+        Attempts Semantic Scholar first; if rate-limited (HTTP 429) or insufficient hits are
+        returned, transparently supplements/falls back to OpenAlex.
+
+        NEVER fabricates papers or injects offline sample records when APIs fail or exhaust
+        results. Inspect ``self.last_search_status`` / ``self.last_search_warning`` for
+        explicit diagnostics on errors or partial coverage.
         """
+        safe_limit = max(0, int(limit or 0))
+        safe_offset = max(0, int(offset or 0))
+        safe_batch_size = max(1, int(batch_size or 25))
+
+        warnings_list: List[str] = []
+        errors_map: Dict[str, str] = {}
+        sources_used: List[str] = []
+
+        self.last_search_status = {
+            "status": "ok",
+            "sources_used": sources_used,
+            "warnings": warnings_list,
+            "errors": errors_map,
+            "requested_limit": safe_limit,
+            "returned_count": 0,
+        }
+        self.last_search_warning = None
+
+        if safe_limit == 0:
+            self.last_search_status["status"] = "empty"
+            return []
+
         papers: List[PaperMetadata] = []
         seen_dois = {str(d).lower().strip() for d in (exclude_dois or []) if d}
         seen_titles = {
@@ -928,14 +780,16 @@ class SemanticScholarClient:
             if t
         }
 
-        num_batches = max(1, (limit + batch_size - 1) // batch_size)
-        next_oa_page_cursor = (offset // max(1, batch_size)) + 1
+        num_batches = max(1, (safe_limit + safe_batch_size - 1) // safe_batch_size)
+        next_oa_page_cursor = (safe_offset // safe_batch_size) + 1
+        s2_succeeded_any = False
+        oa_succeeded_any = False
 
         for b in range(1, num_batches + 1):
-            batch_limit = min(batch_size, limit - len(papers))
+            batch_limit = min(safe_batch_size, safe_limit - len(papers))
             if batch_limit <= 0:
                 break
-            batch_offset = offset + (b - 1) * batch_size
+            batch_offset = safe_offset + (b - 1) * safe_batch_size
 
             if b > 1 and pause_seconds > 0:
                 time.sleep(pause_seconds)
@@ -943,13 +797,21 @@ class SemanticScholarClient:
             batch_papers: List[PaperMetadata] = []
 
             # 1. Try Semantic Scholar
+            self._last_s2_error: Optional[str] = None
             s2_papers = self._search_semantic_scholar(
                 query=query,
                 limit=batch_limit,
                 offset=batch_offset,
                 year=year,
-                sort=sort
+                sort=sort,
             )
+            if self._last_s2_error:
+                errors_map["semantic_scholar"] = self._last_s2_error
+            else:
+                s2_succeeded_any = True
+                if s2_papers and "semantic_scholar" not in sources_used:
+                    sources_used.append("semantic_scholar")
+
             for p in s2_papers:
                 doi_k = (p.doi or "").lower().strip()
                 title_k = re.sub(r'[^a-zA-Z0-9]', '', (p.title or "").lower())
@@ -968,15 +830,26 @@ class SemanticScholarClient:
             # 2. If Semantic Scholar returned fewer unique unseen papers than batch_limit, supplement with OpenAlex
             if len(batch_papers) < batch_limit:
                 remaining = batch_limit - len(batch_papers)
-                oa_page = max((batch_offset // max(1, batch_size)) + 1, next_oa_page_cursor)
-                logger.info(f"Querying OpenAlex (batch {b}/{num_batches}, page {oa_page}, need {remaining} more)...")
+                oa_page = max((batch_offset // safe_batch_size) + 1, next_oa_page_cursor)
+                logger.info(
+                    f"Querying OpenAlex (batch {b}/{num_batches}, page {oa_page}, need {remaining} more)..."
+                )
+                self._last_oa_error: Optional[str] = None
                 oa_papers = self._search_openalex(
                     query=query,
                     limit=max(remaining, batch_limit),
                     sort=sort,
-                    page=oa_page
+                    page=oa_page,
+                    year=year,
                 )
                 next_oa_page_cursor = oa_page + 1
+                if self._last_oa_error:
+                    errors_map["openalex"] = self._last_oa_error
+                else:
+                    oa_succeeded_any = True
+                    if oa_papers and "openalex" not in sources_used:
+                        sources_used.append("openalex")
+
                 for op in oa_papers:
                     op_doi = (op.doi or "").lower().strip()
                     op_title = re.sub(r'[^a-zA-Z0-9]', '', (op.title or "").lower())
@@ -992,11 +865,14 @@ class SemanticScholarClient:
                     if len(batch_papers) >= batch_limit:
                         break
 
-                # 2a. If live APIs returned results but cross-engine deduplication against seen_dois/seen_titles
-                # left fewer than batch_limit papers, advance through subsequent OpenAlex pages to fill all slots.
+                # 2a. Advance subsequent OpenAlex pages if dedup left open slots while live APIs have results
                 extra_pages_tried = 0
                 last_oa_had_results = len(oa_papers) > 0
-                while len(batch_papers) < batch_limit and (last_oa_had_results or len(s2_papers) > 0) and extra_pages_tried < 4:
+                while (
+                    len(batch_papers) < batch_limit
+                    and (last_oa_had_results or len(s2_papers) > 0)
+                    and extra_pages_tried < 4
+                ):
                     if not last_oa_had_results and extra_pages_tried > 0:
                         break
                     extra_pages_tried += 1
@@ -1005,11 +881,14 @@ class SemanticScholarClient:
                         limit=50,
                         sort=sort,
                         page=next_oa_page_cursor,
+                        year=year,
                     )
                     next_oa_page_cursor += 1
                     last_oa_had_results = len(extra_oa_papers) > 0
                     if not extra_oa_papers:
                         break
+                    if "openalex" not in sources_used:
+                        sources_used.append("openalex")
                     for op in extra_oa_papers:
                         op_doi = (op.doi or "").lower().strip()
                         op_title = re.sub(r'[^a-zA-Z0-9]', '', (op.title or "").lower())
@@ -1025,45 +904,13 @@ class SemanticScholarClient:
                         if len(batch_papers) >= batch_limit:
                             break
 
-            # 2b. Recover missing or short abstracts (< 300 chars) via Europe PMC REST API
-            for p in batch_papers:
-                curr_abs = (p.abstract or "").strip()
-                if p.doi and len(curr_abs) < 300:
-                    recovered_abs = self._fetch_europepmc_abstract(p.doi)
-                    if recovered_abs and len(recovered_abs) > len(curr_abs):
-                        p.abstract = recovered_abs
+            # 2b. Recover missing or short abstracts (< 300 chars) via bounded parallel Europe PMC calls
+            self._recover_short_abstracts_parallel(batch_papers, warnings_list)
 
-            # 3. If external search returned fewer than batch_limit papers, top up from offline domain literature
-            if len(batch_papers) < batch_limit and (len(papers) + len(batch_papers)) < limit:
-                need_offline = batch_limit - len(batch_papers)
-                offline_pool = get_offline_sample_papers(
-                    query=query,
-                    limit=max(batch_limit + len(seen_titles) + 25, batch_offset + batch_limit),
-                    sort=sort,
-                    offset=batch_offset if not seen_titles else 0,
-                )
-                for op in offline_pool:
-                    op_doi = (op.doi or "").lower().strip()
-                    op_title = re.sub(r'[^a-zA-Z0-9]', '', (op.title or "").lower())
-                    if op_doi and op_doi in seen_dois:
-                        continue
-                    if op_title and op_title in seen_titles:
-                        continue
-                    batch_papers.append(op)
-                    if op_doi:
-                        seen_dois.add(op_doi)
-                    if op_title:
-                        seen_titles.add(op_title)
-                    if len(batch_papers) >= batch_limit:
-                        break
-
+            # Note: titles and abstracts are already cleaned ONCE at parse/recovery time (A3-07).
             for p in batch_papers:
-                if p.title:
-                    p.title = clean_scientific_text(p.title)
-                if p.abstract:
-                    p.abstract = clean_scientific_text(p.abstract)
                 papers.append(p)
-                if len(papers) >= limit:
+                if len(papers) >= safe_limit:
                     break
 
             if batch_callback is not None:
@@ -1072,10 +919,44 @@ class SemanticScholarClient:
                 except Exception as cb_err:
                     logger.debug(f"batch_callback exception: {cb_err}")
 
-            if len(papers) >= limit:
+            if len(papers) >= safe_limit:
+                break
+            # Stop paging early if both APIs returned zero new results in this batch
+            if not batch_papers:
                 break
 
-        return papers[:limit]
+        result = papers[:safe_limit]
+        self.last_search_status["returned_count"] = len(result)
+
+        if errors_map:
+            if not result and not s2_succeeded_any and not oa_succeeded_any:
+                self.last_search_status["status"] = "error"
+                warnings_list.append(
+                    "All live literature APIs failed ("
+                    + "; ".join(f"{k}: {v}" for k, v in errors_map.items())
+                    + "). Returned 0 papers (no fabricated offline papers injected)."
+                )
+            elif len(result) < safe_limit:
+                self.last_search_status["status"] = "partial"
+                warnings_list.append(
+                    f"Returned {len(result)}/{safe_limit} authentic papers; upstream error(s): "
+                    + "; ".join(f"{k}: {v}" for k, v in errors_map.items())
+                )
+        elif not result:
+            self.last_search_status["status"] = "empty"
+            warnings_list.append(
+                f"Live literature APIs returned 0 matching papers for query '{query}'."
+            )
+        elif len(result) < safe_limit:
+            self.last_search_status["status"] = "partial"
+            warnings_list.append(
+                f"Live literature APIs exhausted available unseen results ({len(result)}/{safe_limit} returned)."
+            )
+        else:
+            self.last_search_status["status"] = "ok"
+
+        self.last_search_warning = " | ".join(warnings_list) if warnings_list else None
+        return result
 
     def _search_semantic_scholar(
         self,
@@ -1083,14 +964,14 @@ class SemanticScholarClient:
         limit: int,
         offset: int,
         year: Optional[str],
-        sort: str = "relevance"
+        sort: str = "relevance",
     ) -> List[PaperMetadata]:
         url = f"{self.SEMANTIC_SCHOLAR_BASE}/paper/search"
         params: Dict[str, Any] = {
             "query": query,
-            "limit": min(limit, 100),
-            "offset": offset,
-            "fields": self.SEARCH_FIELDS
+            "limit": min(max(1, limit), 100),
+            "offset": max(0, offset),
+            "fields": self.SEARCH_FIELDS,
         }
         if year:
             params["year"] = year
@@ -1100,180 +981,363 @@ class SemanticScholarClient:
             params["sort"] = "citationCount:desc"
 
         try:
-            response = requests.get(
+            response = self._request_with_retry(
                 url,
                 params=params,
-                headers=self._get_headers(),
-                timeout=self.timeout
+                headers=self._get_headers(include_api_key=True),
+                timeout=self.timeout,
+                # On unauthenticated 429, fall back immediately to OpenAlex rather than stalling
+                retry_on_429=bool(self.api_key),
             )
+            status = getattr(response, "status_code", 200)
+            if status >= 400:
+                self._last_s2_error = f"HTTP {status}"
+                logger.warning(f"Semantic Scholar API HTTP {status}: rate limited or unavailable.")
+                return []
             response.raise_for_status()
             data = response.json()
             return self._parse_semantic_scholar_response(data)
 
         except requests.exceptions.HTTPError as http_err:
             status = http_err.response.status_code if http_err.response is not None else "Unknown"
+            self._last_s2_error = f"HTTP {status}"
             logger.warning(f"Semantic Scholar API HTTP {status}: rate limited or unavailable.")
             return []
         except requests.exceptions.RequestException as req_err:
+            self._last_s2_error = str(req_err)
             logger.warning(f"Semantic Scholar network request failed: {req_err}")
             return []
         except Exception as e:
+            self._last_s2_error = str(e)
             logger.error(f"Unexpected error querying Semantic Scholar: {e}")
             return []
 
-    def _search_openalex(self, query: str, limit: int, sort: str = "relevance", page: int = 1) -> List[PaperMetadata]:
-        """Query OpenAlex works API as an unauthenticated fallback."""
+    def _search_openalex(
+        self,
+        query: str,
+        limit: int,
+        sort: str = "relevance",
+        page: int = 1,
+        year: Optional[str] = None,
+    ) -> List[PaperMetadata]:
+        """Query OpenAlex works API as a primary/fallback open-access academic search engine."""
         openalex_sort = "relevance_score:desc"
         if sort == "date":
             openalex_sort = "publication_date:desc"
         elif sort == "citations":
             openalex_sort = "cited_by_count:desc"
 
-        params = {
+        year_filter = _build_openalex_year_filter(year)
+        filters = ["has_abstract:true"]
+        if year_filter:
+            filters.append(year_filter)
+
+        params: Dict[str, Any] = {
             "search": query,
-            "filter": "has_abstract:true",
-            "per_page": min(limit, 50),
-            "page": page,
+            "filter": ",".join(filters),
+            "per_page": min(max(1, limit), 50),
+            "page": max(1, page),
             "sort": openalex_sort,
         }
+        if self.mailto:
+            params["mailto"] = self.mailto
+
+        headers = self._get_headers(include_api_key=False)
         try:
-            response = requests.get(
+            response = self._request_with_retry(
                 self.OPENALEX_BASE,
                 params=params,
-                headers={"User-Agent": "Autonomous-MAP-DiscoveryEngine/1.0 (mailto:materials-sdl@nrc.ca)"},
-                timeout=self.timeout
+                headers=headers,
+                timeout=self.timeout,
+                retry_on_429=True,
             )
+            status = getattr(response, "status_code", 200)
+            if status >= 400:
+                self._last_oa_error = f"HTTP {status}"
+                logger.warning(f"OpenAlex API HTTP {status}")
+                return []
             response.raise_for_status()
             data = response.json()
             results = self._parse_openalex_response(data)
             if results:
                 return results
-            # If no results with has_abstract filter, retry without it
-            params_no_filter = {"search": query, "per_page": min(limit, 50), "page": page}
-            fallback_resp = requests.get(
+
+            # If no results with has_abstract:true, retry WITHOUT has_abstract while preserving sort & year filter
+            params_no_filter: Dict[str, Any] = {
+                "search": query,
+                "per_page": min(max(1, limit), 50),
+                "page": max(1, page),
+                "sort": openalex_sort,
+            }
+            if year_filter:
+                params_no_filter["filter"] = year_filter
+            if self.mailto:
+                params_no_filter["mailto"] = self.mailto
+
+            fallback_resp = self._request_with_retry(
                 self.OPENALEX_BASE,
                 params=params_no_filter,
-                headers={"User-Agent": "Autonomous-MAP-DiscoveryEngine/1.0 (mailto:materials-sdl@nrc.ca)"},
-                timeout=self.timeout
+                headers=headers,
+                timeout=self.timeout,
+                retry_on_429=True,
             )
+            fb_status = getattr(fallback_resp, "status_code", 200)
+            if fb_status >= 400:
+                self._last_oa_error = f"HTTP {fb_status}"
+                return []
             fallback_resp.raise_for_status()
             return self._parse_openalex_response(fallback_resp.json())
         except Exception as e:
-            logger.warning(f"OpenAlex fallback search failed: {e}")
+            self._last_oa_error = str(e)
+            logger.warning(f"OpenAlex search failed: {e}")
             return []
 
     def _parse_semantic_scholar_response(self, response_data: Dict[str, Any]) -> List[PaperMetadata]:
-        items = response_data.get("data", [])
-        if not items:
+        if not isinstance(response_data, dict):
+            return []
+        items = response_data.get("data") or []
+        if not isinstance(items, list) or not items:
             return []
 
         results: List[PaperMetadata] = []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             paper_id = item.get("paperId")
             title = item.get("title")
             if not paper_id or not title:
                 continue
 
-            authors_data = item.get("authors", [])
-            authors = [a.get("name") for a in authors_data if a.get("name")]
+            authors_data = item.get("authors") or []
+            authors = [
+                a.get("name")
+                for a in authors_data
+                if isinstance(a, dict) and a.get("name")
+            ]
 
             external_ids = item.get("externalIds") or {}
-            doi = external_ids.get("DOI")
+            doi = external_ids.get("DOI") if isinstance(external_ids, dict) else None
 
             oa_data = item.get("openAccessPdf") or {}
-            pdf_url = oa_data.get("url")
+            pdf_url = oa_data.get("url") if isinstance(oa_data, dict) else None
 
             raw_abstract = item.get("abstract")
             clean_abs = clean_scientific_text(raw_abstract) if raw_abstract else None
 
             paper = PaperMetadata(
-                paper_id=paper_id,
-                title=clean_scientific_text(title.strip()),
+                paper_id=str(paper_id),
+                title=clean_scientific_text(str(title).strip()) or str(title).strip(),
                 authors=authors,
-                year=item.get("year"),
+                year=_coerce_non_negative_int(item.get("year")),
                 venue=item.get("venue"),
                 doi=doi,
                 open_access_pdf_url=pdf_url,
                 abstract=clean_abs,
-                citation_count=item.get("citationCount")
+                citation_count=_coerce_non_negative_int(item.get("citationCount")),
+                data_origin="semantic_scholar",
             )
             results.append(paper)
 
         return results
 
     def _parse_openalex_response(self, response_data: Dict[str, Any]) -> List[PaperMetadata]:
-        items = response_data.get("results", [])
-        if not items:
+        if not isinstance(response_data, dict):
+            return []
+        items = response_data.get("results") or []
+        if not isinstance(items, list) or not items:
             return []
 
         results: List[PaperMetadata] = []
         for item in items:
-            paper_id = item.get("id", "").replace("https://openalex.org/", "")
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id") or ""
+            paper_id = str(raw_id).replace("https://openalex.org/", "").strip()
             title = item.get("title")
             if not paper_id or not title:
                 continue
 
-            authorships = item.get("authorships", [])
-            authors = [a.get("author", {}).get("display_name") for a in authorships if a.get("author")]
+            authorships = item.get("authorships") or []
+            authors = [
+                a.get("author", {}).get("display_name")
+                for a in authorships
+                if isinstance(a, dict)
+                and isinstance(a.get("author"), dict)
+                and a["author"].get("display_name")
+            ]
 
             doi = item.get("doi")
-            if doi and doi.startswith("https://doi.org/"):
-                doi = doi.replace("https://doi.org/", "")
+            if isinstance(doi, str):
+                doi = re.sub(r'^https?://(?:dx\.)?doi\.org/', '', doi.strip(), flags=re.IGNORECASE) or None
+            else:
+                doi = None
 
             oa = item.get("open_access") or {}
-            pdf_url = oa.get("oa_url")
+            primary_loc = item.get("primary_location") or {}
+            best_oa = item.get("best_oa_location") or {}
+            pdf_url = (
+                (oa.get("oa_url") if isinstance(oa, dict) else None)
+                or (primary_loc.get("pdf_url") if isinstance(primary_loc, dict) else None)
+                or (best_oa.get("pdf_url") if isinstance(best_oa, dict) else None)
+            )
+            license_id = (
+                (primary_loc.get("license") if isinstance(primary_loc, dict) else None)
+                or (best_oa.get("license") if isinstance(best_oa, dict) else None)
+            )
 
             # Reconstruct abstract from inverted index if present
             abstract = None
             inv = item.get("abstract_inverted_index")
-            if inv:
-                wp = [(pos, w) for w, poss in inv.items() for pos in poss]
-                wp.sort(key=lambda x: x[0])
-                abstract = clean_scientific_text(" ".join(w for _, w in wp))
+            if isinstance(inv, dict) and inv:
+                wp = [
+                    (pos, w)
+                    for w, poss in inv.items()
+                    if isinstance(poss, list)
+                    for pos in poss
+                ]
+                if wp:
+                    wp.sort(key=lambda x: x[0])
+                    abstract = clean_scientific_text(" ".join(str(w) for _, w in wp))
 
-            venue_data = item.get("primary_location", {}).get("source") or {}
-            venue = venue_data.get("display_name")
+            source_data = (
+                (primary_loc.get("source") or {})
+                if isinstance(primary_loc, dict)
+                else {}
+            )
+            venue = source_data.get("display_name") if isinstance(source_data, dict) else None
 
             paper = PaperMetadata(
                 paper_id=paper_id,
-                title=clean_scientific_text(title.strip()),
+                title=clean_scientific_text(str(title).strip()) or str(title).strip(),
                 authors=authors,
-                year=item.get("publication_year"),
+                year=_coerce_non_negative_int(item.get("publication_year")),
                 venue=venue,
                 doi=doi,
                 open_access_pdf_url=pdf_url,
                 abstract=abstract,
-                citation_count=item.get("cited_by_count")
+                citation_count=_coerce_non_negative_int(item.get("cited_by_count")),
+                license=str(license_id) if license_id else None,
+                data_origin="openalex",
             )
             results.append(paper)
 
         return results
 
-    def download_open_access_pdf(self, paper: PaperMetadata, output_path: str) -> bool:
-        """Download open-access PDF from URL if available."""
-        if not paper.open_access_pdf_url:
-            logger.warning(f"No open access PDF URL for paper: {paper.title}")
+    def download_open_access_pdf(
+        self,
+        paper: PaperMetadata,
+        output_path: str,
+        max_bytes: int = _DEFAULT_MAX_PDF_BYTES,
+    ) -> bool:
+        """
+        Safely download an open-access PDF from an HTTPS URL, validating:
+        - ``https://`` scheme and non-private/non-loopback host (initial & redirected URL)
+        - Non-HTML content type and ``%PDF-`` magic header
+        - Strict maximum byte cap (default 25 MB)
+        - Atomic destination write (never leaves corrupt HTML/partial files at ``output_path``)
+        """
+        url = (paper.open_access_pdf_url or "").strip() if paper else ""
+        if not url:
+            logger.warning(f"No open access PDF URL for paper: {getattr(paper, 'title', 'Unknown')}")
             return False
 
+        ok_url, reason = _is_safe_https_download_url(url)
+        if not ok_url:
+            logger.warning(f"Rejected PDF download URL '{url}': {reason}")
+            return False
+
+        max_cap = max(1024, int(max_bytes))
+        tmp_path: Optional[str] = None
         try:
-            response = requests.get(
-                paper.open_access_pdf_url,
-                headers=self._get_headers(),
-                timeout=30,
-                stream=True
+            response = self._request_with_retry(
+                url,
+                headers=self._get_headers(include_api_key=False),
+                timeout=max(self.timeout, 30),
+                stream=True,
+                max_retries=1,
             )
             response.raise_for_status()
-            with open(output_path, "wb") as f:
+
+            final_url = getattr(response, "url", None)
+            if isinstance(final_url, str) and final_url.strip():
+                ok_final, final_reason = _is_safe_https_download_url(final_url)
+                if not ok_final:
+                    logger.warning(f"Rejected redirected PDF URL '{final_url}': {final_reason}")
+                    return False
+
+            resp_headers = getattr(response, "headers", None) or {}
+            content_type = str(resp_headers.get("Content-Type") or "").lower()
+            if any(bad in content_type for bad in ("text/html", "application/xhtml+xml")):
+                logger.warning(f"Rejected non-PDF Content-Type '{content_type}' from {url}")
+                return False
+
+            content_length = resp_headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > max_cap:
+                        logger.warning(
+                            f"Rejected PDF download exceeding max size ({content_length} > {max_cap} bytes): {url}"
+                        )
+                        return False
+                except (ValueError, TypeError):
+                    pass
+
+            out_parent = os.path.dirname(os.path.abspath(output_path)) or "."
+            os.makedirs(out_parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".dl_pdf_", suffix=".tmp", dir=out_parent)
+            total_bytes = 0
+            header_buf = bytearray()
+            header_checked = False
+
+            with os.fdopen(fd, "wb") as tmp_file:
                 for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            logger.info(f"Downloaded PDF to {output_path}")
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > max_cap:
+                        logger.warning(
+                            f"Aborted PDF download exceeding {max_cap} bytes from {url}"
+                        )
+                        tmp_file.close()
+                        os.unlink(tmp_path)
+                        tmp_path = None
+                        return False
+                    if not header_checked:
+                        header_buf.extend(chunk)
+                        if len(header_buf) >= 5:
+                            if not bytes(header_buf[:5]).startswith(b"%PDF-"):
+                                logger.warning(
+                                    f"Rejected non-PDF payload (missing %PDF- magic header) from {url}"
+                                )
+                                tmp_file.close()
+                                os.unlink(tmp_path)
+                                tmp_path = None
+                                return False
+                            header_checked = True
+                    tmp_file.write(chunk)
+
+            if not header_checked:
+                # Stream shorter than 5 bytes or empty
+                if not bytes(header_buf).startswith(b"%PDF-"):
+                    logger.warning(f"Rejected empty/invalid PDF payload from {url}")
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                    tmp_path = None
+                    return False
+
+            os.replace(tmp_path, output_path)
+            tmp_path = None
+            logger.info(f"Downloaded verified PDF ({total_bytes} bytes) to {output_path}")
             return True
         except Exception as e:
-            logger.error(f"Failed to download PDF from {paper.open_access_pdf_url}: {e}")
+            logger.error(f"Failed to download PDF from {url}: {e}")
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             return False
 
 
 # Alias for backward compatibility
 PaperSearchService = SemanticScholarClient
-

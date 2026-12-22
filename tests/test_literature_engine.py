@@ -1,295 +1,297 @@
 """
-Unit and integration tests for the Literature Discovery and Extraction Engine.
-Module 1: Materials Acceleration Platform (MAP) for Zinc-Ion Batteries (ZIB).
-
-Following strict Test-Driven Development (TDD) rules.
-Tests cover:
-- Pydantic schema validation & normalization
-- RDKit similarity calculations & candidate ranking
-- Domain text extraction with realistic battery literature mocks
-- Semantic Scholar API search client & response parsing
-- PDF text extraction
-- End-to-end Literature Discovery Engine pipeline
+Dedicated offline unit & integration tests for LiteratureDiscoveryEngine and
+Phase 1A -> Phase 2 handoff integrity (deduplicated from tests/test_discovery.py; A3-01, A3-03, A3-07, A3-09).
 """
 
 import io
 import json
-import pytest
 from unittest.mock import MagicMock, patch
-from pydantic import ValidationError
+import pytest
 
-from models import (
-    Concentration,
-    ZincIonBatteryContext,
-    CyclingCondition,
-    PerformanceMetrics,
-    ExtractedAdditive,
-    CandidateMolecule,
-    PaperMetadata,
-    ExtractionResult,
+from discovery.literature_engine import (
+    LiteratureDiscoveryEngine,
+    format_cli_output,
+    parse_llm_response,
 )
-from discovery.similarity import RDKitSimilarityEngine, CURATED_ZIB_ADDITIVES
-from discovery.search import SemanticScholarClient
-from discovery.extractor import PaperExtractor
-from discovery.literature_engine import LiteratureDiscoveryEngine
+from discovery.pubchem_client import PubChemClient, reset_pubchem_cache
+from models import (
+    CandidateMolecule,
+    Concentration,
+    ExtractedAdditive,
+    ExtractionResult,
+    PaperMetadata,
+    ZincIonBatteryContext,
+)
 
 
-# ============================================================================
-# 1. SCHEMA VALIDATION TESTS
-# ============================================================================
-
-def test_concentration_normalization():
-    """Test concentration unit normalization."""
-    c1 = Concentration(value=10.0, unit="mM", raw_text="10 mM")
-    assert c1.value == 10.0
-    assert c1.unit == "mM"
-
-    c2 = Concentration(value=5.0, unit="mM", raw_text="5 mm")
-    assert c2.unit == "mM"
-
-    c3 = Concentration(value=2.5, unit="wt%", raw_text="2.5 wt%")
-    assert c3.unit == "wt%"
-
-    c4 = Concentration(value=1.2, unit="g/L", raw_text="1.2 g/l")
-    assert c4.unit == "g/L"
+@pytest.fixture(autouse=True)
+def _isolate_runtime_cache(tmp_path):
+    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
+    yield
+    reset_pubchem_cache(None)
 
 
-def test_extracted_additive_schema_valid():
-    """Verify ExtractedAdditive model with realistic battery data."""
-    additive = ExtractedAdditive(
-        name="Trehalose",
-        iupac_name="(2R,3S,4S,5R,6R)-2-(hydroxymethyl)-6-[(2R,3R,4S,5S,6R)-3,4,5-trihydroxy-6-(hydroxymethyl)oxan-2-yl]oxyoxane-3,4,5-triol",
-        smiles="C(C1C(C(C(C(O1)OC2C(C(C(C(O2)CO)O)O)O)O)O)O)O",
+def test_run_demo_pipeline_uses_verified_cc_by_sample():
+    """A3-01 / A3-03: run_demo_pipeline loads verified CC-BY-4.0 sample (no fabricated Nature Energy DOI)."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    result = engine.run_demo_pipeline()
+    assert isinstance(result, ExtractionResult)
+    assert result.paper_metadata.doi == "10.3390/batteries10030097"
+    assert result.paper_metadata.license == "CC-BY-4.0"
+    assert result.paper_metadata.data_origin == "verified_oa_sample"
+    assert result.paper_metadata.venue == "Batteries"
+    assert "10.1038/s41560-024-00000-0" not in (result.paper_metadata.doi or "")
+    assert len(result.additives) == 1
+    assert result.additives[0].name == "Sodium citrate"
+    assert result.additives[0].optimal_concentration.value == pytest.approx(1.0)
+    assert result.additives[0].evidence_verified is True
+
+
+def test_a3_03_nanomaterial_smiles_none_never_resolves_to_methane():
+    """A3-03: Graphene oxide & polymers with smiles=None must never resolve to methane 'C' or bogus ESOL."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    go_add = ExtractedAdditive(
+        name="Graphene oxide",
+        smiles=None,
+        optimal_concentration=Concentration(value=0.5, unit="mg/mL", raw_text="0.5 mg/mL"),
+        functional_groups=["2D nanomaterial"],
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    pam_add = ExtractedAdditive(
+        name="Polyacrylamide",
+        smiles=None,
+        optimal_concentration=Concentration(value=2.0, unit="wt%", raw_text="2.0 wt%"),
+        functional_groups=["polymer"],
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+
+    with patch.object(engine.similarity_engine, "resolve_chemical_name_to_smiles", return_value="C") as mock_res:
+        t1, t2 = engine.generate_two_tier_candidates([go_add, pam_add], use_pubchem=False)
+        mock_res.assert_not_called()
+        recs = engine.recommend_candidates_from_additives([go_add, pam_add], use_pubchem=False)
+        mock_res.assert_not_called()
+        analogues = engine.recommend_candidates_for_additive(go_add, use_pubchem=False)
+        mock_res.assert_not_called()
+
+    assert len(t1) == 2
+    assert t2 == []
+    assert analogues == []
+    for cand in t1 + recs:
+        assert cand.smiles == ""
+        assert cand.molecular_weight == 0.0
+        assert cand.logs is None
+        assert "Non-small-molecule" in cand.sdl_formulation_notes
+
+
+def test_a3_03_esol_gated_everywhere_no_bogus_logs_or_minus_two():
+    """A3-03: Ionic salts (Sodium citrate) receive logs=None (never 7.862); invalid SMILES never gets -2.0."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    sc_add = ExtractedAdditive(
+        name="Sodium citrate",
+        smiles="[Na+].[Na+].[Na+].C(C(=O)[O-])C(CC(=O)[O-])(C(=O)[O-])O",
+        optimal_concentration=Concentration(value=1.0, unit="mM", raw_text="1.0 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    bad_smiles_add = ExtractedAdditive(
+        name="Custom Unresolved Complex",
+        smiles="NOT_VALID_SMILES",
+        optimal_concentration=Concentration(value=5.0, unit="mM", raw_text="5.0 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+
+    t1, _ = engine.generate_two_tier_candidates([sc_add, bad_smiles_add], use_pubchem=False)
+    by_name = {c.name: c for c in t1}
+    assert by_name["Sodium citrate"].logs is None
+    assert "Outside ESOL domain" in by_name["Sodium citrate"].sdl_formulation_notes
+    assert by_name["Custom Unresolved Complex"].logs is None
+
+    recs = engine.recommend_candidates_from_additives([sc_add, bad_smiles_add], use_pubchem=False)
+    rec_by_name = {c.name: c for c in recs if c.is_literature_additive}
+    assert rec_by_name["Sodium citrate"].logs is None
+    assert rec_by_name["Custom Unresolved Complex"].logs is None
+
+
+def test_a3_03_tier2_sort_order_prefers_higher_solubility_and_handles_zero_and_none():
+    """A3-03: Equal-Tanimoto Tier-2 candidates sort logs=+1.0 > logs=0.0 > logs=-4.0 > logs=None."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    parent = ExtractedAdditive(
+        name="Glycerol",
+        smiles="OCC(O)CO",
         optimal_concentration=Concentration(value=10.0, unit="mM", raw_text="10 mM"),
-        concentration_range_tested=[Concentration(value=10.0, unit="mM", raw_text="10 mM")],
-        functional_groups=["hydroxyl"],
-        primary_mechanisms=[
-            "Zn²⁺ solvation sheath modulation",
-            "HER suppression",
-            "Dendrite inhibition",
-        ],
-        mechanism_summary="Trehalose molecules replace active water in the inner Zn²⁺ solvation sheath.",
-        battery_context=ZincIonBatteryContext(
-            baseline_electrolyte="2 M ZnSO4",
-            solvent="H2O",
-            electrolyte_pH=4.0,
-            anode_material="Zn foil",
-            cathode_material="MnO2",
-            cell_format="Symmetric Zn//Zn cell"
-        ),
-        performance_metrics=PerformanceMetrics(
-            symmetric_cell_performance=[
-                CyclingCondition(
-                    current_density_mA_cm2=1.0,
-                    areal_capacity_mAh_cm2=1.0,
-                    lifespan_hours=1800.0
-                )
-            ],
-            coulombic_efficiency_percent=99.6
-        ),
-        confidence_score=0.95,
-        extraction_evidence="The optimal 10 mM trehalose electrolyte achieved stable Zn plating/stripping for over 1800 h."
-    )
-    assert additive.name == "Trehalose"
-    assert additive.optimal_concentration.value == 10.0
-    assert additive.confidence_score == 0.95
-    assert "Zn²⁺ solvation sheath modulation" in additive.primary_mechanisms
-
-
-# ============================================================================
-# 2. RDKIT SIMILARITY & CHEMINFORMATICS TESTS
-# ============================================================================
-
-def test_rdkit_similarity_engine_descriptors():
-    """Test physicochemical descriptor calculation for a known molecule."""
-    engine = RDKitSimilarityEngine()
-    descriptors = engine.calculate_descriptors("C(C(CO)O)O")
-    assert descriptors is not None
-    assert pytest.approx(descriptors["molecular_weight"], 0.1) == 92.09
-    assert descriptors["hbd"] == 3
-    assert descriptors["hba"] == 3
-    assert descriptors["tpsa"] > 50.0
-
-
-def test_rdkit_invalid_smiles():
-    """Invalid SMILES string should return None cleanly."""
-    engine = RDKitSimilarityEngine()
-    assert engine.calculate_descriptors("INVALID_SMILES_XYZ") is None
-    assert engine.compute_tanimoto("INVALID_SMILES_1", "C(C(CO)O)O") is None
-
-
-def test_rdkit_tanimoto_identity():
-    """Identical molecules should have a Tanimoto coefficient of 1.0."""
-    engine = RDKitSimilarityEngine()
-    smiles = "OCC(O)CO"
-    score = engine.compute_tanimoto(smiles, smiles)
-    assert score == pytest.approx(1.0, 1e-4)
-
-
-def test_rdkit_suggest_candidates():
-    """Test candidate suggestion from curated zinc additive library."""
-    engine = RDKitSimilarityEngine()
-    glycerol_smiles = "C(C(CO)O)O"
-    candidates = engine.find_similar_candidates(
-        query_smiles=glycerol_smiles,
-        top_n=3,
-        threshold=0.25
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
     )
 
-    assert len(candidates) > 0
-    assert all(isinstance(c, CandidateMolecule) for c in candidates)
-    assert candidates[0].similarity_score >= candidates[-1].similarity_score
-
-
-# ============================================================================
-# 3. SEMANTIC SCHOLAR SEARCH CLIENT TESTS
-# ============================================================================
-
-def test_semantic_scholar_search_success():
-    """Test paper search query against mock Semantic Scholar response."""
-    client = SemanticScholarClient(api_key=None)
-
-    mock_response_data = {
-        "total": 1,
-        "offset": 0,
-        "data": [
-            {
-                "paperId": "abc12345",
-                "title": "Trehalose Electrolyte Additive Regulates Solvation Chemistry",
-                "abstract": "Water-induced parasitic reactions hinder aqueous zinc-ion batteries...",
-                "year": 2023,
-                "venue": "Energy & Environmental Science",
-                "authors": [{"name": "Zhang San"}, {"name": "Li Si"}],
-                "externalIds": {"DOI": "10.1039/D3EE00000A"},
-                "openAccessPdf": {"url": "https://example.com/paper.pdf"},
-                "citationCount": 42
-            }
-        ]
-    }
-
-    with patch("requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = mock_response_data
-        mock_get.return_value = mock_resp
-
-        results = client.search_papers(query="zinc-ion battery additive", limit=1)
-
-        assert len(results) == 1
-        paper = results[0]
-        assert isinstance(paper, PaperMetadata)
-        assert paper.paper_id == "abc12345"
-        assert "Trehalose" in paper.title
-
-
-# ============================================================================
-# 4. TEXT & PDF EXTRACTION TESTS
-# ============================================================================
-
-def test_extract_additive_from_literature_text_mocked_llm():
-    """Verify structured additive extraction using mocked LLM response."""
-    sample_text = (
-        "In this work, 50 mM TEABr in 2 M ZnSO4 operates stably for 1200 h at 2 mA cm-2."
-    )
-
-    extractor = PaperExtractor()
-
-    mock_llm_output = {
-        "additives": [
-            {
-                "name": "Tetraethylammonium bromide",
-                "iupac_name": "N,N,N-triethylethanaminium bromide",
-                "smiles": "CC[N+](CC)(CC)CC.[Br-]",
-                "optimal_concentration": {"value": 50.0, "unit": "mM", "raw_text": "50 mM"},
-                "concentration_range_tested": [{"value": 50.0, "unit": "mM", "raw_text": "50 mM"}],
-                "functional_groups": ["quaternary ammonium"],
-                "primary_mechanisms": ["Electrostatic shielding"],
-                "mechanism_summary": "Forms dynamic electrostatic shielding.",
-                "battery_context": {
-                    "baseline_electrolyte": "2 M ZnSO4",
-                    "solvent": "H2O",
-                    "anode_material": "Zn foil",
-                    "cell_format": "Symmetric Zn//Zn cell"
-                },
-                "performance_metrics": {
-                    "symmetric_cell_performance": [
-                        {
-                            "current_density_mA_cm2": 2.0,
-                            "areal_capacity_mAh_cm2": 1.0, 
-                            "lifespan_hours": 1200.0
-                        }
-                    ],
-                    "coulombic_efficiency_percent": 99.4
-                },
-                "confidence_score": 0.95,
-                "extraction_evidence": "50 mM tetraethylammonium bromide"
-            }
-        ],
-        "summary": "50 mM TEABr yielded 1200 h lifespan."
-    }
-
-    with patch.object(extractor, "_call_llm_structured", return_value=mock_llm_output):
-        additives, summary = extractor.extract_from_text(sample_text)
-
-        assert len(additives) == 1
-        additive = additives[0]
-        assert additive.name == "Tetraethylammonium bromide"
-        assert additive.performance_metrics.symmetric_cell_performance[0].lifespan_hours == 1200.0
-
-
-# ============================================================================
-# 5. END-TO-END ENGINE PIPELINE TEST
-# ============================================================================
-
-def test_literature_engine_pipeline_mocked():
-    """Verify complete pipeline: paper metadata -> extraction -> RDKit candidates."""
-    engine = LiteratureDiscoveryEngine(gemini_api_key="mock_key")
-
-    mock_paper = PaperMetadata(
-        paper_id="paper_101",
-        title="Glycerol Regulated Electrolyte",
-        authors=["Alice Curie"],
-        year=2024
-    )
-
-    mock_llm_output = {
-        "additives": [
-            {
-                "name": "Glycerol",
-                "smiles": "C(C(CO)O)O",
-                "optimal_concentration": {"value": 2.0, "unit": "vol%", "raw_text": "2.0 vol%"},
-                "concentration_range_tested": [{"value": 2.0, "unit": "vol%", "raw_text": "2.0 vol%"}],
-                "functional_groups": ["hydroxyl"],
-                "primary_mechanisms": ["Zn²⁺ solvation sheath modulation"],
-                "mechanism_summary": "Disrupts water hydrogen bonding.",
-                "battery_context": {
-                    "baseline_electrolyte": "2 M ZnSO4",
-                    "solvent": "H2O",
-                    "anode_material": "Zn foil",
-                    "cell_format": "Symmetric Zn//Zn cell"
-                },
-                "performance_metrics": {
-                    "symmetric_cell_performance": [
-                        {
-                            "current_density_mA_cm2": 1.0,
-                            "areal_capacity_mAh_cm2": 1.0, 
-                            "lifespan_hours": 2000.0
-                        }
-                    ]
-                },
-                "confidence_score": 0.98,
-                "extraction_evidence": "2.0 vol% glycerol optimizes solvation"
-            }
-        ],
-        "summary": "Glycerol additive achieves 2000 h cycling."
-    }
-
-    with patch.object(engine.extractor, "_call_llm_structured", return_value=mock_llm_output):
-        result = engine.process_paper_text(
-            paper_metadata=mock_paper,
-            text="Mock text stating 2.0 vol% glycerol..."
+    def _mk_hit(name: str, smi: str, logs):
+        return CandidateMolecule(
+            name=name,
+            smiles=smi,
+            similarity_score=0.50,
+            similarity_metric="Tanimoto (Morgan R=2)",
+            molecular_weight=100.0,
+            logp=0.0,
+            logs=logs,
+            tpsa=40.0,
+            hbd=1,
+            hba=2,
+            rotatable_bonds=1,
+            rationale="Synthetic equal-similarity candidate",
+            sdl_formulation_notes="",
         )
 
-        assert isinstance(result, ExtractionResult)
-        assert len(result.additives) == 1
-        assert len(result.candidate_molecules) > 0
+    fake_hits = [
+        _mk_hit("Insoluble_Neg4", "CCCCCCC", -4.0),
+        _mk_hit("Missing_None", "CCCCCC", None),
+        _mk_hit("Neutral_Zero", "CCCCC", 0.0),
+        _mk_hit("Soluble_Pos1", "CCCCO", 1.0),
+    ]
+
+    with patch.object(engine.similarity_engine, "find_similar_candidates", return_value=fake_hits):
+        _, t2 = engine.generate_two_tier_candidates([parent], use_pubchem=False)
+
+    assert [c.name for c in t2] == [
+        "Soluble_Pos1",
+        "Neutral_Zero",
+        "Insoluble_Neg4",
+        "Missing_None",
+    ]
+
+
+def test_a3_03_deduplication_no_dummy_15mM_shadowing_and_canonical_smiles_and_units():
+    """A3-03: Unspecified str/CandidateMolecule must not shadow 15 mM / 2 M ZnSO4; wt% != mM; non-canonical SMILES dedup."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+
+    real_15mM = ExtractedAdditive(
+        name="D-Sorbitol",
+        smiles="O[C@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO",
+        optimal_concentration=Concentration(value=15.0, unit="mM", raw_text="15 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    # Earlier bare string 'D-Sorbitol' has unspecified conc/salt and must NOT shadow real_15mM!
+    t1, _ = engine.generate_two_tier_candidates(["D-Sorbitol", real_15mM], use_pubchem=False)
+    assert len(t1) == 2
+    assert any(c.reported_concentration is None for c in t1)
+    assert any(c.reported_concentration == pytest.approx(15.0) and c.reported_concentration_unit == "mM" for c in t1)
+
+    # Distinct units (2.0 wt% vs 2.0 mM) must remain separate in Tier 1, and wt% gets non-molar warning
+    wt_add = ExtractedAdditive(
+        name="Glucose",
+        smiles="OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+        optimal_concentration=Concentration(value=2.0, unit="wt%", raw_text="2.0 wt%"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    mm_add = ExtractedAdditive(
+        name="Glucose",
+        smiles="OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+        optimal_concentration=Concentration(value=2.0, unit="mM", raw_text="2.0 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    t1_units, _ = engine.generate_two_tier_candidates([wt_add, mm_add], use_pubchem=False)
+    assert len(t1_units) == 2
+    wt_cand = next(c for c in t1_units if c.reported_concentration_unit == "wt%")
+    assert "non-molar unit" in wt_cand.sdl_formulation_notes.lower()
+
+    # Non-canonical SMILES of identical condition deduplicate; distinct concentrations of same SMILES survive
+    urea_a = ExtractedAdditive(
+        name="Urea",
+        smiles="C(=O)(N)N",
+        optimal_concentration=Concentration(value=10.0, unit="mM", raw_text="10 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    urea_b_dup = ExtractedAdditive(
+        name="Urea",
+        smiles="NC(N)=O",
+        optimal_concentration=Concentration(value=10.0, unit="mM", raw_text="10 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    urea_c_diff_conc = ExtractedAdditive(
+        name="Urea",
+        smiles="NC(N)=O",
+        optimal_concentration=Concentration(value=50.0, unit="mM", raw_text="50 mM"),
+        battery_context=ZincIonBatteryContext(baseline_electrolyte="2 M ZnSO4"),
+    )
+    recs = engine.recommend_candidates_from_additives([urea_a, urea_b_dup, urea_c_diff_conc], use_pubchem=False)
+    direct_urea = [c for c in recs if c.is_literature_additive and c.name == "Urea"]
+    assert len(direct_urea) == 2
+    c10 = next(c for c in direct_urea if c.reported_concentration == pytest.approx(10.0))
+    assert c10.citation_count == 2
+
+
+def test_a3_03_source_paper_title_propagation_and_multi_additive_papers():
+    """A3-03: source_paper_title propagates across process_paper_text and recommend_candidates_from_papers with co-additives."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    paper = PaperMetadata(
+        paper_id="dual_001",
+        title="Synergistic Trehalose and Thiourea Co-Additives in Aqueous ZnSO4",
+        abstract="Here, 10 mM trehalose and 5 mM thiourea were evaluated as co-additives in 2 M ZnSO4.",
+    )
+    with patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        res = engine.process_paper_text(paper, f"{paper.title}\n{paper.abstract}", use_pubchem=False)
+
+    assert len(res.additives) == 2
+    assert {a.name for a in res.additives} == {"Trehalose", "Thiourea"}
+    # Both direct literature findings AND analogues must be present and carry source_paper_title
+    direct_names = {c.name for c in res.candidate_molecules if c.is_literature_additive}
+    assert {"Trehalose", "Thiourea"}.issubset(direct_names)
+    assert all(c.source_paper_title == paper.title for c in res.candidate_molecules)
+
+    # Batch path also preserves both co-additives and source_paper_title
+    batch_cands = engine.recommend_candidates_from_papers([paper], use_pubchem=False)
+    batch_direct = {c.name for c in batch_cands if c.is_literature_additive}
+    assert {"Trehalose", "Thiourea"}.issubset(batch_direct)
+    assert all(c.source_paper_title == paper.title for c in batch_cands)
+
+
+def test_a3_03_format_cli_output_handles_none_concentration_and_context(capsys):
+    """A3-03: format_cli_output must not crash when optimal_concentration or battery_context is None."""
+    result = ExtractionResult(
+        paper_metadata=PaperMetadata(
+            paper_id="cli_none_01",
+            title="Graphene Oxide Study Without Concentration",
+            citation_count=12,
+        ),
+        additives=[
+            ExtractedAdditive(
+                name="Graphene oxide",
+                smiles=None,
+                optimal_concentration=None,
+                battery_context=None,
+                confidence_score=0.35,
+                extraction_method="heuristic",
+                extraction_evidence="Graphene oxide additive study.",
+            )
+        ],
+        candidate_molecules=[],
+        extraction_summary="Heuristic extraction.",
+        source_type="text",
+    )
+    format_cli_output(result)
+    out = capsys.readouterr().out
+    assert "Graphene oxide" in out
+    assert "Unspecified / Not reported" in out
+    assert "Citations: 12" in out
+
+
+def test_parse_llm_response_handles_none_preamble_and_arrays():
+    """A3-04: parse_llm_response safely handles None, preamble prose, markdown fences, and JSON arrays."""
+    assert parse_llm_response(None)["additives"] == []
+    assert parse_llm_response("")["additives"] == []
+
+    preamble_fenced = 'Sure! Here is the result (note {meta}):\n```json\n{"additives": [{"name": "Urea"}], "summary": "OK"}\n```\nDone.'
+    parsed = parse_llm_response(preamble_fenced)
+    assert parsed["additives"][0]["name"] == "Urea"
+
+    arr_parsed = parse_llm_response('[{"name": "Thiourea"}]')
+    assert arr_parsed["additives"][0]["name"] == "Thiourea"
+
+
+def test_process_paper_pdf_surfaces_encrypted_and_oversized_errors_cleanly():
+    """A3-05: process_paper_pdf surfaces PDF encryption / size errors cleanly in ExtractionResult."""
+    engine = LiteratureDiscoveryEngine(gemini_api_key=None)
+    oversized_stream = io.BytesIO(b"%PDF-1.4\n" + b"0" * 5000)
+    oversized_stream.name = "huge.pdf"
+
+    with patch.object(engine.extractor, "extract_text_from_pdf", side_effect=ValueError("PDF is encrypted / password-protected")):
+        res = engine.process_paper_pdf(oversized_stream, use_pubchem=False)
+    assert res.source_type == "pdf"
+    assert res.additives == []
+    assert "encrypted" in res.extraction_summary.lower()
