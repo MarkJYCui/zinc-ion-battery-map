@@ -853,8 +853,10 @@ class OptimizationObservation(BaseModel):
             )
             extra_metrics["initial_discharge_capacity_mah_g"] = float(fc.initial_discharge_capacity_mah_g)
             extra_metrics["final_discharge_capacity_mah_g"] = float(fc.final_discharge_capacity_mah_g)
-            extra_metrics["average_coulombic_efficiency_percent"] = float(
-                fc.average_coulombic_efficiency_percent
+            extra_metrics["average_coulombic_efficiency_percent"] = (
+                float(fc.average_coulombic_efficiency_percent)
+                if fc.average_coulombic_efficiency_percent is not None
+                else None
             )
             extra_metrics["total_cycles"] = float(fc.total_cycles)
             if fc.total_cycles < min_viable_cycles:
@@ -1233,6 +1235,8 @@ class AsymmetricHalfCellAnalysis(BaseModel):
     cumulative_capacity_mah_cm2: float
     mean_nucleation_overpotential_mv: float
     cycle_metrics: List[AsymmetricHalfCellCycleMetric] = Field(default_factory=list)
+    anomalous_ce_detected: bool = False
+    warnings: List[str] = Field(default_factory=list)
 
 
 class FullCellAnalysis(BaseModel):
@@ -1240,14 +1244,17 @@ class FullCellAnalysis(BaseModel):
     initial_discharge_capacity_mah_g: float
     final_discharge_capacity_mah_g: float
     capacity_retention_percent: float
-    average_coulombic_efficiency_percent: float
+    average_coulombic_efficiency_percent: Optional[float] = None
     energy_efficiency_percent: Optional[float] = None
     average_energy_efficiency_percent: Optional[float] = None
     total_cycles: int = Field(ge=0)
+    capacity_unit: str = "mAh/g"
     cycle_numbers: List[int] = Field(default_factory=list)
     discharge_capacities_mah_g: List[float] = Field(default_factory=list)
     coulombic_efficiencies: List[Optional[float]] = Field(default_factory=list)
     energy_efficiencies: List[Optional[float]] = Field(default_factory=list)
+    anomalous_ce_detected: bool = False
+    warnings: List[str] = Field(default_factory=list)
 
 
 class LSVAnalysis(BaseModel):

@@ -1465,19 +1465,22 @@ def test_metrohm_autolab_exported_csv(tmp_path):
 
 def test_biologic_mpr_binary_file():
     """
-    Verifies that real BioLogic .mpr binary files are decoded by MprCyclerParser
-    into standardized CyclerRawData.
+    A5-12: Verifies that an authentic multi-module BioLogic .mpr binary fixture
+    (VMP Set + VMP data + VMP LOG) is decoded via the primary galvani/cellpy backend
+    into standardized CyclerRawData without skipping.
     """
-    real_mpr = Path(r"reference_repos/cellpy/testdata/data/biol.mpr")
-    if not real_mpr.is_file():
-        pytest.skip("biol.mpr fixture not present")
+    fixture_mpr = Path(__file__).parent / "fixtures" / "synthetic_biologic_gcpl.mpr"
+    assert fixture_mpr.is_file(), f"Missing synthetic multi-module .mpr fixture: {fixture_mpr}"
 
-    parsed = parse_cycler_file(real_mpr)
+    parsed = parse_cycler_file(fixture_mpr)
+    assert "galvani/cellpy" in parsed.metadata["parser"]
+    assert parsed.metadata["modules"] == ["VMP Set", "VMP data", "VMP LOG"]
     assert len(parsed.time_s) > 1000
     assert len(parsed.voltage_v) == len(parsed.time_s)
     assert len(parsed.current_ma) == len(parsed.time_s)
     assert min(parsed.voltage_v) > 0.0
     assert parsed.step_index is not None
+    assert sorted(set(parsed.cycle_number)) == [1, 2, 3]
 
 
 def test_column_mapping_prefers_test_time_over_step_time_and_date():
@@ -3452,6 +3455,589 @@ def test_a5_11_template_generators_do_not_mutate_global_numpy_rng():
     assert generate_template_biologic_mpt(duration_hours=2.0) == mpt_a
     assert generate_template_landt_csv(duration_hours=2.0) == csv_a
     assert len(generate_template_arbin_xlsx(duration_hours=2.0)) == len(xlsx_a)
+
+
+# ==============================================================================
+# 12. Stage 3 T6 Regression Tests (A5-03, A5-04, A5-05, A5-06 CLI, A5-09, A5-12)
+# ==============================================================================
+
+
+def test_a5_03_symmetric_failure_locking_cycle1_midplateau_passivation_and_cli_metrics(tmp_path):
+    """
+    A5-03: Verifies first-failure locking (soft->hard short never overwrites earlier failure),
+    Cycle-1 instant short masking (active_cycles=0, lifespan=0.0, overpotential=None),
+    mid-plateau sustained hard short decoupling from soft_short, peak passivation cutoff,
+    NaN voltage guards, relative total_lifespan_hours, noise_threshold_factor wiring,
+    and clean active CLI summary_metrics + explicit sample_id/file_source overrides.
+    """
+    # 1. Soft-short at Cycle 5 (~8-10 h) followed by hard dendrite short at Cycle 10 (~18-20 h)
+    #    Failure MUST lock at Cycle 5 (~8.0 h), never overwritten to Cycle 10 (~18.0 h)
+    base = create_synthetic_symmetric_cell_data(duration_hours=30.0, short_at_hour=None)
+    t_arr = np.array(base.time_s, dtype=float)
+    v_arr = np.array(base.voltage_v, dtype=float)
+    phase = (t_arr % 7200.0) < 3600.0
+    rng = np.random.default_rng(123)
+    # Cycle 5 starts at t = 8.0 h (cycles are 2 h each: C1=0-2, C2=2-4, C3=4-6, C4=6-8, C5=8-10)
+    soft_mask = (t_arr >= 8.0 * 3600.0) & (t_arr < 18.0 * 3600.0)
+    v_arr[soft_mask] += rng.normal(0.0, 0.035, size=int(np.sum(soft_mask)))
+    hard_mask = t_arr >= 18.0 * 3600.0
+    v_arr[hard_mask] = 0.001 * np.where(phase[hard_mask], 1.0, -1.0)
+
+    soft_then_hard = base.model_copy(update={"voltage_v": v_arr.tolist()})
+    res_sth = SymmetricCellAnalyzer().analyze(soft_then_hard)
+    assert res_sth.soft_short_detected is True
+    assert res_sth.short_circuit_detected is True
+    assert res_sth.failure_mode == "soft_short"
+    assert res_sth.failure_cycle == 5
+    assert res_sth.failure_time_hours == pytest.approx(8.0, abs=0.2)
+    assert res_sth.active_cycling_metrics.active_cycles == 4
+    assert res_sth.active_cycling_metrics.active_lifespan_hours == pytest.approx(8.0, abs=0.2)
+    assert res_sth.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=2.0)
+
+    # 2. Cycle-1 instant short -> active_cycles=0, active_lifespan=0.0, mean_overpotential_mv=None
+    dead_c1 = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=0.0)
+    res_c1 = SymmetricCellAnalyzer().analyze(dead_c1)
+    assert res_c1.short_circuit_detected is True
+    assert res_c1.failure_mode == "dendritic_short"
+    assert res_c1.failure_cycle == 1
+    assert res_c1.failure_time_hours == 0.0
+    assert res_c1.active_cycling_metrics.active_cycles == 0
+    assert res_c1.active_cycling_metrics.active_lifespan_hours == 0.0
+    assert res_c1.active_cycling_metrics.mean_overpotential_mv is None
+    assert res_c1.active_cycling_metrics.mean_hysteresis_mv is None
+    assert res_c1.active_cycling_metrics.performance_score == 0.0
+
+    # 3. Mid-plateau hard dendrite short (drops at 55% of Cycle 6 stripping half-cycle = 10.55 h)
+    #    Must NOT be misclassified as soft_short even though v_strip_std > 15 mV!
+    mid_base = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=None)
+    t_mid = np.array(mid_base.time_s, dtype=float)
+    v_mid = np.array(mid_base.voltage_v, dtype=float)
+    # Cycle 6 stripping is [10.0 h, 11.0 h); drop from +35 mV to +0.5 mV at 10.55 h onward
+    drop_s = 10.55 * 3600.0
+    v_mid[t_mid >= drop_s] = 0.0005 * np.where(((t_mid[t_mid >= drop_s] % 7200.0) < 3600.0), 1.0, -1.0)
+    res_mid = SymmetricCellAnalyzer().analyze(mid_base.model_copy(update={"voltage_v": v_mid.tolist()}))
+    assert res_mid.short_circuit_detected is True
+    assert res_mid.soft_short_detected is False
+    assert res_mid.failure_mode == "dendritic_short"
+    assert res_mid.failure_cycle == 6
+    assert res_mid.failure_time_hours == pytest.approx(10.55, abs=0.05)
+
+    # 4. Peak passivation cutoff (final 2 points of Cycle 5 hit 1.05 V while plateau median stays 0.035 V)
+    pass_base = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=None)
+    t_pass = np.array(pass_base.time_s, dtype=float)
+    v_pass = np.array(pass_base.voltage_v, dtype=float)
+    # Cycle 5 stripping ends at 9.0 h (indices around 538..539)
+    v_pass[(t_pass >= 8.95 * 3600.0) & (t_pass < 9.0 * 3600.0)] = 1.05
+    res_pass = SymmetricCellAnalyzer(polarization_cutoff_v=1.0).analyze(
+        pass_base.model_copy(update={"voltage_v": v_pass.tolist()})
+    )
+    assert res_pass.failure_mode == "polarization_cut_off"
+    assert res_pass.failure_cycle == 5
+    assert res_pass.failure_time_hours == pytest.approx(8.95, abs=0.05)
+
+    # 5. NaN voltages do not poison plateaus or evade short detection
+    nan_base = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=10.0)
+    v_nan = list(nan_base.voltage_v)
+    v_nan[25] = float("nan")
+    v_nan[620] = float("nan")
+    res_nan = SymmetricCellAnalyzer().analyze(nan_base.model_copy(update={"voltage_v": v_nan}))
+    assert res_nan.short_circuit_detected is True
+    assert res_nan.failure_time_hours == pytest.approx(10.0, abs=0.1)
+    assert np.isfinite(res_nan.mean_overpotential_mv)
+
+    # 6. total_lifespan_hours uses t_arr[-1] - t_arr[0] after time_window truncation
+    win_data = truncate_normalized_data(
+        create_synthetic_symmetric_cell_data(duration_hours=50.0, short_at_hour=None),
+        time_window=[10.0, 30.0],
+    )
+    res_win = SymmetricCellAnalyzer().analyze(win_data)
+    assert res_win.total_lifespan_hours == pytest.approx(20.0, abs=0.05)
+
+    # 7. noise_threshold_factor is wired (10 mV noise caught at factor=1.5, ignored at factor=4.0)
+    noise_base = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=None)
+    t_n = np.array(noise_base.time_s, dtype=float)
+    v_n = np.array(noise_base.voltage_v, dtype=float)
+    rng_n = np.random.default_rng(7)
+    v_n[t_n >= 10.0 * 3600.0] += rng_n.normal(0.0, 0.011, size=int(np.sum(t_n >= 10.0 * 3600.0)))
+    noise_data = noise_base.model_copy(update={"voltage_v": v_n.tolist()})
+    assert SymmetricCellAnalyzer(noise_threshold_factor=1.5).analyze(noise_data).soft_short_detected is True
+    assert SymmetricCellAnalyzer(noise_threshold_factor=4.0).analyze(noise_data).soft_short_detected is False
+
+    # 8. CLI run_analysis populates clean active summary_metrics & honors sample_id/file_source overrides
+    csv_path = tmp_path / "tmp_random_upload_abc.csv"
+    d100 = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=10.0, point_interval_s=120.0)
+    rows = ["Time(s),Voltage(V),Current(mA)"] + [
+        f"{t},{v},{i}" for t, v, i in zip(d100.time_s, d100.voltage_v, d100.current_ma)
+    ]
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    rep = run_analysis(
+        csv_path,
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+        sample_id="Zn_Additive_S01",
+        file_source="Zn_Additive_S01_cycling.csv",
+    )
+    assert rep.sample_id == "Zn_Additive_S01"
+    assert rep.file_source == "Zn_Additive_S01_cycling.csv"
+    assert rep.summary_metrics["active_lifespan_hours"] == pytest.approx(10.0, abs=0.2)
+    assert rep.summary_metrics["lifespan_h"] == pytest.approx(10.0, abs=0.2)
+    assert rep.summary_metrics["total_lifespan_hours"] == pytest.approx(19.97, abs=0.1)
+    assert rep.summary_metrics["mean_overpotential_mv"] == pytest.approx(35.0, abs=2.0)
+
+
+def test_a5_06_cli_disables_rest_trim_for_lsv_cv_and_drop_rest_zero(tmp_path):
+    """
+    A5-06 (CLI wiring): run_analysis must disable auto_trim_rest for LSV/CV/EIS so points near
+    E_corr (|I| <= 0.005 mA) are never chopped off, and drop_rest_min=0 disables trimming.
+    """
+    # 1. LSV scan starting near OCP where |I| < 0.005 mA for the first 18 points
+    v_lsv = np.linspace(-0.10, 0.50, 61)
+    i_lsv = np.where(v_lsv < 0.08, 0.001 * (v_lsv - 0.0), 0.5 * (v_lsv - 0.08) ** 2 + 0.02)
+    lsv_csv = tmp_path / "ocp_start_lsv.csv"
+    lsv_csv.write_text(
+        "Time(s),Voltage(V),Current(mA)\n"
+        + "\n".join(f"{k},{v:.4f},{c:.6f}" for k, (v, c) in enumerate(zip(v_lsv, i_lsv)))
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_lsv = run_analysis(lsv_csv, technique_str="lsv", no_html=True)
+    assert rep_lsv.processed_data.rest_trimmed_seconds == 0.0
+    assert len(rep_lsv.processed_data.voltage_v) == 61
+    assert rep_lsv.processed_data.voltage_v[0] == pytest.approx(-0.10, abs=1e-4)
+
+    # 2. CV scan starting at I = 0 near +0.5 V
+    v_cv = np.concatenate([np.linspace(0.5, -0.2, 50), np.linspace(-0.2, 0.5, 50)])
+    i_cv = np.where(v_cv < -0.05, -2.0 * (np.abs(v_cv + 0.05)), 0.0005)
+    cv_csv = tmp_path / "zn_cu_cv.csv"
+    cv_csv.write_text(
+        "Time(s),Voltage(V),Current(mA)\n"
+        + "\n".join(f"{k},{v:.4f},{c:.6f}" for k, (v, c) in enumerate(zip(v_cv, i_cv)))
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_cv = run_analysis(cv_csv, technique_str="cv", no_html=True)
+    assert rep_cv.processed_data.rest_trimmed_seconds == 0.0
+    assert len(rep_cv.processed_data.voltage_v) == 100
+
+    # 3. Galvanostatic with initial rest + drop_rest_min=0.0 disables trimming
+    galv_csv = tmp_path / "rest_then_cycle.csv"
+    galv_csv.write_text(
+        "Time(s),Voltage(V),Current(mA)\n"
+        "0,0.0,0.0\n"
+        "60,0.0,0.0\n"
+        "120,0.035,1.0\n"
+        "180,0.035,1.0\n"
+        "240,-0.035,-1.0\n"
+        "300,-0.035,-1.0\n",
+        encoding="utf-8",
+    )
+    rep_zero = run_analysis(galv_csv, technique_str="galvanostatic_symmetric", drop_rest_min=0.0, no_html=True)
+    assert rep_zero.processed_data.rest_trimmed_seconds == 0.0
+    assert len(rep_zero.processed_data.time_s) == 6
+
+
+def test_a5_04_lsv_outward_esw_and_no_fabricated_tafel_or_her():
+    """
+    A5-04 (LSV): Walks outward from E_corr for interpolated HER/OER crossings (fixing scan-vertex
+    ESW inflation in both sweep directions) and returns None for missing branches or invalid Tafel fits.
+    """
+    # 1. Anodic ESW sweep (-1.0 -> +2.5 V), true HER=-0.4 V, OER=+1.8 V, true ESW=2.2 V
+    v = np.linspace(-1.0, 2.5, 351)
+    j = np.where(
+        v < -0.4,
+        -1.0 * np.exp(-5.0 * (v + 0.4)),
+        np.where(v > 1.8, 1.0 * np.exp(5.0 * (v - 1.8)), 0.001 * v),
+    )
+    data_anod = NormalizedElectrochemicalData(
+        time_s=list(range(len(v))),
+        display_time=list(range(len(v))),
+        voltage_v=v.tolist(),
+        current_ma=j.tolist(),
+        current_density_ma_cm2=j.tolist(),
+        capacity_mah=[0.0] * len(v),
+        areal_capacity_mah_cm2=[0.0] * len(v),
+    )
+    res_anod = LSVAnalyzer(her_threshold_ma_cm2=-1.0).analyze(data_anod)
+    assert res_anod.her_onset_potential_v == pytest.approx(-0.40, abs=0.02)
+    assert res_anod.electrochemical_stability_window_v == pytest.approx(2.20, abs=0.03)
+
+    # 2. Reversed cathodic ESW sweep (+2.5 -> -1.0 V) yields identical ESW & HER onset
+    data_cath = data_anod.model_copy(
+        update={
+            "voltage_v": v[::-1].tolist(),
+            "current_ma": j[::-1].tolist(),
+            "current_density_ma_cm2": j[::-1].tolist(),
+        }
+    )
+    res_cath = LSVAnalyzer(her_threshold_ma_cm2=-1.0).analyze(data_cath)
+    assert res_cath.her_onset_potential_v == pytest.approx(-0.40, abs=0.02)
+    assert res_cath.electrochemical_stability_window_v == pytest.approx(2.20, abs=0.03)
+
+    # 3. Anodic-only OER scan (0.0 -> +2.5 V, j > 0 everywhere) -> her_onset=None, ESW=None, beta_c=None
+    v_oer = np.linspace(0.0, 2.5, 100)
+    j_oer = 0.01 + np.where(v_oer > 1.8, 2.0 * (v_oer - 1.8) ** 2, 0.0)
+    data_oer = NormalizedElectrochemicalData(
+        time_s=list(range(len(v_oer))),
+        display_time=list(range(len(v_oer))),
+        voltage_v=v_oer.tolist(),
+        current_ma=j_oer.tolist(),
+        current_density_ma_cm2=j_oer.tolist(),
+        capacity_mah=[0.0] * len(v_oer),
+        areal_capacity_mah_cm2=[0.0] * len(v_oer),
+    )
+    res_oer = LSVAnalyzer(her_threshold_ma_cm2=-1.0).analyze(data_oer)
+    assert res_oer.her_onset_potential_v is None
+    assert res_oer.electrochemical_stability_window_v is None
+    assert res_oer.tafel_slope_cathodic_mv_per_dec is None
+    assert res_oer.tafel_slope_anodic_mv_per_dec is None  # flat near E_corr, never fabricated 60.0
+
+
+def test_a5_04_eis_warburg_tail_inductive_loop_and_cpe_circle_fit():
+    """
+    A5-04 (EIS): Recovers true R_s, R_ct, and f_apex under tall Warburg diffusion tails,
+    depressed CPE arcs (n < 1), high-frequency inductive loops, and explicit Im(Z) sign metadata.
+    """
+    freq = np.logspace(5, -2, 60)
+    w = 2.0 * np.pi * freq
+    rs_true, rct_true, f_apex_true = 5.0, 50.0, 1000.0
+    tau = 1.0 / (2.0 * np.pi * f_apex_true)
+    sigma_w = 70.0 * np.sqrt(2.0 * np.pi * 0.01)
+
+    # 1. Randles + tall Warburg tail (70 Ohm at 0.01 Hz > 25 Ohm semicircle apex)
+    z_warb = rs_true + rct_true / (1.0 + 1j * w * tau) + sigma_w / np.sqrt(w) * (1.0 - 1j)
+    raw_warb = CyclerRawData(
+        frequency_hz=freq.tolist(),
+        z_real_ohm=z_warb.real.tolist(),
+        z_imag_ohm=z_warb.imag.tolist(),
+        metadata={"z_imag_sign_convention": "positive_imag"},
+    )
+    res_warb = EISAnalyzer().analyze(raw_warb)
+    assert res_warb.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.5)
+    assert res_warb.charge_transfer_resistance_rct_ohm == pytest.approx(50.0, abs=3.0)
+    assert 700.0 <= res_warb.characteristic_frequency_hz <= 1300.0
+
+    # 2. Depressed CPE semicircle (n = 0.75): Taubin circle chord recovers true R_ct = 50 Ohm
+    z_cpe = rs_true + rct_true / (1.0 + (1j * w * tau) ** 0.75)
+    raw_cpe = CyclerRawData(
+        frequency_hz=freq.tolist(),
+        z_real_ohm=z_cpe.real.tolist(),
+        z_imag_ohm=(-z_cpe.imag).tolist(),
+        metadata={"z_imag_sign_convention": "negative_imag"},
+    )
+    res_cpe = EISAnalyzer().analyze(raw_cpe)
+    assert res_cpe.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.5)
+    assert res_cpe.charge_transfer_resistance_rct_ohm == pytest.approx(50.0, abs=1.5)
+
+    # 3. High-frequency inductive loop (-Im(Z) < 0 crossing zero at Zr = 5.0 Ohm)
+    zr_ind = [4.0, 4.5, 5.5, 10.0, 20.0, 30.0, 40.0, 50.0, 55.0]
+    neg_zi_ind = [-3.0, -1.0, 1.0, 12.0, 22.9, 25.0, 22.9, 15.0, 0.5]
+    freq_ind = [1e5, 5e4, 2e4, 5e3, 2e3, 1e3, 5e2, 1e2, 10.0]
+    raw_ind = CyclerRawData(
+        frequency_hz=freq_ind,
+        z_real_ohm=zr_ind,
+        z_imag_ohm=neg_zi_ind,
+        metadata={"z_imag_sign_convention": "negative_imag"},
+    )
+    res_ind = EISAnalyzer().analyze(raw_ind)
+    # Linear crossing between (4.5, -1.0) and (5.5, +1.0) -> exact 5.0 Ohm (not 4.0 Ohm!)
+    assert res_ind.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.05)
+
+
+def test_a5_04_cv_reverse_crossover_nop_multicycle_and_zero_ipc():
+    """
+    A5-04 (CV): Splits forward/reverse sweeps per cycle, computes Zn nucleation overpotential
+    from the reverse-scan crossover loop E_co, and returns None for I_pa/|I_pc| when I_pc == 0.
+    """
+    # 1. Realistic Zn||Cu CV (+0.5 -> -0.2 -> +0.5 V):
+    #    Forward cathodic plating onset at -0.08 V; reverse-scan crossover E_co at -0.01 V -> NOP ~70-80 mV
+    v_fwd = np.linspace(0.5, -0.2, 141)  # 5 mV step
+    i_fwd = np.where(v_fwd < -0.08, -5.0 * (np.maximum(0.0, -0.08 - v_fwd) / 0.12) ** 1.2, 0.001)
+
+    v_rev = np.linspace(-0.2, 0.5, 141)
+    i_rev = np.where(
+        v_rev < -0.01,
+        -5.0 * ((-0.01 - v_rev) / 0.19),
+        6.0 * np.exp(-((v_rev - 0.12) / 0.07) ** 2) * (1.0 - np.exp(-20.0 * np.maximum(0.0, v_rev + 0.01))),
+    )
+    v_cv = np.concatenate([v_fwd, v_rev[1:]])
+    i_cv = np.concatenate([i_fwd, i_rev[1:]])
+
+    cv_data = NormalizedElectrochemicalData(
+        time_s=list(range(len(v_cv))),
+        display_time=list(range(len(v_cv))),
+        voltage_v=v_cv.tolist(),
+        current_ma=i_cv.tolist(),
+        current_density_ma_cm2=i_cv.tolist(),
+        capacity_mah=[0.0] * len(v_cv),
+        areal_capacity_mah_cm2=[0.0] * len(v_cv),
+    )
+    res_cv = CVAnalyzer().analyze(cv_data)
+    assert res_cv.plating_onset_potential_v == pytest.approx(-0.08, abs=0.015)
+    assert res_cv.nucleation_overpotential_mv == pytest.approx(75.0, abs=10.0)
+    assert res_cv.current_ratio_ipa_ipc == pytest.approx(1.11, abs=0.1)
+
+    # Multi-cycle CV (2 full cycles): separates cycles cleanly without distorting NOP
+    v_2cyc = np.concatenate([v_cv, v_cv[1:]])
+    i_2cyc = np.concatenate([i_cv, i_cv[1:]])
+    cyc_2 = ([1] * len(v_cv)) + ([2] * (len(v_cv) - 1))
+    res_cv_2 = CVAnalyzer().analyze(
+        NormalizedElectrochemicalData(
+            time_s=list(range(len(v_2cyc))),
+            display_time=list(range(len(v_2cyc))),
+            voltage_v=v_2cyc.tolist(),
+            current_ma=i_2cyc.tolist(),
+            current_density_ma_cm2=i_2cyc.tolist(),
+            capacity_mah=[0.0] * len(v_2cyc),
+            areal_capacity_mah_cm2=[0.0] * len(v_2cyc),
+            cycle_number=cyc_2,
+        )
+    )
+    assert res_cv_2.nucleation_overpotential_mv == pytest.approx(75.0, abs=10.0)
+
+    # 2. Anodic-only CV with ipc == 0 -> current_ratio_ipa_ipc MUST be None (not 1.0)
+    v_pos = np.concatenate([np.linspace(0.0, 0.5, 25), np.linspace(0.5, 0.0, 25)])
+    i_pos = np.concatenate([np.linspace(0.0, 3.0, 25), np.linspace(3.0, 0.0, 25)])
+    pos_data = NormalizedElectrochemicalData(
+        time_s=list(range(len(v_pos))),
+        display_time=list(range(len(v_pos))),
+        voltage_v=v_pos.tolist(),
+        current_ma=i_pos.tolist(),
+        current_density_ma_cm2=i_pos.tolist(),
+        capacity_mah=[0.0] * len(v_pos),
+        areal_capacity_mah_cm2=[0.0] * len(v_pos),
+    )
+    res_pos = CVAnalyzer().analyze(pos_data)
+    assert res_pos.current_ratio_ipa_ipc is None
+
+
+def test_a5_05_full_cell_rest_gap_ee_cycle0_incomplete_trailing_ce_units_and_inference(tmp_path):
+    """
+    A5-05 (FullCellAnalyzer): Contiguous-segment EE/dQ integration (no rest-gap bridging),
+    BioLogic Cycle 0 acceptance, exclusion of incomplete trailing half-cycle, no 99.5% CE fallback,
+    NaN-safe sparse CE, unclamped CE > 100% with warning, capacity_unit tagging, and cycle inference.
+    """
+    # 1. Charge (1000s, +1mA, 1.5V) -> Rest (3600s, 0mA) -> Charge (1000s, +1mA, 1.5V) -> Discharge (2000s, -1mA, 1.3V)
+    #    True E_chg = 1.5*1*2000 = 3000; True E_disch = 1.3*1*2000 = 2600 -> True EE = 86.67%
+    t1 = np.linspace(0.0, 1000.0, 11)
+    t_rest = np.linspace(1100.0, 4500.0, 10)
+    t2 = np.linspace(4600.0, 5600.0, 11)
+    t3 = np.linspace(5700.0, 7700.0, 21)
+
+    t_all = np.concatenate([t1, t_rest, t2, t3])
+    v_all = np.concatenate([np.full(11, 1.5), np.full(10, 1.45), np.full(11, 1.5), np.full(21, 1.3)])
+    i_all = np.concatenate([np.full(11, 1.0), np.zeros(10), np.full(11, 1.0), np.full(21, -1.0)])
+    c_all = np.zeros(len(t_all), dtype=int)  # BioLogic Cycle 0!
+
+    raw_gap = CyclerRawData(
+        time_s=t_all.tolist(),
+        voltage_v=v_all.tolist(),
+        current_ma=i_all.tolist(),
+        cycle_number=c_all.tolist(),
+    )
+    norm_gap = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=5.0)).process(
+        raw_gap, auto_trim_rest=False
+    )
+    fc_gap = FullCellAnalyzer().analyze(norm_gap)
+    assert fc_gap.cycle_numbers == [0]  # Cycle 0 accepted!
+    assert fc_gap.capacity_unit == "mAh/g"
+    assert fc_gap.energy_efficiency_percent == pytest.approx(86.67, abs=0.5)
+    assert fc_gap.coulombic_efficiencies[0] == pytest.approx(100.0, abs=0.5)
+
+    # 2. Incomplete trailing half-cycle (Cycles 1-2 complete, Cycle 3 stopped mid-charge) + CE > 100% + no cycle_number
+    t_mc = []
+    v_mc = []
+    i_mc = []
+    t_cur = 0.0
+    # Cycle 1: Charge 1.0h (+1 mA), Discharge 1.15h (-1 mA) -> anomalous CE = 115%
+    for dur_h, curr, volt in [
+        (1.0, 1.0, 1.5), (1.15, -1.0, 1.3),
+        (1.0, 1.0, 1.5), (0.98, -1.0, 1.3),
+        (0.5, 1.0, 1.5),  # incomplete trailing half-cycle (no discharge!)
+    ]:
+        ts = np.linspace(t_cur, t_cur + dur_h * 3600.0, 12, endpoint=False)
+        t_mc.extend(ts.tolist())
+        v_mc.extend([volt] * 12)
+        i_mc.extend([curr] * 12)
+        t_cur += dur_h * 3600.0
+
+    # Omit cycle_number to also verify polarity-transition cycle inference AND mAh/cm² tagging (no active_mass_mg)
+    raw_mc = CyclerRawData(time_s=t_mc, voltage_v=v_mc, current_ma=i_mc)
+    norm_mc = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_mc, auto_trim_rest=False
+    )
+    fc_mc = FullCellAnalyzer().analyze(norm_mc)
+    assert fc_mc.capacity_unit == "mAh/cm²"
+    assert fc_mc.total_cycles == 2  # Incomplete Cycle 3 excluded!
+    assert fc_mc.capacity_retention_percent > 80.0  # NOT 0.0%!
+    assert fc_mc.coulombic_efficiencies[0] > 110.0  # NOT silently clamped to 100.0%!
+    assert fc_mc.anomalous_ce_detected is True
+    assert any("incomplete trailing" in w.lower() for w in fc_mc.warnings)
+    assert any("anomalous ce" in w.lower() for w in fc_mc.warnings)
+
+    # 3. Capacity-only summary CSV has NO fabricated 99.5% CE, and sparse NaN CE averages cleanly
+    no_ce_csv = tmp_path / "summary_no_ce_fc.csv"
+    no_ce_csv.write_text("Cycle,Capacity(mAh/g)\n1,180.0\n2,175.0\n3,171.0\n", encoding="utf-8")
+    rep_no_ce = run_analysis(no_ce_csv, technique_str="auto", active_mass_mg=2.0, no_html=True)
+    assert rep_no_ce.full_cell.capacity_unit == "mAh/g"
+    assert rep_no_ce.full_cell.initial_discharge_capacity_mah_g == pytest.approx(180.0)
+    assert rep_no_ce.full_cell.coulombic_efficiencies == []
+    assert rep_no_ce.full_cell.average_coulombic_efficiency_percent is None
+
+    sparse_norm = NormalizedElectrochemicalData(
+        time_s=[0.0, 1.0, 2.0],
+        display_time=[0.0, 1.0, 2.0],
+        voltage_v=[0.0, 0.0, 0.0],
+        current_ma=[0.0, 0.0, 0.0],
+        current_density_ma_cm2=[0.0, 0.0, 0.0],
+        capacity_mah=[180.0, 175.0, 170.0],
+        areal_capacity_mah_cm2=[180.0, 175.0, 170.0],
+        specific_capacity_mah_g=[180.0, 175.0, 170.0],
+        cycle_number=[1, 2, 3],
+        coulombic_efficiency=[98.0, float("nan"), 99.0],
+        metadata={"is_cycle_summary": True, "capacity_is_specific": True},
+    )
+    fc_sparse = FullCellAnalyzer().analyze(sparse_norm)
+    assert fc_sparse.coulombic_efficiencies == [98.0, None, 99.0]
+    assert fc_sparse.average_coulombic_efficiency_percent == pytest.approx(98.5)
+
+
+def test_a5_05_asymmetric_signed_nop_unclamped_ce_and_configurable_polarity():
+    """
+    A5-05 (AsymmetricCellAnalyzer): Signed max(0, v_plateau - v_dip) gives 0 mV on monotonic
+    plating (no dip), stops clamping CE > 100% with warning flag, and supports plating_polarity=+1.
+    """
+    # 1. Monotonic plating curve (v drifts -0.01 -> -0.04 V, zero dip) + CE = 120% (unclamped!)
+    t_plate = np.linspace(0.0, 3600.0, 20)
+    v_plate = np.linspace(-0.010, -0.040, 20)
+    i_plate = np.full(20, -1.0)
+
+    t_strip = np.linspace(3600.0, 3600.0 + 1.2 * 3600.0, 20)
+    v_strip = np.concatenate([np.full(16, 0.040), np.linspace(0.05, 0.50, 4)])
+    i_strip = np.full(20, 1.0)
+
+    raw_mono = CyclerRawData(
+        time_s=np.concatenate([t_plate, t_strip]).tolist(),
+        voltage_v=np.concatenate([v_plate, v_strip]).tolist(),
+        current_ma=np.concatenate([i_plate, i_strip]).tolist(),
+    )
+    norm_mono = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_mono, auto_trim_rest=False
+    )
+    res_mono = AsymmetricCellAnalyzer().analyze(norm_mono)
+    assert res_mono.total_cycles == 1
+    assert res_mono.mean_nucleation_overpotential_mv == 0.0
+    assert res_mono.average_ce_percent == pytest.approx(120.0, abs=1.5)
+    assert res_mono.anomalous_ce_detected is True
+    assert len(res_mono.warnings) >= 1
+
+    # 2. Inverted-lead cycler (plating_polarity=+1, nucleation peak +0.08 V -> plateau +0.04 V -> NOP=40 mV)
+    v_inv_plate = np.array([0.08] * 4 + [0.04] * 16)
+    i_inv_plate = np.full(20, 1.0)
+    v_inv_strip = np.array([-0.04] * 16 + [-0.50] * 4)
+    i_inv_strip = np.full(20, -1.0)
+    t_inv_strip = np.linspace(3600.0, 3600.0 + 0.95 * 3600.0, 20)
+
+    raw_inv = CyclerRawData(
+        time_s=np.concatenate([t_plate, t_inv_strip]).tolist(),
+        voltage_v=np.concatenate([v_inv_plate, v_inv_strip]).tolist(),
+        current_ma=np.concatenate([i_inv_plate, i_inv_strip]).tolist(),
+    )
+    norm_inv = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_inv, auto_trim_rest=False
+    )
+    res_inv = AsymmetricCellAnalyzer(plating_polarity=1).analyze(norm_inv)
+    assert res_inv.total_cycles == 1
+    assert res_inv.average_ce_percent == pytest.approx(95.0, abs=1.5)
+    assert res_inv.mean_nucleation_overpotential_mv == pytest.approx(40.0, abs=1.0)
+    assert res_inv.anomalous_ce_detected is False
+
+
+def test_a5_09_detect_technique_signal_dynamics_and_edge_cases():
+    """
+    A5-09: Verifies signal-dynamics & quantile-symmetry detect_technique on passivated symmetric
+    cells (+/-1.25 V), low-overpotential symmetric cells (+/-8 mV), Zn||V2O5 full cells (0.2-1.6 V),
+    Zn||Cu CVs (-0.2..+0.5 V), and non-negative CVs carrying cycle/capacity columns.
+    """
+    # 1. Passivated Zn||Zn symmetric cell (+/-1.25 V) -> GALVANOSTATIC_SYMMETRIC
+    v_pass = ([0.035] * 20 + [-0.035] * 20) * 2 + [1.25] * 20 + [-1.25] * 20
+    i_pass = ([1.0] * 20 + [-1.0] * 20) * 3
+    raw_pass = CyclerRawData(
+        time_s=list(range(len(v_pass))),
+        voltage_v=v_pass,
+        current_ma=i_pass,
+        metadata={"source_file": "cell_01.csv"},
+    )
+    assert detect_technique(raw_pass) == ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
+
+    # 2. Low-overpotential Zn||Zn symmetric cell (+/-8 mV) -> GALVANOSTATIC_SYMMETRIC (not UNKNOWN)
+    v_low = ([0.008] * 15 + [-0.008] * 15) * 4
+    i_low = ([1.0] * 15 + [-1.0] * 15) * 4
+    raw_low = CyclerRawData(
+        time_s=list(range(len(v_low))),
+        voltage_v=v_low,
+        current_ma=i_low,
+        metadata={"source_file": "low_eta.csv"},
+    )
+    assert detect_technique(raw_low) == ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
+
+    # 3. Zn||V2O5 full cell (0.2 - 1.6 V, piecewise-constant current) -> GALVANOSTATIC_FULL_CELL
+    v_v2o5 = np.concatenate([np.linspace(0.2, 1.6, 30), np.linspace(1.6, 0.2, 30)] * 2).tolist()
+    i_v2o5 = ([1.0] * 30 + [-1.0] * 30) * 2
+    raw_v2o5 = CyclerRawData(
+        time_s=list(range(len(v_v2o5))),
+        voltage_v=v_v2o5,
+        current_ma=i_v2o5,
+        metadata={"source_file": "v2o5_cycling.csv"},
+    )
+    assert detect_technique(raw_v2o5) == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
+
+    # 4. Zn||Cu CV (-0.2 to +0.5 V, generic filename, triangular dV/dt + continuous current) -> CV
+    v_fwd = np.linspace(0.5, -0.2, 71)
+    i_fwd = np.where(v_fwd < -0.08, -5.0 * ((-0.08 - v_fwd) / 0.12), 0.002)
+    v_rev = np.linspace(-0.2, 0.5, 71)
+    i_rev = np.where(v_rev < -0.01, -5.0 * ((-0.01 - v_rev) / 0.19), 6.0 * np.exp(-((v_rev - 0.12) / 0.08) ** 2))
+    v_cv = np.concatenate([v_fwd, v_rev[1:]]).tolist()
+    i_cv = np.concatenate([i_fwd, i_rev[1:]]).tolist()
+    raw_cv = CyclerRawData(
+        time_s=list(range(len(v_cv))),
+        voltage_v=v_cv,
+        current_ma=i_cv,
+        metadata={"source_file": "sample_01.csv"},
+    )
+    assert detect_technique(raw_cv) == ElectrochemicalTechnique.CV
+
+    # 5. Non-negative CV with cycle_number + capacity_discharge_mah -> CV (not cycle-summary FULL_CELL)
+    v_pos_cv = np.concatenate([np.linspace(0.2, 1.6, 40), np.linspace(1.6, 0.2, 40)]).tolist()
+    i_pos_cv = (np.sin(np.linspace(0, 2 * np.pi, 80)) * 4.0).tolist()
+    raw_pos_cv = CyclerRawData(
+        time_s=list(range(80)),
+        voltage_v=v_pos_cv,
+        current_ma=i_pos_cv,
+        cycle_number=[1] * 80,
+        capacity_discharge_mah=[0.0] * 80,
+        metadata={"source_file": "scan_pos.csv"},
+    )
+    assert detect_technique(raw_pos_cv) == ElectrochemicalTechnique.CV
+
+    # 6. Galvanostatic Zn||Cu asymmetric (-0.08..-0.04 V plate, +0.04..+0.5 V strip, constant I) -> ASYMMETRIC
+    v_asym = ([-0.08] * 4 + [-0.04] * 16 + [0.04] * 15 + [0.20, 0.30, 0.40, 0.48, 0.50]) * 3
+    i_asym = ([-1.0] * 20 + [1.0] * 20) * 3
+    raw_asym = CyclerRawData(
+        time_s=list(range(len(v_asym))),
+        voltage_v=v_asym,
+        current_ma=i_asym,
+        metadata={"source_file": "half_cell.csv"},
+    )
+    assert detect_technique(raw_asym) == ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC
+
+    # 7. Flat unipolar chronopotentiometry -> UNKNOWN
+    raw_flat = CyclerRawData(
+        time_s=list(range(20)),
+        voltage_v=[1.001 + 0.0001 * k for k in range(20)],
+        current_ma=[1.0] * 20,
+    )
+    assert detect_technique(raw_flat) == ElectrochemicalTechnique.UNKNOWN
 
 
 

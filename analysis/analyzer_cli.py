@@ -39,62 +39,203 @@ from analysis.ingestion.watchdog import CyclerWatchdog
 logger = logging.getLogger(__name__)
 
 
+def _is_galvanostatic_current(i_arr: np.ndarray) -> bool:
+    """Detect piecewise-constant galvanostatic current steps vs continuous potentiodynamic current."""
+    abs_i = np.abs(i_arr)
+    max_abs_i = float(np.max(abs_i)) if len(abs_i) > 0 else 0.0
+    if max_abs_i <= 1e-9:
+        return False
+
+    active_thresh = max(1e-6, 0.05 * max_abs_i)
+    active_mask = abs_i > active_thresh
+    active_abs = abs_i[active_mask]
+    if len(active_abs) < 4:
+        return False
+
+    mean_a = float(np.mean(active_abs))
+    med_a = float(np.median(active_abs))
+    std_a = float(np.std(active_abs))
+    q75, q25 = np.percentile(active_abs, [75, 25])
+    iqr_a = float(q75 - q25)
+
+    # Single-rate constant-current cycling (includes alternating +/-I0 steps)
+    if mean_a > 0 and (std_a / mean_a < 0.15 or (med_a > 0 and iqr_a / med_a < 0.15)):
+        return True
+
+    # Multi-rate galvanostatic cycling or CC-CV steps: high fraction of flat same-sign transitions
+    same_sign_active = active_mask[:-1] & active_mask[1:] & (np.sign(i_arr[:-1]) == np.sign(i_arr[1:]))
+    n_pairs = int(np.sum(same_sign_active))
+    if n_pairs >= 6:
+        i0 = i_arr[:-1][same_sign_active]
+        i1 = i_arr[1:][same_sign_active]
+        rel_step = np.abs(i1 - i0) / np.maximum(np.maximum(np.abs(i0), np.abs(i1)), 1e-9)
+        flat_frac = float(np.mean(rel_step < 0.03))
+        if flat_frac >= 0.72:
+            return True
+
+    return False
+
+
+def _is_triangular_voltage_scan(v_arr: np.ndarray, t_arr: Optional[np.ndarray]) -> bool:
+    """Detect constant-scan-rate cyclic voltammetry (linear triangular dV/dt with reversals)."""
+    n = len(v_arr)
+    if n < 8:
+        return False
+    delta_v = float(np.max(v_arr) - np.min(v_arr))
+    if delta_v < 0.05:
+        return False
+
+    dv = np.diff(v_arr)
+    sig_mask = np.abs(dv) > max(1e-5, 1e-4 * delta_v)
+    if int(np.sum(sig_mask)) < max(6, int(0.60 * len(dv))):
+        return False
+
+    sig_dv = dv[sig_mask]
+    pos_frac = float(np.mean(sig_dv > 0))
+    neg_frac = float(np.mean(sig_dv < 0))
+    # Must have both forward and reverse sweep directions
+    if min(pos_frac, neg_frac) < 0.12:
+        return False
+
+    # Compute |dV/dt| if valid time exists, otherwise |dV|
+    if t_arr is not None and len(t_arr) == n:
+        dt = np.diff(t_arr)
+        valid_rate = sig_mask & np.isfinite(dt) & (dt > 1e-9)
+        rates = np.abs(dv[valid_rate] / dt[valid_rate]) if int(np.sum(valid_rate)) >= 6 else np.abs(sig_dv)
+    else:
+        rates = np.abs(sig_dv)
+
+    med_rate = float(np.median(rates))
+    if med_rate <= 0:
+        return False
+    q75, q25 = np.percentile(rates, [75, 25])
+    # Triangular CV scan has nearly constant |dV/dt| across all non-vertex intervals
+    return float(q75 - q25) / med_rate < 0.35
+
+
 def detect_technique(raw_data: CyclerRawData) -> ElectrochemicalTechnique:
-    """Infers electrochemical technique automatically from raw data profiles."""
+    """Infers electrochemical technique automatically from raw data profiles and signal dynamics."""
     fn = str(raw_data.metadata.get("source_file", "")).lower()
 
-    if raw_data.frequency_hz is not None and raw_data.z_real_ohm is not None:
-        if len(raw_data.z_real_ohm) > 0:
+    # 1. Impedance Spectroscopy (EIS)
+    if raw_data.z_real_ohm is not None and len(raw_data.z_real_ohm) > 0:
+        if (
+            (raw_data.frequency_hz is not None and len(raw_data.frequency_hz) > 0)
+            or (raw_data.z_imag_ohm is not None and len(raw_data.z_imag_ohm) > 0)
+            or any(k in fn for k in ["_eis", "-eis", ".eis", "peis", "geis"])
+        ):
             return ElectrochemicalTechnique.EIS
-    if any(k in fn for k in ["_eis", "-eis", ".eis", "peis", "geis"]) and raw_data.z_real_ohm and len(raw_data.z_real_ohm) > 0:
-        return ElectrochemicalTechnique.EIS
 
-    # Check for Cycle Summary Table (e.g. Cycle number, Capacity, Coulombic Efficiency)
+    # 2. Cycle Summary Table (explicit flag or unique 1-row-per-cycle summary without voltage waveform)
     if raw_data.metadata.get("is_cycle_summary"):
         return ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
-    if raw_data.cycle_number is not None and len(raw_data.cycle_number) > 0:
+    if raw_data.cycle_number is not None and len(raw_data.cycle_number) >= 2:
         if raw_data.capacity_discharge_mah is not None or raw_data.coulombic_efficiency is not None:
-            if not raw_data.voltage_v or len(raw_data.voltage_v) == 0 or np.all(np.array(raw_data.voltage_v) >= 0.0):
-                if len(raw_data.time_s) == len(raw_data.cycle_number):
-                    return ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
+            is_unique_cycles = len(set(raw_data.cycle_number)) == len(raw_data.cycle_number)
+            v_check = np.asarray(raw_data.voltage_v, dtype=float) if raw_data.voltage_v else np.array([])
+            v_fin = v_check[np.isfinite(v_check)]
+            no_voltage_waveform = len(v_fin) == 0 or float(np.ptp(v_fin)) < 1e-6
+            if is_unique_cycles and no_voltage_waveform:
+                return ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
 
     v = raw_data.voltage_v
     i = raw_data.current_ma
     if not v or not i or len(v) < 2:
         return ElectrochemicalTechnique.UNKNOWN
 
-    v_arr = np.array(v, dtype=float)
+    v_raw = np.asarray(v, dtype=float)
+    i_raw = np.asarray(i, dtype=float)
+    finite_mask = np.isfinite(v_raw) & np.isfinite(i_raw)
+    if int(np.sum(finite_mask)) < 2:
+        return ElectrochemicalTechnique.UNKNOWN
+
+    v_arr = v_raw[finite_mask]
+    i_arr = i_raw[finite_mask]
+    t_arr: Optional[np.ndarray] = None
+    if raw_data.time_s and len(raw_data.time_s) == len(v_raw):
+        t_cand = np.asarray(raw_data.time_s, dtype=float)[finite_mask]
+        if np.all(np.isfinite(t_cand)):
+            t_arr = t_cand
+
     min_v = float(np.min(v_arr))
     max_v = float(np.max(v_arr))
     delta_v = max_v - min_v
 
-    # Flat potential plateau / unipolar constant-potential deposition chronopotentiometry
-    if delta_v < 0.02:
+    max_abs_i = float(np.max(np.abs(i_arr)))
+    i_pol_thresh = min(0.005, 0.05 * max_abs_i) if max_abs_i > 0 else 0.005
+    has_pos_i = bool(np.any(i_arr > i_pol_thresh))
+    has_neg_i = bool(np.any(i_arr < -i_pol_thresh))
+    has_bipolar_i = has_pos_i and has_neg_i
+
+    # Explicit filename hints for potentiodynamic techniques
+    if any(k in fn for k in ["_lsv", "-lsv", ".lsv", "lsv_"]) and delta_v > 0.05:
+        return ElectrochemicalTechnique.LSV
+    if any(k in fn for k in ["_cv", "-cv", ".cv", "cv_"]) and delta_v > 0.02:
+        return ElectrochemicalTechnique.CV
+
+    # Flat unipolar constant-potential trace (NOT a bipolar low-overpotential/shorted symmetric cell)
+    if delta_v < 0.02 and not has_bipolar_i:
         return ElectrochemicalTechnique.UNKNOWN
 
-    v_diffs = np.diff(v_arr)
-    act_diffs = v_diffs[np.abs(v_diffs) > 0.0002]
-    if len(act_diffs) > 10:
+    # Signal-dynamics discrimination: piecewise-constant current vs potentiodynamic voltage sweep
+    is_galv = _is_galvanostatic_current(i_arr)
+
+    # Check for monotonic LSV sweep (trimming brief pre-sweep settling points if present)
+    v_for_lsv = v_arr
+    i_for_lsv = i_arr
+    if len(v_arr) > 10:
+        win = min(10, max(3, len(v_arr) // 5))
+        start_idx = int(np.argmin(v_arr[:win])) if v_arr[-1] >= v_arr[0] else int(np.argmax(v_arr[:win]))
+        if start_idx < len(v_arr) - 5:
+            v_for_lsv = v_arr[start_idx:]
+            i_for_lsv = i_arr[start_idx:]
+
+    v_diffs = np.diff(v_for_lsv)
+    act_diffs = v_diffs[np.abs(v_diffs) > max(0.0002, 1e-4 * delta_v)]
+    if len(act_diffs) >= 8 and delta_v > 0.05:
         pos_ratio = float(np.sum(act_diffs > 0)) / len(act_diffs)
         neg_ratio = float(np.sum(act_diffs < 0)) / len(act_diffs)
-        is_lsv_monotonic = (pos_ratio > 0.90 or neg_ratio > 0.90) and (delta_v > 0.05)
-    else:
-        is_lsv_monotonic = False
+        is_monotonic_v = pos_ratio > 0.90 or neg_ratio > 0.90
+        i_varies_continuously = not _is_galvanostatic_current(i_for_lsv)
+        if is_monotonic_v and i_varies_continuously:
+            return ElectrochemicalTechnique.LSV
 
-    if is_lsv_monotonic or (any(k in fn for k in ["_lsv", "-lsv", ".lsv", "lsv_"]) and delta_v > 0.05):
-        return ElectrochemicalTechnique.LSV
-
-    if any(k in fn for k in ["_cv", "-cv", ".cv", "cv_"]):
+    # Check for triangular CV scan (non-constant current + linear forward/reverse V sweeps)
+    if not is_galv and _is_triangular_voltage_scan(v_arr, t_arr):
         return ElectrochemicalTechnique.CV
 
-    if min_v < -0.005 and max_v > 0.005 and abs(min_v) < 0.5 and abs(max_v) < 0.5 and abs(min_v + max_v) < 0.2:
-        return ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
-    elif min_v > 0.4 and max_v > 0.8:
-        return ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
-    elif min_v < -0.01 and max_v > 0.2:
+    # Galvanostatic classification using quantile symmetry around 0 V and full-cell voltage bounds
+    q05, q10, q90, q95 = np.percentile(v_arr, [5, 10, 90, 95])
+
+    if min_v < -0.002 and max_v > 0.002:
+        sym_10_90 = abs(float(q90 + q10)) / max(float(q90 - q10), 1e-9)
+        sym_05_95 = abs(float(q95 + q05)) / max(float(q95 - q05), 1e-9)
+        sym_minmax = abs(max_v + min_v) / max(delta_v, 1e-9)
+
+        # Symmetric Zn||Zn (covers low-overpotential +/-8 mV, normal +/-35 mV, and passivated +/-1.25 V)
+        if (q10 < 0.0 < q90 and sym_10_90 < 0.35 and (sym_05_95 < 0.40 or sym_minmax < 0.40)):
+            return ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
+        if abs(min_v) < 0.15 and abs(max_v) < 0.15 and sym_minmax < 0.40:
+            return ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
+
+        # If current is NOT piecewise-constant and not strictly symmetric, classify as CV
+        if not is_galv and len(v_arr) >= 8:
+            return ElectrochemicalTechnique.CV
+
+        # Bipolar asymmetric plating/stripping (e.g. Zn||Cu: -0.04 V plate, +0.5 V strip cutoff)
         return ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC
-    else:
+
+    # Non-negative voltage window: Full Cell (e.g. Zn||V2O5 0.2-1.6 V, Zn||MnO2 0.8-1.9 V)
+    if float(q05) >= -0.01 and max_v > 0.25:
+        if is_galv or len(v_arr) < 8 or has_bipolar_i:
+            return ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
         return ElectrochemicalTechnique.CV
+
+    # Low-voltage bipolar-current symmetric cell (e.g. already-shorted cell with tiny DC offset)
+    if has_bipolar_i and max(abs(min_v), abs(max_v)) < 0.15:
+        return ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC
+
+    return ElectrochemicalTechnique.CV if delta_v >= 0.02 else ElectrochemicalTechnique.UNKNOWN
 
 
 def truncate_normalized_data(
@@ -168,6 +309,8 @@ def run_analysis(
     max_cycles: Optional[int] = None,
     time_window: Optional[List[float]] = None,
     trim_post_failure: bool = False,
+    sample_id: Optional[str] = None,
+    file_source: Optional[str] = None,
 ) -> ElectrochemicalAnalysisReport:
     """Executes end-to-end ingestion, normalization, analysis, and dashboard generation."""
     path = Path(filepath)
@@ -179,13 +322,24 @@ def run_analysis(
     else:
         technique = ElectrochemicalTechnique(technique_str.lower())
 
+    is_potentiodynamic_or_eis = technique in {
+        ElectrochemicalTechnique.LSV,
+        ElectrochemicalTechnique.CV,
+        ElectrochemicalTechnique.EIS,
+    }
+    # A5-06: Disable automatic rest trimming for LSV, CV, and EIS; treat drop_rest_min <= 0 as disabling trimming.
+    if drop_rest_min is not None:
+        auto_trim_rest = drop_rest_min > 0
+    else:
+        auto_trim_rest = not is_potentiodynamic_or_eis
+
     geometry = ElectrodeGeometry(area_cm2=area_cm2, active_mass_mg=active_mass_mg)
     normalizer = ElectrochemicalNormalizer(geometry=geometry)
     normalized_data = normalizer.process(
         raw_data=raw_data,
-        auto_trim_rest=(drop_rest_min is None or drop_rest_min >= 0),
+        auto_trim_rest=auto_trim_rest,
         drop_rest_min=drop_rest_min,
-        compute_dq_dv=True,
+        compute_dq_dv=not is_potentiodynamic_or_eis,
     )
 
     # Apply manual windowing overrides
@@ -208,20 +362,38 @@ def run_analysis(
 
     if technique == ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC:
         symm_res = SymmetricCellAnalyzer().analyze(normalized_data)
+        act = symm_res.active_cycling_metrics
+        active_lifespan_h = (
+            act.active_lifespan_hours if act is not None else symm_res.total_lifespan_hours
+        )
+        active_overpot_mv = (
+            act.mean_overpotential_mv if act is not None else symm_res.mean_overpotential_mv
+        )
+        active_hyst_mv = (
+            act.mean_hysteresis_mv if act is not None else symm_res.mean_hysteresis_mv
+        )
+        active_cycles = act.active_cycles if act is not None else symm_res.total_cycles
         summary_metrics = {
+            "active_cycles": active_cycles,
             "total_cycles": symm_res.total_cycles,
-            "lifespan_h": symm_res.total_lifespan_hours,
-            "mean_overpotential_mv": symm_res.mean_overpotential_mv,
-            "mean_hysteresis_mv": symm_res.mean_hysteresis_mv,
+            "active_lifespan_hours": active_lifespan_h,
+            "lifespan_h": active_lifespan_h,
+            "total_lifespan_hours": symm_res.total_lifespan_hours,
+            "mean_overpotential_mv": active_overpot_mv,
+            "mean_hysteresis_mv": active_hyst_mv,
             "short_circuit": symm_res.short_circuit_detected,
+            "soft_short": symm_res.soft_short_detected,
             "failure_mode": symm_res.failure_mode,
+            "failure_cycle": symm_res.failure_cycle,
+            "failure_time_hours": symm_res.failure_time_hours,
         }
         # Defer truncation to ensure the full trace is retained in the HTML report for Plotly's "Full Test" zoom.
         truncated_json_data = None
         if trim_post_failure and symm_res.failure_time_hours is not None and (symm_res.short_circuit_detected or symm_res.failure_mode != "none"):
+            t_offset_h = (normalized_data.time_s[0] / 3600.0) if normalized_data.time_s else 0.0
             truncated_json_data = truncate_normalized_data(
                 normalized_data,
-                max_time_hours=symm_res.failure_time_hours,
+                max_time_hours=t_offset_h + symm_res.failure_time_hours,
             )
     elif technique == ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC:
         asymm_res = AsymmetricCellAnalyzer().analyze(normalized_data)
@@ -230,13 +402,17 @@ def run_analysis(
             "average_ce_percent": asymm_res.average_ce_percent,
             "final_ce_percent": asymm_res.final_ce_percent,
             "mean_nucleation_overpotential_mv": asymm_res.mean_nucleation_overpotential_mv,
+            "anomalous_ce_detected": asymm_res.anomalous_ce_detected,
         }
     elif technique == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL:
         fc_res = FullCellAnalyzer().analyze(normalized_data)
         summary_metrics = {
             "total_cycles": fc_res.total_cycles,
+            "capacity_unit": fc_res.capacity_unit,
             "capacity_retention_percent": fc_res.capacity_retention_percent,
             "average_ce_percent": fc_res.average_coulombic_efficiency_percent,
+            "average_ee_percent": fc_res.average_energy_efficiency_percent,
+            "anomalous_ce_detected": fc_res.anomalous_ce_detected,
         }
     elif technique == ElectrochemicalTechnique.LSV:
         lsv_res = LSVAnalyzer().analyze(normalized_data)
@@ -245,6 +421,7 @@ def run_analysis(
             "ecorr_v": lsv_res.corrosion_potential_ecorr_v,
             "jcorr_ma_cm2": lsv_res.corrosion_current_jcorr_ma_cm2,
             "tafel_slope_cathodic_mv_dec": lsv_res.tafel_slope_cathodic_mv_per_dec,
+            "esw_v": lsv_res.electrochemical_stability_window_v,
         }
     elif technique == ElectrochemicalTechnique.EIS:
         eis_res = EISAnalyzer().analyze_raw(raw_data)
@@ -260,11 +437,21 @@ def run_analysis(
             "epc_v": cv_res.cathodic_peak_potential_epc_v,
             "delta_ep_mv": cv_res.peak_separation_delta_ep_mv,
             "current_ratio_ipa_ipc": cv_res.current_ratio_ipa_ipc,
+            "nucleation_overpotential_mv": cv_res.nucleation_overpotential_mv,
         }
 
+    resolved_sample_id = (
+        str(sample_id).strip() if sample_id is not None and str(sample_id).strip() else path.stem
+    )
+    resolved_file_source = (
+        str(file_source).strip()
+        if file_source is not None and str(file_source).strip()
+        else str(path.name)
+    )
+
     report = ElectrochemicalAnalysisReport(
-        sample_id=path.stem,
-        file_source=str(path.name),
+        sample_id=resolved_sample_id,
+        file_source=resolved_file_source,
         technique=technique,
         geometry=geometry,
         processed_data=normalized_data,
