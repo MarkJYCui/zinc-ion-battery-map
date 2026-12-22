@@ -21,8 +21,13 @@ class MathEngine:
     @staticmethod
     def calculate_plateau_median_std(values: List[float]) -> Tuple[float, float]:
         """Compute median and standard deviation of plateau voltage points."""
-        arr = np.array(values, dtype=float)
-        return float(np.median(arr)), float(np.std(arr))
+        if not values:
+            return 0.0, 0.0
+        arr = np.asarray(values, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if len(finite) == 0:
+            return 0.0, 0.0
+        return float(np.median(finite)), float(np.std(finite))
 
     @staticmethod
     def integrate_capacity(time_s: List[float], current_ma: List[float]) -> Tuple[List[float], float, float]:
@@ -30,15 +35,15 @@ class MathEngine:
         if not time_s or not current_ma or len(time_s) != len(current_ma):
             return [], 0.0, 0.0
 
-        t = np.array(time_s, dtype=float)
-        i = np.array(current_ma, dtype=float)
+        t = np.asarray(time_s, dtype=float)
+        i = np.asarray(current_ma, dtype=float)
 
         dt = np.diff(t)
-        # Guard against negative dt, irregular timestamps, and microsecond clock jitter
-        dt = np.where(dt < 1e-5, 0.0, dt)
+        # Guard against negative/non-finite dt while preserving high-frequency (<1e-5 s) sampling
+        dt = np.where((~np.isfinite(dt)) | (dt <= 0.0), 0.0, dt)
 
         avg_i = (i[:-1] + i[1:]) / 2.0
-        dq = avg_i * dt / 3600.0  # mAh
+        dq = np.where(np.isfinite(avg_i), avg_i * dt / 3600.0, 0.0)  # mAh
 
         charge_dq = np.where(dq > 0, dq, 0.0)
         discharge_dq = np.where(dq < 0, -dq, 0.0)
@@ -49,25 +54,25 @@ class MathEngine:
         abs_dq = np.abs(dq)
         cum_q = np.insert(np.cumsum(abs_dq), 0, 0.0)
 
-        return cum_q.tolist(), round(total_charge, 4), round(total_discharge, 4)
+        return cum_q.tolist(), total_charge, total_discharge
 
     @staticmethod
     def integrate_segment_trapezoid(time_s: List[float], current_ma: List[float]) -> float:
         """
         Numerically integrate |I| dt / 3600 via trapezoidal rule for a segment or step.
-        Guards against negative dt, non-monotonic timestamps, and zero length.
+        Guards against negative/non-finite dt and zero length while preserving high-frequency dt.
         """
         if len(time_s) < 2 or len(current_ma) < 2:
             return 0.0
 
-        t = np.array(time_s, dtype=float)
-        i = np.array(current_ma, dtype=float)
+        t = np.asarray(time_s, dtype=float)
+        i = np.asarray(current_ma, dtype=float)
 
         dt = np.diff(t)
-        dt = np.where(dt < 1e-5, 0.0, dt)
+        dt = np.where((~np.isfinite(dt)) | (dt <= 0.0), 0.0, dt)
         avg_i = (np.abs(i[:-1]) + np.abs(i[1:])) / 2.0
-        q_mah = float(np.sum(avg_i * dt / 3600.0))
-        return round(q_mah, 6)
+        q_mah = float(np.sum(np.where(np.isfinite(avg_i), avg_i * dt / 3600.0, 0.0)))
+        return q_mah
 
     @staticmethod
     def unroll_capacity_resets(capacity_series: List[float]) -> List[float]:
@@ -136,18 +141,26 @@ class MathEngine:
         return fallback_q, "trapezoidal_integral"
 
     @staticmethod
-    def smooth_signal(y: np.ndarray, window_size: int = 5) -> np.ndarray:
-        """Apply uniform moving average smoothing filter."""
-        if window_size <= 1:
-            return y.copy()
+    def smooth_signal(y: Union[List[float], np.ndarray], window_size: int = 5) -> np.ndarray:
+        """Apply zero-phase centered moving average smoothing filter (handles even windows cleanly)."""
+        arr = np.asarray(y, dtype=float)
+        if len(arr) == 0 or window_size <= 1:
+            return arr.copy()
 
-        kernel = np.ones(window_size) / window_size
-        pad_size = window_size // 2
-        padded = np.pad(y, pad_size, mode='edge')
+        if window_size % 2 == 0:
+            # Centered symmetric kernel of effective width `window_size` (zero phase shift)
+            kernel = np.ones(window_size + 1, dtype=float)
+            kernel[0] = 0.5
+            kernel[-1] = 0.5
+            kernel /= float(window_size)
+            pad_size = window_size // 2
+        else:
+            kernel = np.ones(window_size, dtype=float) / float(window_size)
+            pad_size = window_size // 2
+
+        padded = np.pad(arr, pad_size, mode='edge')
         smoothed = np.convolve(padded, kernel, mode='valid')
-        if len(smoothed) > len(y):
-            smoothed = smoothed[:len(y)]
-        return smoothed
+        return smoothed[: len(arr)]
 
     @classmethod
     def savitzky_golay_filter(
@@ -159,23 +172,36 @@ class MathEngine:
         delta: float = 1.0,
     ) -> np.ndarray:
         """
-        Pure NumPy Savitzky-Golay 1D filtering.
+        Pure NumPy Savitzky-Golay 1D filtering with true odd-reflection boundary padding.
         Fits local polynomials of degree `polyorder` via linear least squares.
         Inspired by cellpy.ica (MIT License) and ampworks.dqdv (BSD 3-Clause License).
         """
-        arr = np.array(y, dtype=float)
-        if len(arr) < 3:
-            return arr.copy()
+        if deriv < 0:
+            raise ValueError(f"deriv must be non-negative, got {deriv}")
+        if polyorder < 0:
+            raise ValueError(f"polyorder must be non-negative, got {polyorder}")
+        if deriv > polyorder:
+            raise ValueError(f"deriv ({deriv}) must be <= polyorder ({polyorder})")
+        if not math.isfinite(delta) or delta == 0.0:
+            raise ValueError(f"delta must be a non-zero finite float, got {delta!r}")
 
-        # Window length must be odd and at least polyorder + 2
+        arr = np.asarray(y, dtype=float)
+        if len(arr) < 3:
+            return arr.copy() if deriv == 0 else np.zeros_like(arr)
+
+        # Window length must be odd and >= 3
+        if window_length < 3:
+            window_length = 3
         if window_length % 2 == 0:
             window_length += 1
         if window_length > len(arr):
             window_length = len(arr) if len(arr) % 2 != 0 else len(arr) - 1
         if window_length <= polyorder:
-            polyorder = max(1, window_length - 1)
+            polyorder = max(0, window_length - 1)
         if window_length < 3:
-            return arr.copy()
+            return arr.copy() if deriv == 0 else np.zeros_like(arr)
+        if deriv > polyorder:
+            return np.zeros_like(arr)
 
         m = (window_length - 1) // 2
         x = np.arange(-m, m + 1, dtype=float)
@@ -184,12 +210,130 @@ class MathEngine:
         pinv = np.linalg.pinv(a_mat)
         weights = (pinv[deriv] * math.factorial(deriv)) / (delta ** deriv)
 
-        # Reflection boundary padding
-        pad_left = arr[0] - np.abs(arr[1:m+1][::-1] - arr[0]) if len(arr) > m else np.full(m, arr[0])
-        pad_right = arr[-1] + np.abs(arr[-m-1:-1][::-1] - arr[-1]) if len(arr) > m else np.full(m, arr[-1])
+        # True odd (point) reflection preserves boundary slope on both increasing and decreasing curves
+        pad_left = 2.0 * arr[0] - arr[1 : m + 1][::-1] if len(arr) > m else np.full(m, arr[0])
+        pad_right = 2.0 * arr[-1] - arr[-m - 1 : -1][::-1] if len(arr) > m else np.full(m, arr[-1])
         padded = np.concatenate([pad_left, arr, pad_right])
         smoothed = np.convolve(padded, weights[::-1], mode="valid")
         return smoothed
+
+    @classmethod
+    def compute_per_half_cycle_dq_dv(
+        cls,
+        voltage_v: List[float],
+        capacity_mah: List[float],
+        current_ma: List[float],
+        step_index: Optional[List[int]] = None,
+        cycle_number: Optional[List[int]] = None,
+        current_threshold_ma: float = 0.005,
+        window_length: int = 15,
+        polyorder: int = 3,
+        min_delta_v: float = 0.001,
+    ) -> List[float]:
+        """
+        Compute clean per-half-cycle differential capacity dQ/dV across multi-cycle data.
+        Segments active charge and discharge half-cycles by current polarity, step_index,
+        and cycle_number so turnaround transitions and rest steps never bleed into dQ/dV.
+        Uses uniform voltage-grid Savitzky-Golay differentiation on monotonic branches
+        (positive dQ/dV on charge, negative dQ/dV on discharge) and per-segment Savitzky-Golay
+        fallback on flat/non-monotonic branches.
+        """
+        n = len(voltage_v)
+        if n < 3 or len(capacity_mah) != n or len(current_ma) != n:
+            return [0.0] * n
+
+        v_arr = np.asarray(voltage_v, dtype=float)
+        q_arr = np.asarray(capacity_mah, dtype=float)
+        i_arr = np.asarray(current_ma, dtype=float)
+
+        pol = np.where(i_arr > current_threshold_ma, 1, np.where(i_arr < -current_threshold_ma, -1, 0))
+        boundary_mask = pol[:-1] != pol[1:]
+        if step_index is not None and len(step_index) == n:
+            s_arr = np.asarray(step_index)
+            boundary_mask = boundary_mask | (s_arr[:-1] != s_arr[1:])
+        if cycle_number is not None and len(cycle_number) == n:
+            c_arr = np.asarray(cycle_number)
+            boundary_mask = boundary_mask | (c_arr[:-1] != c_arr[1:])
+
+        transitions = np.where(boundary_mask)[0]
+        seg_bounds = [0] + (transitions + 1).tolist() + [n]
+
+        dq_dv_out = np.zeros(n, dtype=float)
+
+        for start, end in zip(seg_bounds[:-1], seg_bounds[1:]):
+            seg_len = end - start
+            if seg_len < 5:
+                continue
+
+            seg_pol = int(pol[start + seg_len // 2])
+            if seg_pol == 0:
+                continue
+
+            v_seg = v_arr[start:end]
+            q_seg = q_arr[start:end] - q_arr[start]
+            if not (np.all(np.isfinite(v_seg)) and np.all(np.isfinite(q_seg))):
+                continue
+
+            v_span = float(np.ptp(v_seg))
+            if v_span < min_delta_v:
+                continue
+
+            seg_win = min(window_length, seg_len if seg_len % 2 != 0 else seg_len - 1)
+            if seg_win < 3:
+                continue
+            seg_poly = min(polyorder, seg_win - 1)
+
+            # Check if branch voltage is predominantly monotonic for voltage-grid differentiation
+            dv_steps = np.diff(v_seg)
+            sig_steps = dv_steps[np.abs(dv_steps) > min_delta_v * 0.1]
+            net_dv = float(v_seg[-1] - v_seg[0])
+            mono_ratio = 0.0
+            if len(sig_steps) > 0:
+                pos_frac = float(np.sum(sig_steps > 0)) / len(sig_steps)
+                mono_ratio = max(pos_frac, 1.0 - pos_frac)
+
+            seg_res: Optional[np.ndarray] = None
+            if abs(net_dv) >= 5.0 * min_delta_v and mono_ratio >= 0.70:
+                order = np.argsort(v_seg)
+                v_sorted = v_seg[order]
+                q_sorted = q_seg[order]
+                v_unique, inv = np.unique(v_sorted, return_inverse=True)
+                if len(v_unique) >= 5:
+                    q_sum = np.bincount(inv, weights=q_sorted)
+                    q_cnt = np.bincount(inv)
+                    q_unique = q_sum / q_cnt
+                    v_min_u, v_max_u = float(v_unique[0]), float(v_unique[-1])
+                    dv_grid = (v_max_u - v_min_u) / float(seg_len - 1)
+                    if dv_grid >= 1e-6:
+                        v_grid = np.linspace(v_min_u, v_max_u, seg_len)
+                        q_grid = np.interp(v_grid, v_unique, q_unique)
+                        deriv_poly = max(1, seg_poly)
+                        if seg_win <= deriv_poly:
+                            deriv_poly = max(1, seg_win - 1)
+                        dq_dv_grid = cls.savitzky_golay_filter(
+                            q_grid,
+                            window_length=seg_win,
+                            polyorder=deriv_poly,
+                            deriv=1,
+                            delta=dv_grid,
+                        )
+                        seg_res = np.interp(v_seg, v_grid, dq_dv_grid)
+
+            if seg_res is None:
+                seg_res = np.asarray(
+                    cls.compute_dq_dv_savgol(
+                        voltage_v=v_seg.tolist(),
+                        capacity_mah=q_seg.tolist(),
+                        window_length=seg_win,
+                        polyorder=seg_poly,
+                        min_delta_v=min_delta_v,
+                    ),
+                    dtype=float,
+                )
+
+            dq_dv_out[start:end] = np.where(np.isfinite(seg_res), seg_res, 0.0)
+
+        return dq_dv_out.tolist()
 
     @classmethod
     def compute_dq_dv_savgol(

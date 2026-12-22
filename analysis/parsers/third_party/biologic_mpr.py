@@ -586,10 +586,13 @@ def read_mpr_modules(file_path: Union[str, Path]) -> Dict[str, Dict[str, Any]]:
             if not magic or len(magic) < len(b"MODULE"):
                 break
             if magic != b"MODULE":
-                # Resynchronize to next module tag if byte alignment differs
+                # Resynchronize to next module tag if byte alignment differs.
+                # Search magic + buf together so tags straddling the 6-byte read are found,
+                # and seek directly past the matched b"MODULE" tag (pos + p + 6).
                 pos = f.tell() - len(b"MODULE")
                 buf = f.read(8192)
-                p = buf.find(b"MODULE")
+                combined = magic + buf
+                p = combined.find(b"MODULE")
                 if p != -1:
                     f.seek(pos + p + len(b"MODULE"))
                 else:
@@ -621,7 +624,18 @@ def read_mpr_modules(file_path: Union[str, Path]) -> Dict[str, Dict[str, Any]]:
                 length = flag_u4
                 date = f.read(8)
 
+            if len(date) < 8:
+                break
+            remaining = total_size - f.tell()
+            if length > remaining:
+                raise ValueError(
+                    f"BioLogic MPR module '{shortname}' length {length} exceeds remaining file size {remaining}"
+                )
             data_bytes = f.read(length)
+            if len(data_bytes) < length:
+                raise ValueError(
+                    f"BioLogic MPR module '{shortname}' truncated: expected {length} bytes, got {len(data_bytes)}"
+                )
             hdr_dict = {
                 "shortname": shortname_raw,
                 "longname": longname_raw,
@@ -650,10 +664,17 @@ def decode_mpr_data_module(data_mod: Dict[str, Any]) -> Dict[str, np.ndarray]:
 
     if version == 0:
         n_columns = int(raw_bytes[4])
-        col_types = list(raw_bytes[5 : 5 + n_columns])
         min_header_len = 5 + n_columns
+        if min_header_len > len(raw_bytes):
+            raise ValueError("BioLogic MPR v0 column header exceeds buffer size.")
+        col_types = list(raw_bytes[5 : 5 + n_columns])
         default_offset = 100
-    elif raw_bytes[5] == 0 and 1 <= int(struct.unpack_from("<H", raw_bytes, 4)[0]) <= 100 and (6 + 2 * int(struct.unpack_from("<H", raw_bytes, 4)[0])) <= len(raw_bytes):
+    elif (
+        len(raw_bytes) >= 6
+        and raw_bytes[5] == 0
+        and 1 <= int(struct.unpack_from("<H", raw_bytes, 4)[0]) <= 100
+        and (6 + 2 * int(struct.unpack_from("<H", raw_bytes, 4)[0])) <= len(raw_bytes)
+    ):
         # EC-Lab v11+ 2-byte column count; col_types start at offset 6
         n_columns = int(struct.unpack_from("<H", raw_bytes, 4)[0])
         col_types = [struct.unpack_from("<H", raw_bytes, 6 + 2 * i)[0] for i in range(n_columns)]
@@ -662,8 +683,10 @@ def decode_mpr_data_module(data_mod: Dict[str, Any]) -> Dict[str, np.ndarray]:
     else:
         # EC-Lab v2/v3 1-byte column count; col_types start at offset 5
         n_columns = int(raw_bytes[4])
-        col_types = [struct.unpack_from("<H", raw_bytes, 5 + 2 * i)[0] for i in range(n_columns)]
         min_header_len = 5 + (n_columns * 2)
+        if min_header_len > len(raw_bytes):
+            raise ValueError("BioLogic MPR column header exceeds buffer size.")
+        col_types = [struct.unpack_from("<H", raw_bytes, 5 + 2 * i)[0] for i in range(n_columns)]
         default_offset = 405
 
     if n_columns <= 0:
@@ -701,8 +724,13 @@ def decode_mpr_data_module(data_mod: Dict[str, Any]) -> Dict[str, np.ndarray]:
         seen_field_names.add(fld)
         dtype_fields.append((fld, dt_str))
 
+    if not dtype_fields:
+        return {}
+
     struct_dtype = np.dtype(dtype_fields)
     expected_row_size = struct_dtype.itemsize
+    if expected_row_size <= 0:
+        return {}
 
     # Dynamic header size resolution:
     calc_offset = len(raw_bytes) - (n_data_points * expected_row_size)
@@ -710,6 +738,9 @@ def decode_mpr_data_module(data_mod: Dict[str, Any]) -> Dict[str, np.ndarray]:
         data_offset = calc_offset
     else:
         data_offset = default_offset
+
+    if data_offset >= len(raw_bytes):
+        return {}
 
     main_data = raw_bytes[data_offset:]
 
@@ -730,6 +761,11 @@ def decode_mpr_data_module(data_mod: Dict[str, Any]) -> Dict[str, np.ndarray]:
         for cid in active_flag_cols:
             if cid in bl_flags:
                 flag_name, bitmask, target_dtype = bl_flags[cid]
-                result[flag_name] = ((flag_byte & bitmask) > 0).astype(int)
+                if bitmask & (bitmask - 1) != 0:
+                    # Multi-bit field (e.g. 2-bit 'mode' enum with bitmask 0x03 -> 0..3)
+                    shift = (bitmask & -bitmask).bit_length() - 1
+                    result[flag_name] = ((flag_byte & bitmask) >> shift).astype(int)
+                else:
+                    result[flag_name] = ((flag_byte & bitmask) > 0).astype(int)
 
     return result

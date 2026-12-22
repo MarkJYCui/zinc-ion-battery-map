@@ -3,7 +3,6 @@ Adaptive time scaling for electrochemical time series.
 """
 
 from typing import List, Tuple, Optional
-import numpy as np
 
 
 class TimeScaler:
@@ -42,7 +41,7 @@ class TimeScaler:
                 scale = 3600.0
                 selected_unit = 'h'
 
-        scaled = [round(t / scale, 4) for t in time_s]
+        scaled = [round(t / scale, 6) for t in time_s]
         return scaled, selected_unit
 
     @classmethod

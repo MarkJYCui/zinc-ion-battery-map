@@ -5,9 +5,9 @@ Enhanced with cellpy-inspired canonical aliases and multi-row unit healers
 (MIT License, see third_party_licenses/cellpy_LICENSE.txt).
 """
 
+import math
 import re
-import csv
-from datetime import datetime
+from datetime import datetime, time as dt_time, timedelta, timezone
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any, Union
@@ -136,15 +136,24 @@ CHANNEL_ALIASES: Dict[str, Tuple[str, ...]] = {
 # Known unit regex tokens
 _UNIT_TOKENS = frozenset({
     "a", "ma", "ua", "µa", "ah", "mah", "uah", "µah",
+    "ma.h", "a.h", "ua.h", "µa.h", "ma*h", "a*h",
     "v", "mv", "s", "sec", "secs", "min", "mins", "h", "hr", "hrs", "ms",
-    "ohm", "ohms", "ω", "hz", "khz", "mhz", "w", "mw", "wh", "mwh",
-    "mah/g", "ah/kg", "ma/g", "a/g", "%",
+    "ohm", "ohms", "mohm", "kohm", "ω", "hz", "khz", "mhz", "w", "mw", "wh", "mwh",
+    "mah/g", "mah g-1", "mah·g-1", "mah*g-1", "ah/kg", "ah kg-1", "ah/g",
+    "mah/cm2", "mah cm-2", "ma/g", "a/g", "ma/cm2", "ma cm-2", "%", "pct",
+    "deg", "°",
 })
 
 
 def clean_header_str(text: Any) -> str:
     """Normalize header string for channel matching."""
-    s = str(text or "").strip().lower()
+    s = str(text or "").strip()
+    # Strip enclosing RFC-4180 / spreadsheet quotes
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    s = s.lower()
+    # Normalize Greek mu (U+03BC) -> micro sign (U+00B5) and Ohm sign (U+2126) -> omega
+    s = s.replace("\u03bc", "\u00b5").replace("\u2126", "\u03c9")
     # Normalize brackets and braces to parentheses
     s = s.replace("[", "(").replace("]", ")")
     s = s.replace("{", "(").replace("}", ")")
@@ -284,48 +293,323 @@ def resolve_best_column_mapping(matches: Dict[int, str], raw_headers: List[str])
     return resolved
 
 
-def detect_channel_unit(header_str: Any, unit_str: Any = None) -> Optional[str]:
+_UNIT_FAMILIES_BY_CHANNEL: Dict[str, Tuple[str, ...]] = {
+    "current": ("current",),
+    "capacity": ("specific_capacity", "capacity"),
+    "capacity_charge": ("specific_capacity", "capacity"),
+    "capacity_discharge": ("specific_capacity", "capacity"),
+    "voltage": ("voltage",),
+    "time": ("time",),
+    "step_time": ("time",),
+    "frequency": ("frequency",),
+    "z_real": ("impedance",),
+    "z_imag": ("impedance",),
+    "cycle_number": (),
+    "step_index": (),
+    "coulombic_efficiency": (),
+}
+
+_DEFAULT_UNIT_FAMILIES: Tuple[str, ...] = (
+    "specific_capacity",
+    "capacity",
+    "current",
+    "voltage",
+    "time",
+    "frequency",
+    "impedance",
+)
+
+_UNIT_PATTERNS_BY_FAMILY: Dict[str, Tuple[Tuple[re.Pattern, str], ...]] = {
+    "specific_capacity": (
+        (re.compile(r'(?<![a-z0-9µ])(?:ma[.\*]?h|mah)(?:\s*/\s*|\s+|\s*·\s*|\s*\*\s*)(?:g(?:-?1|⁻¹)?)(?![a-z0-9µ])'), "mah/g"),
+        (re.compile(r'(?<![a-z0-9µ])(?:a[.\*]?h|ah)(?:\s*/\s*|\s+|\s*·\s*|\s*\*\s*)(?:kg(?:-?1|⁻¹)?)(?![a-z0-9µ])'), "ah/kg"),
+        (re.compile(r'(?<![a-z0-9µ])(?:a[.\*]?h|ah)(?:\s*/\s*|\s+|\s*·\s*|\s*\*\s*)(?:g(?:-?1|⁻¹)?)(?![a-z0-9µ])'), "ah/g"),
+        (re.compile(r'(?<![a-z0-9µ])(?:ma[.\*]?h|mah)(?:\s*/\s*|\s+|\s*·\s*|\s*\*\s*)(?:cm(?:-?2|2|²|⁻²))(?![a-z0-9µ])'), "mah/cm2"),
+    ),
+    "capacity": (
+        (re.compile(r'(?<![a-z0-9µ])(?:mah|ma[.\*]h|milliamp(?:ere)?-?hours?)(?![a-z0-9µ])'), "mah"),
+        (re.compile(r'(?<![a-z0-9µ])(?:[uµ]ah|[uµ]a[.\*]h|microamp(?:ere)?-?hours?)(?![a-z0-9µ])'), "uah"),
+        (re.compile(r'(?<![a-z0-9µ])(?:ah|a[.\*]h|amp(?:ere)?-?hours?)(?![a-z0-9µ])'), "ah"),
+    ),
+    "current": (
+        (re.compile(r'(?<![a-z0-9µ])ma(?:\s*/\s*|\s+)g(?:-?1|⁻¹)?(?![a-z0-9µ])'), "ma/g"),
+        (re.compile(r'(?<![a-z0-9µ])a(?:\s*/\s*|\s+)g(?:-?1|⁻¹)?(?![a-z0-9µ])'), "a/g"),
+        (re.compile(r'(?<![a-z0-9µ])ma(?:\s*/\s*|\s+)cm(?:-?2|2|²|⁻²)(?![a-z0-9µ])'), "ma/cm2"),
+        (re.compile(r'(?<![a-z0-9µ])(?:ma|milliamp(?:ere)?s?)(?![a-z0-9µ]|\.[a-z]|\*[a-z])'), "ma"),
+        (re.compile(r'(?<![a-z0-9µ])(?:[uµ]a|microamp(?:ere)?s?)(?![a-z0-9µ]|\.[a-z]|\*[a-z])'), "ua"),
+        (re.compile(r'(?<![a-z0-9µ])(?:a|amps?|amperes?)(?![a-z0-9µ]|\.[a-z]|\*[a-z])'), "a"),
+    ),
+    "voltage": (
+        (re.compile(r'(?<![a-z0-9µ])(?:mv|millivolts?)(?![a-z0-9µ])'), "mv"),
+        (re.compile(r'(?<![a-z0-9µ])(?:v|volts?)(?![a-z0-9µ])'), "v"),
+    ),
+    "time": (
+        (re.compile(r'(?<![a-z0-9µ])(?:ms|msecs?|milliseconds?)(?![a-z0-9µ])'), "ms"),
+        (re.compile(r'(?<![a-z0-9µ])(?:mins?|minutes?)(?![a-z0-9µ])'), "min"),
+        (re.compile(r'(?<![a-z0-9µ.\*])(?:h|hrs?|hours?)(?![a-z0-9µ])'), "h"),
+        (re.compile(r'(?<![a-z0-9µ])(?:s|secs?|seconds?)(?![a-z0-9µ])'), "s"),
+    ),
+    "frequency": (
+        (re.compile(r'(?<![a-z0-9µ])mhz(?![a-z0-9µ])'), "mhz"),
+        (re.compile(r'(?<![a-z0-9µ])khz(?![a-z0-9µ])'), "khz"),
+        (re.compile(r'(?<![a-z0-9µ])hz(?![a-z0-9µ])'), "hz"),
+    ),
+    "impedance": (
+        (re.compile(r'(?<![a-z0-9µ])(?:mohm|mω)(?![a-z0-9µ])'), "mohm"),
+        (re.compile(r'(?<![a-z0-9µ])(?:kohm|kω)(?![a-z0-9µ])'), "kohm"),
+        (re.compile(r'(?<![a-z0-9µ])(?:ohms?|ω)(?![a-z0-9µ])'), "ohm"),
+    ),
+}
+
+_SINGLE_CHAR_UNITS = frozenset({"a", "v", "s", "h"})
+
+
+def _match_unit_in_span(
+    span: str,
+    families: Tuple[str, ...],
+    allow_single_char: bool = True,
+) -> Optional[str]:
+    if not span:
+        return None
+    for family in families:
+        for pattern, unit_code in _UNIT_PATTERNS_BY_FAMILY.get(family, ()):
+            if not allow_single_char and unit_code in _SINGLE_CHAR_UNITS:
+                continue
+            if pattern.search(span):
+                return unit_code
+    return None
+
+
+def detect_channel_unit(
+    header_str: Any,
+    unit_str: Any = None,
+    channel: Optional[str] = None,
+) -> Optional[str]:
     """
     Extract canonical SI unit from header string or dedicated unit row string.
-    Returns: 'a', 'ma', 'ua', 'ah', 'mah', 'uah', 'v', 'mv', 's', 'min', 'h', 'ms', 'ohm', 'hz'.
+    Channel-aware: checks compound units (mA.h, A.h, mAh/g, Ah/kg) before bare units,
+    supports Greek mu (U+03BC) and micro sign (U+00B5), and prioritizes explicit
+    unit spans (`unit_str`, parenthesized `(unit)`, slash `/unit`) over prose tokens.
     """
-    combined = f"{clean_header_str(header_str)} {clean_header_str(unit_str)}".lower()
+    if channel is not None:
+        families = _UNIT_FAMILIES_BY_CHANNEL.get(channel, _DEFAULT_UNIT_FAMILIES)
+        if not families:
+            return None
+    else:
+        families = _DEFAULT_UNIT_FAMILIES
 
-    # Current units
-    if re.search(r'(?:\(|/|\[|\b)(ma|milliamp|milliamps)(?:\)|/|\]|\b)', combined):
-        return 'ma'
-    if re.search(r'(?:\(|/|\[|\b)(ua|µa|microamp|microamps)(?:\)|/|\]|\b)', combined):
-        return 'ua'
-    if re.search(r'(?:\(|/|\[|\b)(a|amp|amps|ampere|amperes)(?:\)|/|\]|\b)', combined):
-        # Ensure it's not Ah or mA
-        if not re.search(r'(?:mah|ah|ma)', combined):
-            return 'a'
+    # 1. Explicit dedicated unit row cell (only passed by callers when next_is_unit is True)
+    cleaned_unit = clean_header_str(unit_str)
+    if cleaned_unit:
+        u = _match_unit_in_span(cleaned_unit, families, allow_single_char=True)
+        if u:
+            return u
 
-    # Capacity units
-    if re.search(r'(?:\(|/|\[|\b)(mah|ma\.h|ma\*h|milliamp-hour|milliamp-hours)(?:\)|/|\]|\b)', combined):
-        return 'mah'
-    if re.search(r'(?:\(|/|\[|\b)(uah|µah|ua\.h)(?:\)|/|\]|\b)', combined):
-        return 'uah'
-    if re.search(r'(?:\(|/|\[|\b)(ah|a\.h|a\*h|amp-hour|amp-hours|ampere-hour)(?:\)|/|\]|\b)', combined):
-        return 'ah'
+    cleaned_h = clean_header_str(header_str)
+    if not cleaned_h:
+        return None
 
-    # Time units
-    if re.search(r'(?:\(|/|\[|\b)(ms|millisecond|milliseconds)(?:\)|/|\]|\b)', combined):
-        return 'ms'
-    if re.search(r'(?:\(|/|\[|\b)(min|mins|minute|minutes)(?:\)|/|\]|\b)', combined):
-        return 'min'
-    if re.search(r'(?:\(|/|\[|\b)(h|hr|hrs|hour|hours)(?:\)|/|\]|\b)', combined):
-        return 'h'
-    if re.search(r'(?:\(|/|\[|\b)(s|sec|secs|second|seconds)(?:\)|/|\]|\b)', combined):
-        return 's'
+    # 2. Explicit unit delimiters inside header: parenthesized groups (trailing first)
+    paren_groups = re.findall(r'\(([^()]+)\)', cleaned_h)
+    for grp in reversed(paren_groups):
+        u = _match_unit_in_span(grp.strip(), families, allow_single_char=True)
+        if u:
+            return u
 
-    # Voltage units
-    if re.search(r'(?:\(|/|\[|\b)(mv|millivolt|millivolts)(?:\)|/|\]|\b)', combined):
-        return 'mv'
-    if re.search(r'(?:\(|/|\[|\b)(v|volt|volts)(?:\)|/|\]|\b)', combined):
-        return 'v'
+    # 3. Explicit slash-delimited unit suffixes (e.g. 'Q charge/A.h', 'Capacity/mAh/g', 'time/s')
+    if '/' in cleaned_h:
+        # Check full substring after first '/' first (captures compound 'mah/g', 'ah/kg')
+        first_slash = cleaned_h.split('/', 1)[1].strip()
+        u = _match_unit_in_span(first_slash, families, allow_single_char=True)
+        if u:
+            return u
+        # Also check segment after final '/' (captures 'q charge/discharge/a.h')
+        last_slash = cleaned_h.rsplit('/', 1)[1].strip()
+        if last_slash != first_slash:
+            u = _match_unit_in_span(last_slash, families, allow_single_char=True)
+            if u:
+                return u
+
+    # 4. Fallback: full cleaned header for multi-char units (e.g. 'cur_ma', 'charge_capacity_ah')
+    u = _match_unit_in_span(cleaned_h, families, allow_single_char=False)
+    if u:
+        return u
+
+    # 5. Trailing single-char unit token (e.g. 'current a', 'time s') without matching mid-prose 'Sample A'
+    tokens = cleaned_h.split()
+    if len(tokens) >= 2:
+        u = _match_unit_in_span(tokens[-1], families, allow_single_char=True)
+        if u:
+            return u
 
     return None
+
+
+def is_specific_capacity_unit(
+    unit: Optional[str],
+    header_str: Any = None,
+    unit_str: Any = None,
+) -> bool:
+    """Return True if a capacity column is already normalized by active mass (e.g. mAh/g, Ah/kg)."""
+    if unit in ("mah/g", "ah/kg", "ah/g"):
+        return True
+    combined = f"{clean_header_str(header_str)} {clean_header_str(unit_str)}".strip()
+    if not combined:
+        return False
+    if any(
+        tok in combined
+        for tok in (
+            "specific capacity",
+            "specific discharge capacity",
+            "specific charge capacity",
+            "discharge specific capacity",
+            "charge specific capacity",
+            "比容量",
+        )
+    ):
+        return True
+    return _match_unit_in_span(combined, ("specific_capacity",), allow_single_char=False) in (
+        "mah/g",
+        "ah/kg",
+        "ah/g",
+    )
+
+
+def is_z_imag_negated_header(header_str: Any) -> bool:
+    """Return True when the raw Z_imag header encodes -Im(Z) / -Z'' (negated imaginary part)."""
+    cleaned = clean_header_str(header_str)
+    return bool(
+        cleaned.startswith("-")
+        or "-im" in cleaned
+        or "-z''" in cleaned
+        or "-z_im" in cleaned
+        or "-z im" in cleaned
+        or "negimz" in cleaned
+    )
+
+
+def is_date_time_header(header_str: Any) -> bool:
+    """Return True when a 'time' header represents a calendar date/time column rather than elapsed duration."""
+    cleaned = clean_header_str(header_str)
+    if any(k in cleaned for k in ("test time", "total time", "step time", "elapsed", "runtime", "duration", "relative")):
+        return False
+    return any(k in cleaned for k in ("date time", "datetime", "timestamp", "绝对时间"))
+
+
+def split_generic_capacity_by_polarity(
+    raw_capacity: List[Optional[float]],
+    current_ma: List[float],
+    header_hint: str = "",
+    current_threshold_ma: float = 0.005,
+) -> Tuple[List[float], List[float]]:
+    """
+    Unroll/difference a single generic Capacity column BEFORE splitting by current polarity.
+    Accumulates true non-negative per-step increments into monotonic charge/discharge
+    capacity series instead of interleaving 0.0s on opposite-polarity rows (prevents O(N^2)
+    unrolling explosion on cumulative single-column exports such as Landt/Neware/BioLogic).
+    """
+    n = len(current_ma)
+    if n == 0 or len(raw_capacity) != n:
+        return [], []
+
+    polarities = [
+        1 if c > current_threshold_ma else (-1 if c < -current_threshold_ma else 0)
+        for c in current_ma
+    ]
+    has_active_current = any(p != 0 for p in polarities)
+
+    # Detect whether the single generic column is a signed net capacity (e.g. BioLogic (Q-Qo)
+    # or signed Q charge/discharge) vs an unsigned magnitude column (Landt/Neware Capacity).
+    header_l = clean_header_str(header_hint)
+    has_negative_q = any(q is not None and math.isfinite(q) and q < -1e-6 for q in raw_capacity)
+    is_signed_header = any(k in header_l for k in ("q-qo", "net capacity"))
+
+    neg_discharge_diffs = 0
+    pos_discharge_diffs = 0
+    last_q_scan: Optional[float] = None
+    last_pol_scan: int = 0
+    for q_val, pol in zip(raw_capacity, polarities):
+        if q_val is None or not math.isfinite(q_val):
+            continue
+        if last_q_scan is not None and last_pol_scan == -1 and pol == -1:
+            d = q_val - last_q_scan
+            if d < -1e-9:
+                neg_discharge_diffs += 1
+            elif d > 1e-9:
+                pos_discharge_diffs += 1
+        last_q_scan = q_val
+        last_pol_scan = pol
+
+    is_signed_series = (
+        has_negative_q
+        or is_signed_header
+        or (neg_discharge_diffs >= 2 and neg_discharge_diffs > pos_discharge_diffs)
+    )
+
+    cap_charge: List[float] = []
+    cap_discharge: List[float] = []
+    cum_chg = 0.0
+    cum_dchg = 0.0
+    prev_q: Optional[float] = None
+    prev_pol: int = 0
+
+    for q_raw, cur_pol in zip(raw_capacity, polarities):
+        if q_raw is None or not math.isfinite(q_raw):
+            cap_charge.append(cum_chg)
+            cap_discharge.append(cum_dchg)
+            continue
+
+        q = float(q_raw)
+        if prev_q is None:
+            cap_charge.append(cum_chg)
+            cap_discharge.append(cum_dchg)
+            prev_q = q
+            prev_pol = cur_pol
+            continue
+
+        diff = q - prev_q
+        dq = 0.0
+
+        if not has_active_current:
+            if diff > 0.0:
+                dq = diff
+            cum_chg += dq
+        elif cur_pol == 0:
+            dq = 0.0
+        elif is_signed_series:
+            if cur_pol == 1:
+                if prev_pol == -1 and prev_q < 0.0 and q >= 0.0:
+                    dq = q
+                elif diff > 0.0:
+                    dq = diff
+                cum_chg += dq
+            else:
+                if prev_pol == 1 and prev_q > 0.0 and q <= 0.0:
+                    dq = abs(q)
+                elif diff < 0.0:
+                    dq = -diff
+                cum_dchg += dq
+        else:
+            if diff >= 0.0:
+                dq = diff
+            elif prev_pol != cur_pol and q > 0.0 and prev_q > 0.0 and q < 0.5 * prev_q:
+                # Genuine step reset where the first logged point of the new half-cycle
+                # already accumulated one sampling interval from 0.
+                dq = q
+            else:
+                dq = 0.0
+
+            if cur_pol == 1:
+                cum_chg += dq
+            else:
+                cum_dchg += dq
+
+        cap_charge.append(cum_chg)
+        cap_discharge.append(cum_dchg)
+        prev_q = q
+        prev_pol = cur_pol
+
+    return cap_charge, cap_discharge
 
 
 def is_unit_row(row_cells: List[Any]) -> bool:
@@ -365,24 +649,141 @@ def is_unit_row(row_cells: List[Any]) -> bool:
 
 
 COMMON_DATETIME_FORMATS = (
-    "%m/%d/%Y %H:%M:%S.%f",
-    "%d/%m/%Y %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S.%f",
-    "%m/%d/%Y %H:%M:%S",
-    "%d/%m/%Y %H:%M:%S",
+    "%Y/%m/%d %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S",
     "%Y/%m/%d %H:%M:%S",
+    "%m/%d/%Y %H:%M:%S.%f",
+    "%d/%m/%Y %H:%M:%S.%f",
+    "%m/%d/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M:%S",
+    "%m-%d-%Y %H:%M:%S.%f",
+    "%d-%m-%Y %H:%M:%S.%f",
+    "%m-%d-%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M:%S",
+)
+
+_CALENDAR_DT_RE = re.compile(
+    r'^\s*(\d{1,4})([/-])(\d{1,2})\2(\d{1,4})[ T](\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*$'
+)
+_DAY_DURATION_RE = re.compile(
+    r'^\s*(\d+)\s*(?:d(?:ays?)?)?\s+(\d{1,3}):(\d{1,2}):(\d{1,2}(?:[.,]\d+)?)\s*$',
+    re.IGNORECASE,
 )
 
 
-def parse_duration_to_seconds(val: Any, unit: Optional[str] = None) -> float:
+def is_calendar_datetime_str(val: Any) -> bool:
+    """Return True if val is a string formatted as a calendar date + time."""
+    if not isinstance(val, str):
+        return False
+    return bool(_CALENDAR_DT_RE.match(val))
+
+
+def excel_serial_to_seconds(
+    serial_days: float,
+    epoch_1904: bool = False,
+    time_only: bool = False,
+) -> float:
+    """
+    Convert an Excel serial date/time float (days) into Unix epoch seconds (or elapsed seconds
+    when `time_only=True`). Uses the standard Excel 1900 epoch (1899-12-30) or 1904 epoch.
+    """
+    if not math.isfinite(serial_days):
+        raise ValueError(f"Non-finite Excel serial date: {serial_days!r}")
+    if time_only:
+        return float(serial_days) * 86400.0
+    # 1970-01-01 is serial day 25569 in the 1900 system and 24107 in the 1904 system
+    epoch_offset_days = 24107.0 if epoch_1904 else 25569.0
+    return (float(serial_days) - epoch_offset_days) * 86400.0
+
+
+def _parse_dt_with_date_order(s: str, date_fmt: str) -> Optional[datetime]:
+    s_norm = s.strip().replace("T", " ")
+    for time_fmt in ("%H:%M:%S.%f", "%H:%M:%S"):
+        try:
+            return datetime.strptime(s_norm, f"{date_fmt} {time_fmt}")
+        except ValueError:
+            continue
+    return None
+
+
+def infer_datetime_format(values: List[Any]) -> Optional[str]:
+    """
+    Infer a single consistent calendar date format (`%Y-%m-%d`, `%Y/%m/%d`, `%d/%m/%Y`,
+    `%m/%d/%Y`, `%d-%m-%Y`, `%m-%d-%Y`) across an entire column so mixed European/US
+    timestamps never flip mid-file (e.g. 12/09/2026 -> 13/09/2026).
+    """
+    parsed_matches: List[Tuple[int, str, int, int, str]] = []
+    for v in values:
+        if not isinstance(v, str):
+            continue
+        m = _CALENDAR_DT_RE.match(v)
+        if not m:
+            continue
+        p1, sep, p2, p3 = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
+        parsed_matches.append((p1, sep, p2, p3, v.strip()))
+
+    if not parsed_matches:
+        return None
+
+    sep = parsed_matches[0][1]
+    # ISO YYYY-MM-DD or YYYY/MM/DD
+    if any(p1 > 31 for p1, _, _, _, _ in parsed_matches):
+        return f"%Y{sep}%m{sep}%d"
+
+    eu_fmt = f"%d{sep}%m{sep}%Y"
+    us_fmt = f"%m{sep}%d{sep}%Y"
+
+    p1_gt_12 = any(p1 > 12 for p1, _, _, _, _ in parsed_matches)
+    p2_gt_12 = any(p2 > 12 for _, _, p2, _, _ in parsed_matches)
+
+    if p1_gt_12 and not p2_gt_12:
+        return eu_fmt
+    if p2_gt_12 and not p1_gt_12:
+        return us_fmt
+
+    # Both components <= 12 across all samples: prefer the format that produces monotonic
+    # timestamps with the smallest total elapsed span (e.g. 01/09 -> 02/09 is 1 day, not 31 days).
+    sample_strings = [item[4] for item in parsed_matches]
+    if len(sample_strings) > 200:
+        step = max(1, len(sample_strings) // 200)
+        sample_strings = sample_strings[::step] + [sample_strings[-1]]
+
+    def _score_fmt(fmt: str) -> Tuple[int, int, float]:
+        ts_list: List[float] = []
+        for s in sample_strings:
+            dt = _parse_dt_with_date_order(s, fmt)
+            if dt is None:
+                return (0, 0, float("inf"))
+            ts_list.append(dt.replace(tzinfo=timezone.utc).timestamp())
+        backwards = sum(1 for a, b in zip(ts_list, ts_list[1:]) if b < a - 1e-6)
+        span = abs(ts_list[-1] - ts_list[0]) if len(ts_list) >= 2 else 0.0
+        return (1, -backwards, -span)
+
+    score_us = _score_fmt(us_fmt)
+    score_eu = _score_fmt(eu_fmt)
+    if score_eu > score_us:
+        return eu_fmt
+    return us_fmt
+
+
+def parse_duration_to_seconds(
+    val: Any,
+    unit: Optional[str] = None,
+    date_format: Optional[str] = None,
+) -> float:
     """
     Parse a time cell into float seconds, supporting float numbers, unit multipliers,
-    calendar datetime strings (e.g. BioLogic '02/09/2026 21:54:04.6800'),
-    and duration strings like 'hh:mm:ss' or 'hh:mm:ss.fff'.
+    Python datetime/time/timedelta objects, calendar datetime strings (with optional
+    consistent `date_format`), Neware `d hh:mm:ss` multi-day durations, and `hh:mm:ss`.
     """
+    if isinstance(val, bool):
+        raise ValueError(f"Boolean is not a valid time duration: {val!r}")
+
     if isinstance(val, (int, float)):
         v = float(val)
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite time value: {val!r}")
         if unit == 'h':
             return v * 3600.0
         elif unit == 'min':
@@ -392,22 +793,46 @@ def parse_duration_to_seconds(val: Any, unit: Optional[str] = None) -> float:
         return v
 
     if isinstance(val, datetime):
+        if val.tzinfo is None:
+            return val.replace(tzinfo=timezone.utc).timestamp()
         return val.timestamp()
 
+    if isinstance(val, timedelta):
+        return val.total_seconds()
+
+    if isinstance(val, dt_time):
+        return val.hour * 3600.0 + val.minute * 60.0 + val.second + val.microsecond / 1e6
+
     s = str(val or "").strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
     if not s:
         return 0.0
 
-    # 1. Handle calendar datetimes (BioLogic / Arbin exports)
+    # 1. Handle Neware multi-day duration strings: '1 02:30:00', '1d 02:30:00.5'
+    m_day = _DAY_DURATION_RE.match(s)
+    if m_day:
+        days = float(m_day.group(1))
+        h = float(m_day.group(2))
+        m = float(m_day.group(3))
+        sec = float(m_day.group(4).replace(',', '.'))
+        return days * 86400.0 + h * 3600.0 + m * 60.0 + sec
+
+    # 2. Handle calendar datetimes (BioLogic / Arbin exports)
     if ('/' in s or '-' in s) and ':' in s:
+        if date_format:
+            dt = _parse_dt_with_date_order(s, date_format)
+            if dt is not None:
+                return dt.replace(tzinfo=timezone.utc).timestamp()
+        s_norm = s.replace("T", " ")
         for fmt in COMMON_DATETIME_FORMATS:
             try:
-                dt = datetime.strptime(s, fmt)
-                return dt.timestamp()
+                dt = datetime.strptime(s_norm, fmt)
+                return dt.replace(tzinfo=timezone.utc).timestamp()
             except ValueError:
                 pass
 
-    # 2. Handle hh:mm:ss duration strings (e.g. 01:30:00.5)
+    # 3. Handle hh:mm:ss or mm:ss duration strings (e.g. 01:30:00.5, 100:05:10)
     if ':' in s:
         parts = s.split(':')
         try:
@@ -423,8 +848,10 @@ def parse_duration_to_seconds(val: Any, unit: Optional[str] = None) -> float:
         except ValueError:
             pass
 
-    # 3. Numeric string
-    v = float(s.replace(',', '.'))
+    # 4. Numeric string (thousands-comma & European-decimal safe)
+    v = clean_numeric_cell(s)
+    if v is None:
+        raise ValueError(f"Could not parse duration/time value: {val!r}")
     if unit == 'h':
         return v * 3600.0
     elif unit == 'min':
@@ -435,58 +862,86 @@ def parse_duration_to_seconds(val: Any, unit: Optional[str] = None) -> float:
 
 
 def detect_delimiter(sample_lines: List[str]) -> str:
-    """Detect delimiter (comma, tab, semicolon, pipe) from sample lines."""
+    """Detect delimiter (comma, tab, semicolon, pipe) from sample lines, ignoring quoted fields."""
     delimiters = [',', '\t', ';', '|']
     scores = {d: 0 for d in delimiters}
     for line in sample_lines:
-        for d in delimiters:
-            if d in line:
-                scores[d] += line.count(d)
+        in_quotes = False
+        for ch in line:
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif not in_quotes and ch in scores:
+                scores[ch] += 1
     best_delim = max(scores, key=scores.get)
     return best_delim if scores[best_delim] > 0 else ','
 
 
+_THOUSANDS_COMMA_INT_RE = re.compile(r'^[+-]?[1-9]\d{0,2}(?:,\d{3})+$')
+_THOUSANDS_DOT_EU_RE = re.compile(r'^[+-]?[1-9]\d{0,2}(?:\.\d{3})+,\d+$')
+_SPACE_THOUSANDS_RE = re.compile(r'(?<=\d)[ \u00a0\u202f]+(?=\d{3}(?:\b|[.,]))')
+
+
 def clean_numeric_cell(val_raw: Any) -> Optional[float]:
     """
-    Clean and convert heterogeneous cycler cell values into float.
+    Clean and convert heterogeneous cycler cell values into a finite float.
     Handles:
-    - Pure numbers (int, float)
+    - Pure finite numbers (int, float); rejects NaN and +/-inf
+    - Booleans (checked before int)
     - Percent strings: '99.5%', '99.5 %', '100%' -> 99.5
     - Unit strings: '120.5 mAh/g', '120.5 mAh', '1.0 mA/cm2', '2.5 V' -> 120.5
     - Cycle prefixes: 'Cycle 1', 'Cyc 1', '#1', 'No. 1' -> 1.0
-    - Localized decimals: '120,5' -> 120.5, '1 200,5' -> 1200.5
+    - Thousands separators & localized decimals:
+      '1,200' -> 1200.0, '1,200.5' -> 1200.5, '1 200,5' -> 1200.5, '120,5' -> 120.5
     - Whitespace & non-breaking space: ' 120.5 \xa0' -> 120.5
     - Scientific notation: '1.2e-3' -> 0.0012
-    - None, empty, NaN, '-', 'N/A' -> None
+    - None, empty, NaN, inf, '-', 'N/A' -> None
     """
     if val_raw is None:
         return None
-    if isinstance(val_raw, (int, float)):
-        import math
-        return float(val_raw) if not math.isnan(val_raw) else None
     if isinstance(val_raw, bool):
         return 1.0 if val_raw else 0.0
+    if isinstance(val_raw, (int, float)):
+        f = float(val_raw)
+        return f if math.isfinite(f) else None
 
-    s = str(val_raw).strip().replace('\xa0', ' ')
-    if not s or s.lower() in ('none', 'nan', 'null', 'n/a', 'na', '-', '--'):
+    s = str(val_raw).strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    s = s.replace('\xa0', ' ').replace('\u202f', ' ').strip()
+    if not s or s.lower() in ('none', 'nan', 'null', 'n/a', 'na', '-', '--', 'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity'):
         return None
 
-    # Handle comma/dot formatting
-    if ',' in s and '.' not in s:
-        s = s.replace(',', '.')
-    else:
-        s = s.replace(',', '')
+    # Collapse space-grouped thousands separators (e.g. '1 200,5' -> '1200,5', '1 200 000' -> '1200000')
+    s_norm = _SPACE_THOUSANDS_RE.sub('', s)
 
+    def _normalize_number_token(tok: str) -> str:
+        if ',' in tok and '.' in tok:
+            if _THOUSANDS_DOT_EU_RE.match(tok):
+                return tok.replace('.', '').replace(',', '.')
+            return tok.replace(',', '')
+        if ',' in tok:
+            if _THOUSANDS_COMMA_INT_RE.match(tok):
+                return tok.replace(',', '')
+            return tok.replace(',', '.')
+        return tok
+
+    # Direct full-string parse
+    cand = _normalize_number_token(s_norm)
     try:
-        return float(s)
+        f = float(cand)
+        return f if math.isfinite(f) else None
     except ValueError:
         pass
 
-    # Extract first signed float or int using regex
-    m = re.search(r'[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', s)
+    # Extract first signed numeric token (including thousands groups or European decimal commas)
+    m = re.search(
+        r'[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+(?:[.,]\d+)?)(?:[eE][-+]?\d+)?',
+        s_norm,
+    )
     if m:
         try:
-            return float(m.group(0))
+            f = float(_normalize_number_token(m.group(0)))
+            return f if math.isfinite(f) else None
         except ValueError:
             pass
 

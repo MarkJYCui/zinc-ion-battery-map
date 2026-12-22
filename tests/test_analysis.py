@@ -1941,7 +1941,7 @@ def test_cycle_summary_excel_and_csv_ingestion(tmp_path):
         f.write("4,155.0,99.1\n")
         f.write("5,150.0,99.5\n")
 
-    report_csv = run_analysis(csv_file, technique_str="auto")
+    report_csv = run_analysis(csv_file, technique_str="auto", output_dir=tmp_path)
     assert report_csv.technique == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
     assert report_csv.full_cell is not None
     fc_csv = report_csv.full_cell
@@ -1974,7 +1974,7 @@ def test_cycle_summary_excel_and_csv_ingestion(tmp_path):
     wb.save(xlsx_file)
     wb.close()
 
-    report_xlsx = run_analysis(xlsx_file, technique_str="auto")
+    report_xlsx = run_analysis(xlsx_file, technique_str="auto", output_dir=tmp_path)
     assert report_xlsx.technique == ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL
     assert report_xlsx.full_cell is not None
     assert report_xlsx.full_cell.total_cycles == 36
@@ -2749,6 +2749,710 @@ def test_generate_campaign_summary_empty_and_none_safe():
     txt = generate_campaign_summary_txt(campaign)
     assert "SECTION 1" in txt
     assert "END OF LABORATORY EXPERIMENT DOSSIER" in txt
+
+
+# ==============================================================================
+# 10. Stage 3 T5 Regression Tests (A5-01, A5-02, A5-06, A5-07, A5-08, A5-10, A5-11 RNG)
+# ==============================================================================
+
+
+def test_a5_01_landt_single_capacity_no_quadratic_explosion(tmp_path):
+    """
+    A5-01: Single generic Capacity column must be unrolled/differenced BEFORE polarity
+    splitting so Landt 20 h template yields ~22.6 mAh total throughput (not 237.5 mAh)
+    and ~1.0 mAh/cm^2 per cycle across all 10 cycles.
+    """
+    import openpyxl
+    from analysis.parsers.template_generators import generate_template_landt_csv
+
+    # 1. Landt 20 h CSV template roundtrip
+    csv_path = tmp_path / "landt_20h.csv"
+    csv_path.write_bytes(generate_template_landt_csv(duration_hours=20.0))
+
+    raw = parse_cycler_file(csv_path)
+    norm = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.13097)).process(
+        raw, auto_trim_rest=False
+    )
+    assert norm.metadata["capacity_mode"] == "unrolled_manufacturer"
+    assert norm.capacity_mah[-1] == pytest.approx(22.601, abs=0.15)
+    assert norm.capacity_mah[-1] < 30.0  # Regression guard against 237.5 mAh explosion
+
+    symm = SymmetricCellAnalyzer().analyze(norm)
+    assert symm.total_cycles == 10
+    for m in symm.cycle_metrics:
+        assert m.areal_capacity_mah_cm2 == pytest.approx(1.0, abs=0.05)
+
+    # 2. Excel single-column resetting Capacity(mAh)
+    xlsx_path = tmp_path / "resetting_single_cap.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Record"
+    ws.append(["Time(s)", "Voltage(V)", "Current(mA)", "Capacity(mAh)"])
+    # Cycle 1 charge (0 -> 1.0 mAh) + discharge (resets 0 -> 1.0 mAh)
+    for k in range(11):
+        ws.append([k * 360.0, 0.035, 1.0, k * 0.1])
+    for k in range(11):
+        ws.append([3600.0 + (k + 1) * 360.0, -0.035, -1.0, k * 0.1])
+    # Cycle 2 charge (resets 0 -> 1.0 mAh)
+    for k in range(11):
+        ws.append([7560.0 + (k + 1) * 360.0, 0.035, 1.0, k * 0.1])
+    wb.save(xlsx_path)
+    wb.close()
+
+    raw_xl = parse_cycler_file(xlsx_path)
+    norm_xl = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_xl, auto_trim_rest=False
+    )
+    assert norm_xl.capacity_mah[-1] == pytest.approx(3.0, abs=0.05)
+
+    # 3. Signed BioLogic (Q-Qo)/mA.h single column
+    mpt_path = tmp_path / "signed_q_qo.csv"
+    mpt_path.write_text(
+        "time/s,Ewe/V,I/mA,(Q-Qo)/mA.h\n"
+        "0,1.2,1.0,0.0\n"
+        "1800,1.4,1.0,0.5\n"
+        "3600,1.6,1.0,1.0\n"
+        "5400,1.4,-1.0,0.5\n"
+        "7200,1.2,-1.0,0.0\n"
+        "9000,1.1,-1.0,-0.5\n",
+        encoding="utf-8",
+    )
+    raw_signed = parse_cycler_file(mpt_path)
+    assert raw_signed.capacity_charge_mah[-1] == pytest.approx(1.0, abs=1e-4)
+    assert raw_signed.capacity_discharge_mah[-1] == pytest.approx(1.5, abs=1e-4)
+
+    # 4. Normalizer sanity cross-check falls back to trapezoidal on 20x corrupt manufacturer capacity
+    corrupt_raw = CyclerRawData(
+        time_s=[0.0, 1800.0, 3600.0],
+        voltage_v=[1.2, 1.3, 1.4],
+        current_ma=[1.0, 1.0, 1.0],
+        capacity_charge_mah=[0.0, 10.0, 20.0],  # 20x true 1.0 mAh
+        capacity_discharge_mah=[0.0, 0.0, 0.0],
+    )
+    norm_corrupt = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        corrupt_raw, auto_trim_rest=False
+    )
+    assert norm_corrupt.metadata["capacity_mode"] == "numerical_trapezoidal"
+    assert "capacity_sanity_warning" in norm_corrupt.metadata
+    assert norm_corrupt.capacity_mah[-1] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_a5_02_channel_aware_unit_detection_and_unit_row_guard(tmp_path):
+    """
+    A5-02: Channel-aware detect_channel_unit handles compound units before bare units,
+    Greek mu (U+03BC), 'Max Current (A)', 'Capacity (Ah/kg)', 'Sample A Voltage (mV)',
+    and parsers never pass Row 1 data ('Step A') into detect_channel_unit when next_is_unit is False.
+    """
+    from analysis.parsers.base import detect_channel_unit
+
+    assert detect_channel_unit("Q charge/A.h") == "ah"
+    assert detect_channel_unit("Q charge/A.h", channel="capacity_charge") == "ah"
+    assert detect_channel_unit("Q charge/mA.h") == "mah"
+    assert detect_channel_unit("Max Current (A)") == "a"
+    assert detect_channel_unit("Max Current (A)", channel="current") == "a"
+    assert detect_channel_unit("Current (\u03bcA)") == "ua"  # Greek small mu U+03BC
+    assert detect_channel_unit("Current (\u03bcA)", channel="current") == "ua"
+    assert detect_channel_unit("Capacity (Ah/kg)") == "ah/kg"
+    assert detect_channel_unit("Capacity (Ah/kg)", channel="capacity") == "ah/kg"
+    assert detect_channel_unit("Sample A Voltage (mV)") == "mv"
+    assert detect_channel_unit("Sample A Voltage (mV)", channel="voltage") == "mv"
+
+    # End-to-end CSV with BioLogic Q charge/A.h, Greek μA, Max Current (A), and Row 1 "Step A"
+    csv_path = tmp_path / "tricky_units.csv"
+    csv_path.write_text(
+        "Time(s),Sample A Voltage (mV),Current (\u03bcA),Q charge/A.h,Step\n"
+        "0,1200,5000,0.000,Step A\n"
+        "60,1250,5000,0.010,Step A\n",
+        encoding="utf-8",
+    )
+    raw = parse_cycler_file(csv_path)
+    assert raw.metadata["has_unit_row"] is False
+    assert raw.voltage_v == pytest.approx([1.2, 1.25], abs=1e-4)
+    assert raw.current_ma == pytest.approx([5.0, 5.0], abs=1e-4)
+    assert raw.capacity_charge_mah == pytest.approx([0.0, 10.0], abs=1e-4)
+
+    # Ah/kg equals mAh/g (must NOT be multiplied by 1000) and marks capacity_is_specific
+    ah_kg_csv = tmp_path / "ah_kg_summary.csv"
+    ah_kg_csv.write_text(
+        "Cycle,Capacity (Ah/kg)\n"
+        "1,170.0\n"
+        "2,165.0\n",
+        encoding="utf-8",
+    )
+    raw_ah_kg = parse_cycler_file(ah_kg_csv)
+    assert raw_ah_kg.metadata["capacity_is_specific"] is True
+    assert raw_ah_kg.capacity_discharge_mah == pytest.approx([170.0, 165.0], abs=1e-4)
+
+
+def test_a5_02_quoted_csv_dates_durations_numeric_cleaning(tmp_path):
+    """
+    A5-02: RFC-4180 quoted CSVs parse cleanly, EU calendar dates crossing day 12->13
+    do not jump backwards, Neware multi-day 'd hh:mm:ss' durations parse accurately,
+    and clean_numeric_cell handles thousands commas & rejects non-finite floats.
+    """
+    from analysis.parsers.base import clean_numeric_cell, parse_duration_to_seconds
+
+    # 1. clean_numeric_cell edge cases
+    assert clean_numeric_cell("1,200") == 1200.0
+    assert clean_numeric_cell("1,200,500") == 1200500.0
+    assert clean_numeric_cell("1 200,5") == 1200.5
+    assert clean_numeric_cell("1,200.5") == 1200.5
+    assert clean_numeric_cell("1.200,5") == 1200.5
+    assert clean_numeric_cell("120,5") == 120.5
+    assert clean_numeric_cell("0,005") == 0.005
+    assert clean_numeric_cell(float("inf")) is None
+    assert clean_numeric_cell(float("-inf")) is None
+    assert clean_numeric_cell(float("nan")) is None
+    assert clean_numeric_cell("inf") is None
+    assert clean_numeric_cell("-Infinity") is None
+    assert clean_numeric_cell(True) == 1.0
+    assert clean_numeric_cell(False) == 0.0
+
+    # 2. Neware multi-day duration strings
+    assert parse_duration_to_seconds("1 02:30:00") == pytest.approx(95400.0)
+    assert parse_duration_to_seconds("2d 01:00:00.5") == pytest.approx(176400.5)
+
+    # 3. Quoted RFC-4180 CSV with quoted thousands-comma cell
+    quoted_csv = tmp_path / "quoted_rfc4180.csv"
+    quoted_csv.write_text(
+        '"Time(s)","Voltage(V)","Current(mA)"\n'
+        '"0.0","1.20","10.0"\n'
+        '"1,200.5","1.25","10.0"\n',
+        encoding="utf-8",
+    )
+    parser = AsciiCyclerParser()
+    assert parser.can_parse(quoted_csv) is True
+    raw_q = parser.parse(quoted_csv)
+    assert raw_q.time_s == pytest.approx([0.0, 1200.5])
+    assert raw_q.voltage_v == pytest.approx([1.20, 1.25])
+
+    # 4. European calendar dates crossing day 12 -> 13 (+1 day, not -87 days)
+    eu_csv = tmp_path / "eu_dates.csv"
+    eu_csv.write_text(
+        "Date_Time,Voltage(V),Current(mA)\n"
+        "12/09/2026 00:00:00,1.20,1.0\n"
+        "13/09/2026 00:00:00,1.25,1.0\n"
+        "14/09/2026 00:00:00,1.30,1.0\n",
+        encoding="utf-8",
+    )
+    raw_eu = parse_cycler_file(eu_csv)
+    assert raw_eu.metadata["inferred_date_format"] == "%d/%m/%Y"
+    assert raw_eu.time_s == pytest.approx([0.0, 86400.0, 172800.0])
+
+    # 5. Neware multi-day durations inside CSV
+    neware_dur_csv = tmp_path / "neware_multiday.csv"
+    neware_dur_csv.write_text(
+        "Time,Voltage(V),Current(mA)\n"
+        "0 00:00:00,1.20,1.0\n"
+        "1 02:30:00,1.25,1.0\n",
+        encoding="utf-8",
+    )
+    raw_nd = parse_cycler_file(neware_dur_csv)
+    assert raw_nd.time_s == pytest.approx([0.0, 95400.0])
+
+
+def test_a5_02_cycle_summary_no_fabricated_ce_and_no_double_mass_division(tmp_path):
+    """
+    A5-02: Capacity-only cycle summaries must NEVER fabricate 99.5% CE or synthetic
+    charge capacity, and already-specific mAh/g summaries must NOT be divided by active_mass_mg again.
+    """
+    import openpyxl
+
+    # ASCII 2-column summary
+    csv_path = tmp_path / "summary_no_ce.csv"
+    csv_path.write_text(
+        "Cycle,Capacity(mAh/g)\n"
+        "1,170.0\n"
+        "2,165.0\n"
+        "3,160.0\n",
+        encoding="utf-8",
+    )
+    raw_csv = parse_cycler_file(csv_path)
+    assert raw_csv.metadata["is_cycle_summary"] is True
+    assert raw_csv.metadata["capacity_is_specific"] is True
+    assert raw_csv.coulombic_efficiency is None
+    assert "summary_coulombic_efficiency" not in raw_csv.metadata
+    assert raw_csv.capacity_charge_mah is None
+
+    norm_csv = ElectrochemicalNormalizer(
+        ElectrodeGeometry(area_cm2=1.0, active_mass_mg=2.0)
+    ).process(raw_csv, auto_trim_rest=False)
+    assert norm_csv.coulombic_efficiency is None
+    assert norm_csv.specific_capacity_mah_g == pytest.approx([170.0, 165.0, 160.0])
+    assert norm_csv.capacity_mah == pytest.approx([0.34, 0.33, 0.32], abs=1e-4)
+
+    # Excel 2-column summary
+    xlsx_path = tmp_path / "summary_no_ce.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Cycle", "Capacity(mAh/g)"])
+    ws.append([1, 170.0])
+    ws.append([2, 165.0])
+    wb.save(xlsx_path)
+    wb.close()
+
+    raw_xl = parse_cycler_file(xlsx_path)
+    assert raw_xl.metadata["capacity_is_specific"] is True
+    assert raw_xl.coulombic_efficiency is None
+    assert raw_xl.capacity_charge_mah is None
+    norm_xl = ElectrochemicalNormalizer(
+        ElectrodeGeometry(area_cm2=1.0, active_mass_mg=2.0)
+    ).process(raw_xl, auto_trim_rest=False)
+    assert norm_xl.specific_capacity_mah_g == pytest.approx([170.0, 165.0])
+
+
+def test_a5_07_excel_hardening_handle_close_multisheet_truncation_and_xml_streaming(tmp_path):
+    """
+    A5-07: Verifies openpyxl handle closure in finally:, multi-sheet fallback past metadata sheet,
+    explicit truncation metadata instead of silent 50k cap, streaming XML rich-text <is>//t,
+    missing cell 'r' attributes, Excel serial dates, and XML size/XXE guards.
+    """
+    import openpyxl
+    import zipfile
+
+    # 1. Default max_rows exceeds 50,000 (no silent 50k chop)
+    assert ExcelCyclerParser.DEFAULT_MAX_ROWS > 50_000
+
+    # 2. openpyxl closes handle in finally: on failed parse (Windows unlink succeeds)
+    bad_xlsx = tmp_path / "invalid_no_headers.xlsx"
+    wb_bad = openpyxl.Workbook()
+    ws_bad = wb_bad.active
+    ws_bad.append(["MetadataKey", "MetadataValue"])
+    ws_bad.append(["Operator", "Alice"])
+    wb_bad.save(bad_xlsx)
+    wb_bad.close()
+
+    parser = ExcelCyclerParser()
+    with pytest.raises(ValueError):
+        parser.parse(bad_xlsx)
+    bad_xlsx.unlink()  # Would fail with PermissionError on Windows if wb handle leaked
+    assert not bad_xlsx.exists()
+
+    # 3. Multi-sheet workbook: skips "Data_Info" metadata sheet and parses "Test_Log"
+    multi_xlsx = tmp_path / "multisheet_info_first.xlsx"
+    wb_m = openpyxl.Workbook()
+    ws_info = wb_m.active
+    ws_info.title = "Data_Info"
+    ws_info.append(["Device", "Arbin BT-2000"])
+    ws_info.append(["Cell", "Zn-Zn-01"])
+    ws_data = wb_m.create_sheet("Test_Log")
+    ws_data.append(["Time(s)", "Voltage(V)", "Current(mA)"])
+    for k in range(25):
+        ws_data.append([float(k * 60), 0.035, 1.0])
+    wb_m.save(multi_xlsx)
+    wb_m.close()
+
+    raw_multi = ExcelCyclerParser().parse(multi_xlsx)
+    assert raw_multi.metadata["sheet_name"] == "Test_Log"
+    assert raw_multi.metadata["truncated"] is False
+    assert len(raw_multi.time_s) == 25
+
+    # Explicit truncation flag & warning when max_rows exceeded
+    raw_trunc = ExcelCyclerParser(max_rows=10).parse(multi_xlsx)
+    assert raw_trunc.metadata["truncated"] is True
+    assert "truncation_warning" in raw_trunc.metadata
+    assert len(raw_trunc.time_s) == 9  # 1 header row + 9 data rows = 10 rows read
+
+    # 4. Streaming XML fallback: rich-text <is><r><t>, missing 'r' attrs, and Excel serial dates
+    types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Record" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="22"/></cellXfs>'
+        '</styleSheet>'
+    )
+    # Note: rich-text inlineStr header, missing r= on data cells, and Excel serial dates
+    # 46061.5 and 46061.5 + 60/86400 (exactly 60 seconds apart)
+    t1_serial = 46061.5
+    t2_serial = 46061.5 + (60.0 / 86400.0)
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData>'
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><r><t>Date</t></r><r><t>_Time</t></r></is></c>'
+        '<c r="B1" t="inlineStr"><is><r><t>Voltage</t></r><r><t>(V)</t></r></is></c>'
+        '<c r="C1" t="inlineStr"><is><r><t>Current</t></r><r><t>(mA)</t></r></is></c>'
+        '</row>'
+        f'<row r="2"><c s="1"><v>{t1_serial:.12f}</v></c><c><v>1.25</v></c><c><v>2.5</v></c></row>'
+        f'<row r="3"><c s="1"><v>{t2_serial:.12f}</v></c><c><v>1.30</v></c><c><v>2.5</v></c></row>'
+        '</sheetData>'
+        '</worksheet>'
+    )
+    xml_xlsx = tmp_path / "richtext_serial.xlsx"
+    with zipfile.ZipFile(xml_xlsx, "w") as zf:
+        zf.writestr("[Content_Types].xml", types_xml)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    raw_xml = ExcelCyclerParser()._parse_with_builtin_zip(xml_xlsx)
+    assert raw_xml.time_s == pytest.approx([0.0, 60.0], abs=0.01)
+    assert raw_xml.voltage_v == pytest.approx([1.25, 1.30])
+    assert raw_xml.current_ma == pytest.approx([2.5, 2.5])
+
+    # Decompressed XML size cap rejection
+    with pytest.raises(ValueError, match="exceeds safety limit"):
+        ExcelCyclerParser(max_xml_bytes=128)._parse_with_builtin_zip(xml_xlsx)
+
+    # XXE DOCTYPE rejection
+    xxe_xlsx = tmp_path / "xxe_test.xlsx"
+    with zipfile.ZipFile(xxe_xlsx, "w") as zf:
+        zf.writestr("[Content_Types].xml", types_xml)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "bad">]><worksheet/>',
+        )
+    with pytest.raises(ValueError, match="Unsafe XML declaration"):
+        ExcelCyclerParser()._parse_with_builtin_zip(xxe_xlsx)
+
+
+def _build_mpr_file(
+    col_ids: list[int],
+    dtype_spec: list[tuple[str, str]],
+    rows: list[tuple],
+    leading_pad: bytes = b"",
+    version: int = 3,
+) -> bytes:
+    """Helper to construct an authentic modular BioLogic EC-Lab .mpr binary file."""
+    import struct
+    from analysis.parsers.third_party.biologic_mpr import mpr_label
+
+    n_pts = len(rows)
+    n_cols = len(col_ids)
+    col_bytes = np.array(col_ids, dtype="<u2").tobytes()
+    header_prefix = struct.pack("<IB", n_pts, n_cols) + col_bytes
+    pad_len = max(0, 405 - len(header_prefix))
+    rec_bytes = np.array(rows, dtype=np.dtype(dtype_spec)).tobytes()
+    mod_data = header_prefix + (b"\x00" * pad_len) + rec_bytes
+
+    shortname = b"VMP data  "
+    longname = b"VMP data                 "
+    mod_hdr = b"MODULE" + shortname + longname + struct.pack("<II", len(mod_data), version) + b"01/01/26"
+    return mpr_label + leading_pad + mod_hdr + mod_data
+
+
+def test_a5_08_mpr_eis_half_cycle_sign_resync_mode_and_bounds(tmp_path):
+    """
+    A5-08: Verifies EIS-only .mpr primary decoding, half cycle -> (hc // 2 + 1),
+    Im(Z) sign convention metadata, resync off-by-6 fix, 2-bit mode flag preservation,
+    and strict binary bounds checks in biologic_mpr & legacy VMP fallback.
+    """
+    import struct
+    from analysis.parsers.third_party.biologic_mpr import (
+        mpr_label,
+        read_mpr_modules,
+        decode_mpr_data_module,
+    )
+
+    # 1. EIS-only authentic .mpr (freq/Hz=32, Re(Z)/Ohm=37, -Im(Z)/Ohm=38) — no Ewe/time!
+    eis_bytes = _build_mpr_file(
+        col_ids=[32, 37, 38],
+        dtype_spec=[("freq", "<f4"), ("re", "<f4"), ("neg_im", "<f4")],
+        rows=[(100000.0, 5.2, 0.4), (1000.0, 12.5, 6.8), (1.0, 28.0, 15.0)],
+    )
+    eis_path = tmp_path / "peis_only.mpr"
+    eis_path.write_bytes(eis_bytes)
+
+    raw_eis = MprCyclerParser().parse(eis_path)
+    assert "galvani/cellpy" in raw_eis.metadata["parser"]
+    assert len(raw_eis.z_real_ohm) == 3
+    assert raw_eis.frequency_hz == pytest.approx([100000.0, 1000.0, 1.0], rel=1e-4)
+    assert raw_eis.z_real_ohm == pytest.approx([5.2, 12.5, 28.0], rel=1e-4)
+    assert raw_eis.z_imag_ohm == pytest.approx([0.4, 6.8, 15.0], rel=1e-4)
+    assert raw_eis.metadata["z_imag_sign_convention"] == "negative_imag"
+
+    # Also verify positive_imag recording when source key is Im(Z)/Ohm
+    pos_im_raw = MprCyclerParser()._build_from_decoded_dict(
+        {
+            "freq/Hz": np.array([1000.0, 10.0]),
+            "Re(Z)/Ohm": np.array([10.0, 20.0]),
+            "Im(Z)/Ohm": np.array([-3.0, -8.0]),
+        },
+        filename="pos_im.mpr",
+        module_names=["VMP data"],
+    )
+    assert pos_im_raw.metadata["z_imag_sign_convention"] == "positive_imag"
+
+    # 2. half cycle -> hc // 2 + 1 AND 2-bit mode flag [0, 1, 2, 3] AND resync after alignment shift
+    gcpl_bytes = _build_mpr_file(
+        col_ids=[1, 4, 6, 8, 212],  # mode(1), time/s(4), Ewe/V(6), I/mA(8), half cycle(212)
+        dtype_spec=[("flags", "u1"), ("t", "<f8"), ("v", "<f4"), ("i", "<f4"), ("hc", "<u4")],
+        rows=[
+            (0x00, 0.0, 1.20, 1.0, 0),
+            (0x01, 60.0, 1.30, 1.0, 1),
+            (0x02, 120.0, 1.25, -1.0, 2),
+            (0x03, 180.0, 1.15, -1.0, 3),
+        ],
+        leading_pad=b"\x00\x00\x00\x00\x00\x00\x00\x00\x00",  # 9-byte alignment shift
+    )
+    gcpl_path = tmp_path / "gcpl_resync_mode.mpr"
+    gcpl_path.write_bytes(gcpl_bytes)
+
+    mods = read_mpr_modules(gcpl_path)
+    assert "VMP data" in mods
+    decoded = decode_mpr_data_module(mods["VMP data"])
+    assert decoded["mode"].tolist() == [0, 1, 2, 3]  # 2-bit enum NOT collapsed to [0, 1, 1, 1]
+
+    raw_gcpl = MprCyclerParser().parse(gcpl_path)
+    assert raw_gcpl.cycle_number == [1, 1, 2, 2]  # hc // 2 + 1
+    assert raw_gcpl.step_index == [0, 1, 2, 3]
+
+    # Resync when b"MODULE" straddles the 6-byte read boundary (3-byte shift)
+    straddle_path = tmp_path / "gcpl_straddle.mpr"
+    straddle_path.write_bytes(
+        _build_mpr_file(
+            col_ids=[4, 6],
+            dtype_spec=[("t", "<f8"), ("v", "<f4")],
+            rows=[(0.0, 1.2), (10.0, 1.3)],
+            leading_pad=b"\x00\x00\x00",
+        )
+    )
+    assert "VMP data" in read_mpr_modules(straddle_path)
+
+    # 3. biologic_mpr bounds checks: oversized module length & truncated column header
+    oversized_path = tmp_path / "oversized_len.mpr"
+    oversized_path.write_bytes(
+        mpr_label
+        + b"MODULE"
+        + b"VMP data  "
+        + b"VMP data                 "
+        + struct.pack("<II", 50_000_000, 3)
+        + b"01/01/26"
+        + b"\x00\x00"
+    )
+    with pytest.raises(ValueError, match="exceeds remaining file size"):
+        read_mpr_modules(oversized_path)
+
+    with pytest.raises(ValueError, match="exceeds buffer size"):
+        decode_mpr_data_module({"data": struct.pack("<IB", 10, 50) + b"\x00\x00", "version": 3})
+
+    # 4. Hardened legacy VMP fallback: rejects truncated file, num_cols=0, and non-finite NaN rows
+    trunc_mpr = tmp_path / "truncated.mpr"
+    trunc_mpr.write_bytes(b"BIO-LOGIC FILE VMP3\x00VMP data\x00\x00\x01")
+    with pytest.raises(ValueError):
+        MprCyclerParser().parse(trunc_mpr)
+
+    zero_cols_mpr = tmp_path / "zero_cols.mpr"
+    zero_cols_mpr.write_bytes(
+        b"BIO-LOGIC FILE VMP3\x00\x00\x00" + b"VMP data\x00\x00" + struct.pack("<IB", 5, 0) + b"\x00" * 32
+    )
+    with pytest.raises(ValueError):
+        MprCyclerParser().parse(zero_cols_mpr)
+
+    nan_mpr = tmp_path / "nan_rows.mpr"
+    nan_mpr.write_bytes(
+        b"BIO-LOGIC FILE VMP3\x00\x00\x00"
+        + b"VMP data\x00\x00"
+        + struct.pack("<IB", 2, 3)
+        + bytes([4, 6, 7])
+        + struct.pack("<fff", float("nan"), 1.2, 1.0)
+        + struct.pack("<fff", 10.0, float("inf"), 1.0)
+    )
+    with pytest.raises(ValueError):
+        MprCyclerParser().parse(nan_mpr)
+
+
+def test_a5_10_sparse_optional_columns_preserved_in_ascii_and_excel(tmp_path):
+    """
+    A5-10: A single blank cell in coulombic_efficiency must preserve the column with NaN
+    instead of wiping the entire CE column to None; blank capacity/cycle cells carry forward.
+    """
+    import math
+    import openpyxl
+
+    csv_path = tmp_path / "sparse_ce.csv"
+    csv_path.write_text(
+        "Time(s),Voltage(V),Current(mA),Cycle_Index,Charge_Capacity(mAh),Coulombic_Efficiency(%)\n"
+        "0,1.20,1.0,1,0.0,99.1\n"
+        "60,1.25,1.0,,0.1,\n"
+        "120,1.30,1.0,1,,98.7\n",
+        encoding="utf-8",
+    )
+    raw_csv = parse_cycler_file(csv_path)
+    assert raw_csv.coulombic_efficiency is not None
+    assert len(raw_csv.coulombic_efficiency) == 3
+    assert raw_csv.coulombic_efficiency[0] == pytest.approx(99.1)
+    assert math.isnan(raw_csv.coulombic_efficiency[1])
+    assert raw_csv.coulombic_efficiency[2] == pytest.approx(98.7)
+    # Sparse cycle/capacity cells carried forward (no 0/0.0 drop)
+    assert raw_csv.cycle_number == [1, 1, 1]
+    assert raw_csv.capacity_charge_mah == pytest.approx([0.0, 0.1, 0.1])
+
+    xlsx_path = tmp_path / "sparse_ce.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Time(s)", "Voltage(V)", "Current(mA)", "Cycle_Index", "Coulombic_Efficiency(%)"])
+    ws.append([0, 1.20, 1.0, 1, 99.1])
+    ws.append([60, 1.25, 1.0, None, None])
+    ws.append([120, 1.30, 1.0, 1, 98.7])
+    wb.save(xlsx_path)
+    wb.close()
+
+    raw_xl = parse_cycler_file(xlsx_path)
+    assert raw_xl.coulombic_efficiency is not None
+    assert raw_xl.coulombic_efficiency[0] == pytest.approx(99.1)
+    assert math.isnan(raw_xl.coulombic_efficiency[1])
+    assert raw_xl.coulombic_efficiency[2] == pytest.approx(98.7)
+    assert raw_xl.cycle_number == [1, 1, 1]
+
+
+def test_a5_06_rest_detector_and_normalizer_guards():
+    """
+    A5-06: RestDetector preserves coulombic_efficiency[cutoff_idx:], treats drop_rest_min=0
+    as disabling trimming, warns when drop_rest_min > duration, and normalizer guards area_cm2 > 0.
+    """
+    raw = CyclerRawData(
+        time_s=[100.0, 160.0, 220.0, 280.0, 340.0],
+        voltage_v=[1.40, 1.40, 1.35, 1.34, 1.33],
+        current_ma=[0.0, 0.0, -1.0, -1.0, -1.0],
+        coulombic_efficiency=[99.0, 99.1, 99.2, 99.3, 99.4],
+    )
+
+    # 1. Auto-trim preserves coulombic_efficiency[cutoff_idx:] and zeroes time relative to t_cut
+    trimmed, trimmed_s = RestDetector.trim_initial_rest(raw)
+    assert trimmed_s == pytest.approx(120.0)
+    assert trimmed.time_s == pytest.approx([0.0, 60.0, 120.0])
+    assert trimmed.coulombic_efficiency == pytest.approx([99.2, 99.3, 99.4])
+
+    # 2. drop_rest_min == 0 disables trimming in both RestDetector and ElectrochemicalNormalizer
+    untrimmed, trimmed_s0 = RestDetector.trim_initial_rest(raw, drop_rest_min=0.0)
+    assert trimmed_s0 == 0.0
+    assert len(untrimmed.time_s) == 5
+
+    norm_no_trim = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw, auto_trim_rest=True, drop_rest_min=0.0
+    )
+    assert norm_no_trim.rest_trimmed_seconds == 0.0
+    assert len(norm_no_trim.time_s) == 5
+    assert norm_no_trim.coulombic_efficiency == pytest.approx([99.0, 99.1, 99.2, 99.3, 99.4])
+
+    # 3. drop_rest_min > duration warns and keeps points intact
+    warned, trimmed_over = RestDetector.trim_initial_rest(raw, drop_rest_min=60.0)
+    assert trimmed_over == 0.0
+    assert len(warned.time_s) == 5
+    assert "rest_trim_warning" in warned.metadata
+
+    # 4. area_cm2 <= 0 rejected cleanly with ValueError (not ZeroDivisionError)
+    bad_geom = ElectrodeGeometry.model_construct(area_cm2=0.0, active_mass_mg=None)
+    with pytest.raises(ValueError, match="area_cm2"):
+        ElectrochemicalNormalizer(geometry=bad_geom).process(raw, auto_trim_rest=False)
+
+
+def test_a5_10_math_engine_savgol_smooth_plateau_hf_dt_and_per_half_cycle_dq_dv():
+    """
+    A5-10: Verifies odd-reflection SavGol boundary accuracy on decreasing curves,
+    deriv <= polyorder validation, zero-phase even smooth_signal, empty plateau handling,
+    high-frequency dt preservation, and clean per-half-cycle dQ/dV without turnaround spikes.
+    """
+    # 1. SavGol odd reflection on decreasing linear curve y = -2x + 20
+    x = np.arange(30, dtype=float)
+    y_dec = -2.0 * x + 20.0
+    y_sg = MathEngine.savitzky_golay_filter(y_dec, window_length=11, polyorder=3)
+    np.testing.assert_allclose(y_sg, y_dec, rtol=1e-10, atol=1e-10)
+
+    # 2. deriv > polyorder raises ValueError (not IndexError)
+    with pytest.raises(ValueError, match="deriv"):
+        MathEngine.savitzky_golay_filter(y_dec, window_length=11, polyorder=2, deriv=3)
+
+    # 3. Even window_size smooth_signal has zero phase shift and handles empty arrays
+    assert len(MathEngine.smooth_signal(np.array([]), window_size=4)) == 0
+    ramp = np.arange(20, dtype=float)
+    smooth_ramp = MathEngine.smooth_signal(ramp, window_size=4)
+    np.testing.assert_allclose(smooth_ramp[2:-2], ramp[2:-2], atol=1e-12)
+    # Symmetric Gaussian peak stays centered at index 25
+    gx = np.arange(51, dtype=float)
+    peak = np.exp(-0.5 * ((gx - 25.0) / 3.0) ** 2)
+    assert int(np.argmax(MathEngine.smooth_signal(peak, window_size=4))) == 25
+
+    # 4. Empty plateau array returns (0.0, 0.0) without NaN
+    assert MathEngine.calculate_plateau_median_std([]) == (0.0, 0.0)
+
+    # 5. High-frequency dt (<1e-5 s) and micro-capacity totals preserved
+    hf_t = [k * 1e-6 for k in range(1001)]  # 1 ms total at 1 MHz
+    hf_i = [100.0] * len(hf_t)  # 100 mA * 1e-3 s / 3600 = 2.7778e-5 mAh
+    cum_q, tot_chg, tot_dchg = MathEngine.integrate_capacity(hf_t, hf_i)
+    expected_q = 100.0 * 1e-3 / 3600.0
+    assert tot_chg == pytest.approx(expected_q, rel=1e-6)
+    assert tot_chg > 0.0
+    assert cum_q[-1] == pytest.approx(expected_q, rel=1e-6)
+    assert tot_dchg == 0.0
+
+    # 6. Per-half-cycle dQ/dV across charge + rest + discharge has positive charge peak,
+    #    negative discharge peak, and zero dQ/dV during rest (no turnaround spikes)
+    v_chg = np.linspace(1.0, 1.8, 60)
+    q_chg = 10.0 / (1.0 + np.exp(-(v_chg - 1.45) / 0.04))
+    q_chg -= q_chg[0]
+
+    v_rest = np.full(10, 1.75)
+    q_rest = np.full(10, q_chg[-1])
+
+    v_dchg = np.linspace(1.8, 1.0, 60)
+    q_dchg_branch = 10.0 / (1.0 + np.exp((v_dchg - 1.35) / 0.04))
+    q_dchg_branch -= q_dchg_branch[0]
+    q_dchg = q_chg[-1] + q_dchg_branch
+
+    v_all = np.concatenate([v_chg, v_rest, v_dchg]).tolist()
+    q_all = np.concatenate([q_chg, q_rest, q_dchg]).tolist()
+    i_all = ([1.0] * 60) + ([0.0] * 10) + ([-1.0] * 60)
+
+    dq_dv = MathEngine.compute_per_half_cycle_dq_dv(v_all, q_all, i_all, window_length=11, polyorder=3)
+    assert len(dq_dv) == len(v_all)
+    # Rest segment is identically zero
+    assert all(val == 0.0 for val in dq_dv[60:70])
+    # Charge peak is positive and centered near 1.45 V
+    chg_slice = np.array(dq_dv[:60])
+    assert float(np.max(chg_slice)) > 40.0
+    assert 1.40 <= v_chg[int(np.argmax(chg_slice))] <= 1.50
+    # Discharge peak is negative and centered near 1.35 V
+    dchg_slice = np.array(dq_dv[70:])
+    assert float(np.min(dchg_slice)) < -40.0
+    assert 1.30 <= v_dchg[int(np.argmin(dchg_slice))] <= 1.40
+
+
+def test_a5_11_template_generators_do_not_mutate_global_numpy_rng():
+    """
+    A5-11 (RNG): Template generators must use local np.random.default_rng(42)
+    and never mutate process-wide np.random state.
+    """
+    from analysis.parsers.template_generators import (
+        generate_template_biologic_mpt,
+        generate_template_landt_csv,
+        generate_template_arbin_xlsx,
+    )
+
+    np.random.seed(98765)
+    expected_draws = np.random.random(5)
+
+    np.random.seed(98765)
+    mpt_a = generate_template_biologic_mpt(duration_hours=2.0)
+    csv_a = generate_template_landt_csv(duration_hours=2.0)
+    xlsx_a = generate_template_arbin_xlsx(duration_hours=2.0)
+    actual_draws = np.random.random(5)
+
+    np.testing.assert_array_equal(actual_draws, expected_draws)
+
+    # Generators remain deterministic across calls
+    assert generate_template_biologic_mpt(duration_hours=2.0) == mpt_a
+    assert generate_template_landt_csv(duration_hours=2.0) == csv_a
+    assert len(generate_template_arbin_xlsx(duration_hours=2.0)) == len(xlsx_a)
+
 
 
 

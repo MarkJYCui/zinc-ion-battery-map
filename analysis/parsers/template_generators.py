@@ -4,8 +4,7 @@ Provides downloadable authentic reference files to guide users on cycler file fo
 and enable instant verification of the electrochemical analysis engine.
 """
 
-import io
-from typing import Dict, List, Any
+from typing import List, Any
 import numpy as np
 
 from export_engine import make_multi_sheet_xlsx
@@ -30,8 +29,8 @@ def generate_template_biologic_mpt(
     current = np.where(phase, current_ma, -current_ma)
     voltage = np.where(phase, plateau_voltage_v, -plateau_voltage_v)
 
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.0005, size=len(times))
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0, 0.0005, size=len(times))
     voltage += noise
     cycle_number = (times // cycle_period_s).astype(int) + 1
 
@@ -66,8 +65,8 @@ def generate_template_landt_csv(
     current = np.where(phase, current_ma, -current_ma)
     voltage = np.where(phase, plateau_voltage_v, -plateau_voltage_v)
 
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.0005, size=len(times))
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0, 0.0005, size=len(times))
     voltage += noise
 
     capacity_step = (np.abs(current) * point_interval_s) / 3600.0
@@ -99,8 +98,8 @@ def generate_template_arbin_xlsx(
     current_a = np.where(phase, current_ma / 1000.0, -current_ma / 1000.0)
     voltage = np.where(phase, plateau_voltage_v, -plateau_voltage_v)
 
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.0005, size=len(times))
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0, 0.0005, size=len(times))
     voltage += noise
     cycle_number = (times // cycle_period_s).astype(int) + 1
 
