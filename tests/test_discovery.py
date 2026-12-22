@@ -40,8 +40,22 @@ from discovery.similarity import (
 from discovery.search import SemanticScholarClient, clean_scientific_text
 from discovery.extractor import PaperExtractor, clean_invalid_unicode, dehyphenate_scientific_text
 from discovery.domain_config import ZIBDomainConfig
-from discovery.pubchem_client import PubChemClient
+from discovery.pubchem_client import (
+    PubChemClient,
+    is_valid_smiles,
+    canonicalize_smiles,
+    is_non_small_molecule,
+    reset_pubchem_cache,
+)
 from discovery.literature_engine import LiteratureDiscoveryEngine, clean_llm_json_output, parse_llm_response
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pubchem_runtime_cache(tmp_path):
+    """Ensure every test uses an isolated temp runtime cache and never touches git pubchem_cache.json."""
+    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
+    yield
+    reset_pubchem_cache(None)
 
 
 # ============================================================================
@@ -169,7 +183,8 @@ def test_rdkit_suggest_candidates():
     candidates = engine.find_similar_candidates(
         query_smiles=glycerol_smiles,
         top_n=3,
-        threshold=0.25
+        threshold=0.25,
+        use_pubchem=False,
     )
 
     assert len(candidates) > 0
@@ -189,7 +204,8 @@ def test_polyol_compatibility_in_znso4():
         query_smiles="OCC(O)CO",
         top_n=3,
         threshold=0.20,
-        baseline_electrolyte="2 M ZnSO4"
+        baseline_electrolyte="2 M ZnSO4",
+        use_pubchem=False,
     )
     assert len(candidates) > 0
     # D-Sorbitol or D-Mannitol or Ethylene Glycol should be recommended
@@ -207,7 +223,8 @@ def test_amide_compatibility_in_znso4():
         query_smiles="C(=O)(N)N",  # Urea
         top_n=3,
         threshold=0.10,
-        baseline_electrolyte="3 M ZnSO4"
+        baseline_electrolyte="3 M ZnSO4",
+        use_pubchem=False,
     )
     assert len(candidates) > 0
     assert all(c.parent_baseline_electrolyte == "3 M ZnSO4" for c in candidates)
@@ -223,7 +240,8 @@ def test_triflate_parent_electrolyte_compatibility():
         query_smiles="OCC(O)CO",
         top_n=2,
         threshold=0.20,
-        baseline_electrolyte="1 M Zn(OTf)2"
+        baseline_electrolyte="1 M Zn(OTf)2",
+        use_pubchem=False,
     )
     assert len(candidates) > 0
     assert candidates[0].parent_baseline_electrolyte == "1 M Zn(OTf)2"
@@ -238,7 +256,8 @@ def test_unspecified_parent_electrolyte():
         query_smiles="OCC(O)CO",
         top_n=2,
         threshold=0.20,
-        baseline_electrolyte=None
+        baseline_electrolyte=None,
+        use_pubchem=False,
     )
     assert len(candidates) > 0
     assert candidates[0].parent_baseline_electrolyte is None
@@ -377,7 +396,8 @@ def test_candidate_molecules_populated_with_breakdown():
         query_smiles="OCC(O)CO",
         top_n=3,
         threshold=0.20,
-        baseline_electrolyte="2 M ZnSO4"
+        baseline_electrolyte="2 M ZnSO4",
+        use_pubchem=False,
     )
     assert len(candidates) > 0
     for cand in candidates:
@@ -570,7 +590,8 @@ def test_literature_engine_pipeline_with_electrolyte_compatibility():
         "summary": "Glycerol additive achieves 2000 h cycling."
     }
 
-    with patch.object(engine.extractor, "_call_llm_structured", return_value=mock_llm_output):
+    with patch.object(engine.extractor, "_call_llm_structured", return_value=mock_llm_output), \
+         patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
         result = engine.process_paper_text(
             paper_metadata=mock_paper,
             text="Mock text stating 2.0 vol% glycerol..."
@@ -816,7 +837,7 @@ def test_recommend_candidates_from_additives_and_rdkit_ranking():
         )
     ]
 
-    candidates = engine.recommend_candidates_from_additives(additives, top_n=8)
+    candidates = engine.recommend_candidates_from_additives(additives, top_n=8, use_pubchem=False)
     assert len(candidates) >= 2
 
     # Direct literature findings should have similarity_score = 1.0
@@ -826,10 +847,17 @@ def test_recommend_candidates_from_additives_and_rdkit_ranking():
     assert "Tetraethylammonium bromide" in direct_names
     assert "D-Sorbitol" in direct_names
 
-    # Check that descriptors and Delaney ESOL LogS are populated
+    # Check that descriptors are populated and Delaney ESOL LogS is strictly domain-gated on analogues
+    from discovery.similarity import is_esol_applicable
     for cand in candidates:
         assert cand.molecular_weight > 0
-        assert cand.logs is not None
+        if cand.similarity_metric != "Direct Literature Finding":
+            esol_ok, _ = is_esol_applicable(cand.smiles)
+            if esol_ok:
+                assert cand.logs is not None
+            else:
+                assert cand.logs is None
+                assert "Outside ESOL domain" in (cand.sdl_formulation_notes or "")
         assert cand.parent_baseline_electrolyte == "2 M ZnSO4"
         assert cand.electrolyte_compatibility_breakdown is not None
         assert len(cand.electrolyte_compatibility_breakdown) > 0
@@ -841,7 +869,9 @@ def test_process_multiple_pdfs_batch_execution():
     pdf_path = os.path.join("samples", "sample_zib_paper.pdf")
     engine = LiteratureDiscoveryEngine(gemini_api_key=None)
 
-    results = engine.process_multiple_pdfs([pdf_path])
+    with patch.object(PubChemClient, "name_to_smiles", return_value=None), \
+         patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        results = engine.process_multiple_pdfs([pdf_path])
     assert len(results) == 1
 
     res = results[0]
@@ -920,9 +950,10 @@ def test_extract_edta_cuna2_paper_and_suggest_analogues():
     assert add.optimal_concentration.value == 5.0
     assert add.optimal_concentration.unit == "mM"
 
-    # Verify RDKit similarity candidate suggestion
+    # Verify RDKit similarity candidate suggestion (offline, mocked PubChem)
     lit_engine = LiteratureDiscoveryEngine()
-    analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
+    with patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
     assert len(analogues) > 0
     names = [c.name for c in analogues]
     assert any("EDTA" in n or "citrate" in n.lower() or "Urea" in n for n in names)
@@ -943,9 +974,10 @@ def test_extract_du_dimethylpropyleneurea_ocr_zero_and_analogues():
     assert add.optimal_concentration is not None
     assert add.optimal_concentration.value == 10.0
 
-    # Verify RDKit similarity candidate suggestion
+    # Verify RDKit similarity candidate suggestion (offline, mocked PubChem)
     lit_engine = LiteratureDiscoveryEngine()
-    analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
+    with patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
     assert len(analogues) > 0
     names = [c.name for c in analogues]
     assert any("1,3-Dimethyl-2-imidazolidinone" in n or "Urea" in n for n in names)
@@ -967,9 +999,10 @@ def test_extract_cuso4_inorganic_salt_additive_and_analogues():
     assert add.optimal_concentration.value == 1.0
     assert add.optimal_concentration.unit == "mM"
 
-    # Verify RDKit similarity candidate suggestion
+    # Verify RDKit similarity candidate suggestion (offline, mocked PubChem)
     lit_engine = LiteratureDiscoveryEngine()
-    analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
+    with patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
     assert len(analogues) > 0
     names = [c.name for c in analogues]
     assert any("Manganese" in n or "MnSO" in n or "sulfate" in n.lower() or "EDTA" in n for n in names)
@@ -991,9 +1024,10 @@ def test_extract_sodium_citrate_paper_and_analogues():
     assert add.optimal_concentration.value == 25.0
     assert add.optimal_concentration.unit == "mM"
 
-    # Verify RDKit similarity candidate suggestion
+    # Verify RDKit similarity candidate suggestion (offline, mocked PubChem)
     lit_engine = LiteratureDiscoveryEngine()
-    analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
+    with patch.object(PubChemClient, "search_similar_compounds", return_value=[]):
+        analogues = lit_engine.recommend_candidates_for_additive(add, top_n=3)
     assert len(analogues) > 0
     names = [c.name for c in analogues]
     assert any("Citric" in n or "Succinic" in n or "EDTA" in n for n in names)
@@ -1004,23 +1038,24 @@ def test_extract_sodium_citrate_paper_and_analogues():
 # ============================================================================
 
 def test_pubchem_client_name_to_smiles_mocked():
-    """Verify PubChemClient resolves compound names to SMILES via mocked PUG REST API."""
-    client = PubChemClient()
+    """Verify PubChemClient resolves an uncached compound name via mocked PUG REST API (hitting HTTP mock)."""
+    client = PubChemClient(min_request_interval=0.0)
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "PropertyTable": {
-            "Properties": [{"CID": 5780, "SMILES": "C(C(C(C(C(CO)O)O)O)O)O"}]
+            "Properties": [{"CID": 11439, "IsomericSMILES": "O=C1CCC(=O)N1"}]
         }
     }
-    with patch.object(client.session, "get", return_value=mock_response):
-        smi = client.name_to_smiles("sorbitol")
-        assert smi == "OCC(O)C(O)C(O)C(O)CO"
+    with patch.object(client.session, "get", return_value=mock_response) as mock_get:
+        smi = client.name_to_smiles("succinimide")
+        mock_get.assert_called_once()
+        assert smi == "O=C1CCC(=O)N1"
 
 
 def test_pubchem_client_fast_similarity_search_mocked():
     """Verify PubChemClient queries fast 2D similarity structural analogues."""
-    client = PubChemClient()
+    client = PubChemClient(min_request_interval=0.0)
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {
@@ -1031,8 +1066,9 @@ def test_pubchem_client_fast_similarity_search_mocked():
             ]
         }
     }
-    with patch.object(client.session, "get", return_value=mock_response):
+    with patch.object(client.session, "get", return_value=mock_response) as mock_get:
         hits = client.search_similar_compounds("C(C(C(C(C(CO)O)O)O)O)O", threshold=85, max_records=2)
+        mock_get.assert_called_once()
         assert len(hits) == 2
         assert hits[0]["name"] == "D-Mannitol"
         assert hits[0]["cid"] == 6251
@@ -1042,7 +1078,7 @@ def test_pubchem_client_fast_similarity_search_mocked():
 def test_pubchem_client_offline_graceful_fallback():
     """Verify PubChemClient fails gracefully without throwing uncaught exceptions when offline."""
     import requests
-    client = PubChemClient()
+    client = PubChemClient(min_request_interval=0.0)
     with patch.object(client.session, "get", side_effect=requests.RequestException("DNS lookup failed")):
         assert client.name_to_smiles("unknown_substance_xyz") is None
         assert client.smiles_to_name("CCO") is None
@@ -1886,6 +1922,306 @@ def test_pydantic_coercion_and_streamlined_pdf_extraction_prompt():
     assert parsed.battery_context.electrolyte_pH is None
     assert parsed.performance_metrics.symmetric_cell_performance[0].areal_capacity_mAh_cm2 is None
     assert parsed.performance_metrics.symmetric_cell_performance[0].lifespan_hours is None
+
+
+# ============================================================================
+# 12. REGRESSION TESTS FOR A4-01, A4-03, A4-06, A4-07 (PHASE 1B HARDENING)
+# ============================================================================
+
+def test_a4_01_pubchem_cache_clean_blocklist_and_default_pool():
+    """Verify corrupted structures purged, nanomaterial/polymer blocklist works, and DEFAULT_POOL is deduplicated."""
+    from pathlib import Path
+    from rdkit import Chem
+    from discovery.pubchem_client import SEED_CACHE_FILE
+
+    seed_data = json.loads(Path(SEED_CACHE_FILE).read_text(encoding="utf-8"))
+    for purged_key in (
+        "graphene oxide",
+        "lignin",
+        "polyvinyl alcohol (pva)",
+        "polyvinylpyrrolidone (pvp)",
+        "pluronic f-127",
+        "triton x-100",
+        "octylphenol ethoxylate",
+        "manganese",
+        "kaolinite",
+        "calcium lignosulfonate",
+    ):
+        assert purged_key not in seed_data, f"Corrupted entry '{purged_key}' must be purged from pubchem_cache.json"
+
+    for k, smi in seed_data.items():
+        assert is_valid_smiles(smi), f"Seed entry '{k}' has invalid SMILES: {smi}"
+
+    # Blocklist must return smiles=None across both PubChemClient and RDKitSimilarityEngine
+    mock_client = MagicMock(spec=PubChemClient)
+    mock_client.name_to_smiles.return_value = "C"
+    sim_engine = RDKitSimilarityEngine(pubchem_client=mock_client)
+    real_client = PubChemClient(min_request_interval=0.0)
+
+    with patch.object(real_client.session, "get") as mock_http:
+        for blocked in (
+            "Graphene oxide",
+            "Graphene oxide (GO)",
+            "Lignin",
+            "Polyacrylamide (PAM)",
+            "PAM",
+            "Polyethylene Glycol (PEG)",
+            "PEG",
+            "Polyvinyl alcohol (PVA)",
+            "PVP",
+            "Pluronic F-127",
+            "Kaolinite",
+            "Manganese",
+            "MXene",
+        ):
+            assert is_non_small_molecule(blocked) is True
+            assert real_client.name_to_smiles(blocked) is None
+            assert sim_engine.resolve_chemical_name_to_smiles(blocked) is None
+        mock_http.assert_not_called()
+        mock_client.name_to_smiles.assert_not_called()
+
+    # Valid small molecules must NOT be blocked
+    for allowed in ("Manganese(II) sulfate", "Ethylene Glycol", "Acrylamide", "Dopamine", "D-Sorbitol"):
+        assert is_non_small_molecule(allowed) is False
+
+    # DEFAULT_POOL deduplication, explicit polymer flags, and stereochemical SMILES
+    names_lower = [item["name"].lower() for item in CURATED_ZIB_ADDITIVES]
+    assert len(names_lower) == len(set(names_lower))
+    canon_small = []
+    polymer_entries = []
+    for item in CURATED_ZIB_ADDITIVES:
+        if item.get("is_polymer"):
+            polymer_entries.append(item["name"])
+            assert item["smiles"] == ""
+        else:
+            can = canonicalize_smiles(item["smiles"])
+            assert can is not None
+            canon_small.append(can)
+    assert len(canon_small) == len(set(canon_small))
+    assert "Polyacrylamide (PAM)" in polymer_entries
+    assert "Polyethylene Glycol (PEG)" in polymer_entries
+    for stereo_name in ("Glucose", "Ascorbic Acid", "Trehalose"):
+        entry = next(i for i in CURATED_ZIB_ADDITIVES if i["name"] == stereo_name)
+        assert "@" in entry["smiles"], f"{stereo_name} in DEFAULT_POOL must encode stereochemistry"
+
+
+def test_a4_01_smiles_validation_sanitization_and_no_abbreviation_hijack():
+    """Verify is_valid_smiles / canonicalize_smiles enforce sanitization and abbreviations never hijack to SMILES."""
+    for bad in ("", "   ", "\t\n", "c1cccc1", "C(C)(C)(C)(C)C", "INVALID_XYZ"):
+        assert is_valid_smiles(bad) is False
+        assert canonicalize_smiles(bad) is None
+
+    assert is_valid_smiles("OCC(O)CO") is True
+    assert canonicalize_smiles("C(C(CO)O)O") == "OCC(O)CO"
+
+    # Short alphabetic battery abbreviations MUST NOT short-circuit as SMILES
+    client = PubChemClient(min_request_interval=0.0)
+    mock_404 = MagicMock()
+    mock_404.status_code = 404
+    for abbr in ("PC", "PS", "CS", "SN", "CN", "BN", "CO", "NO", "ION", "CON"):
+        with patch.object(client.session, "get", return_value=mock_404) as mock_get:
+            res = client.name_to_smiles(abbr)
+            assert res is None, f"Abbreviation '{abbr}' must NOT resolve to fake SMILES '{res}'"
+            mock_get.assert_called_once()
+
+
+def test_a4_03_esol_gating_zero_atom_and_applicability_domain():
+    """Verify hardened is_esol_applicable & strict ESOL gating across similarity.py."""
+    from rdkit import Chem
+    from discovery.similarity import (
+        is_esol_applicable,
+        calculate_esol,
+        generate_chemoinformatic_rationale,
+    )
+
+    # 0-atom & blank SMILES rejected in calculate_delaney_esol
+    assert calculate_delaney_esol("") is None
+    assert calculate_delaney_esol("   ") is None
+    assert calculate_delaney_esol(None) is None
+    assert calculate_delaney_esol(Chem.MolFromSmiles("")) is None
+    assert calculate_esol(0.0, 100.0, 1000, 0.0) < 10.0  # n_rot clamped
+
+    # Neutral-drawn aqueous zwitterions rejected (consistent with zwitterionic form)
+    for z_name, z_smi in (
+        ("Glycine (neutral)", "NCC(=O)O"),
+        ("Glycine (zwitterion)", "[NH3+]CC(=O)[O-]"),
+        ("Alanine", "C[C@H](N)C(=O)O"),
+        ("Proline", "O=C(O)[C@@H]1CCCN1"),
+        ("HEPES", "O=S(=O)(O)CCN1CCN(CCO)CC1"),
+        ("MES", "C1COCCN1CCS(=O)(=O)O"),
+    ):
+        ok, reason = is_esol_applicable(z_smi)
+        assert ok is False, f"{z_name} should be outside ESOL domain"
+        assert "zwitterion" in reason.lower() or "outside esol" in reason.lower()
+
+    # C1-C2 gases & inorganic carbon oxides rejected
+    for gas_smi in ("C", "CC", "O=C=O", "[C-]#[O+]", "C=O"):
+        ok, reason = is_esol_applicable(gas_smi)
+        assert ok is False, f"Gas '{gas_smi}' must be outside ESOL domain"
+        assert "gas" in reason.lower() or "outside esol" in reason.lower()
+
+    # High-MW macromolecules (> 600 Da) rejected
+    phytic_smi = "O=P(O)(O)OC1C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C(OP(=O)(O)O)C1OP(=O)(O)O"
+    ok_phytic, r_phytic = is_esol_applicable(phytic_smi)
+    assert ok_phytic is False
+    assert "600" in r_phytic or "macromolecule" in r_phytic.lower()
+
+    # Pure-water molarity ceiling (> 55.5 M -> LogS > 1.74) rejected
+    sucrose_smi = "OC[C@H]1O[C@@](CO)(O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@@H](O)[C@@H]1O"
+    ok_suc, _ = is_esol_applicable(sucrose_smi)
+    assert ok_suc is False
+    ok_high, _ = is_esol_applicable("OCC(O)CO", logs=2.0)
+    assert ok_high is False
+
+    # Neutral hydrates distinguished from ionic salts
+    ok_hyd, r_hyd = is_esol_applicable("CCO.O")
+    assert ok_hyd is False
+    assert "hydrate" in r_hyd.lower()
+    assert "ionic salt" not in r_hyd.lower()
+
+    # RDKitSimilarityEngine descriptors & rationale strictly gate ionic salts
+    engine = RDKitSimilarityEngine()
+    sc_smi = "[Na+].[Na+].[Na+].C(C(=O)[O-])C(CC(=O)[O-])(C(=O)[O-])O"
+    sc_desc = engine.calculate_descriptors(sc_smi)
+    assert sc_desc is not None
+    assert sc_desc["logs"] is None
+    assert sc_desc["esol_applicable"] is False
+
+    sc_mol = Chem.MolFromSmiles(sc_smi)
+    for lang in ("en", "fr", "zh"):
+        rat = generate_chemoinformatic_rationale(
+            "Sodium citrate", sc_mol, "Citric Acid", 0.33, logs=7.862, lang=lang
+        )
+        assert "72777" not in rat["full_rationale"]
+        assert "Outside ESOL domain" in rat["physical_hypothesis"]
+
+
+def test_a4_06_pubchem_runtime_cache_retry_encoding_and_mw_none(tmp_path):
+    """Verify read-only seed cache, atomic runtime cache, 429/503 backoff, URL encoding/POST, and MW=None guard."""
+    import requests
+    from pathlib import Path
+    from discovery.pubchem_client import SEED_CACHE_FILE
+
+    seed_before = Path(SEED_CACHE_FILE).read_text(encoding="utf-8")
+    runtime_file = tmp_path / "custom_runtime_cache.json"
+    reset_pubchem_cache(runtime_file)
+
+    ext_session = requests.Session()
+    headers_before = dict(ext_session.headers)
+    client = PubChemClient(
+        session=ext_session,
+        min_request_interval=0.0,
+        max_retries=3,
+        backoff_base=0.01,
+    )
+    assert dict(ext_session.headers) == headers_before  # External session headers not mutated
+
+    # 1. Retry on 503 then succeed, writing ONLY to runtime cache (never git seed)
+    resp_503 = MagicMock(status_code=503, headers={})
+    resp_200 = MagicMock(
+        status_code=200,
+        headers={},
+        json=lambda: {"PropertyTable": {"Properties": [{"CID": 241, "IsomericSMILES": "c1ccccc1"}]}},
+    )
+    with patch.object(ext_session, "get", side_effect=[resp_503, resp_200]) as mock_get, \
+         patch("discovery.pubchem_client.time.sleep", return_value=None) as mock_sleep:
+        smi = client.name_to_smiles("a/b test benz")
+        assert smi == "c1ccccc1"
+        assert mock_get.call_count == 2
+        assert mock_sleep.call_count == 1
+        # '/' in name MUST be percent-encoded as %2F
+        called_url = mock_get.call_args_list[0][0][0]
+        assert "a%2Fb%20test%20benz" in called_url
+
+    assert Path(SEED_CACHE_FILE).read_text(encoding="utf-8") == seed_before
+    assert runtime_file.exists()
+    assert json.loads(runtime_file.read_text(encoding="utf-8"))["a/b test benz"] == "c1ccccc1"
+
+    # 2. E/Z alkene SMILES with '/' uses POST form body cleanly and guards MolecularWeight=None
+    resp_sim = MagicMock(
+        status_code=200,
+        headers={},
+        json=lambda: {
+            "PropertyTable": {
+                "Properties": [
+                    {"CID": 999, "IsomericSMILES": "F/C=C\\F", "Title": "cis-1,2-difluoroethene", "MolecularWeight": None}
+                ]
+            }
+        },
+    )
+    with patch.object(ext_session, "post", return_value=resp_sim) as mock_post:
+        hits = client.search_similar_compounds("F/C=C/F", threshold=80, max_records=3)
+        mock_post.assert_called_once()
+        assert mock_post.call_args.kwargs["data"] == {"smiles": "F/C=C/F"}
+        assert len(hits) == 1
+        assert hits[0]["molecular_weight"] == 0.0
+
+    # 3. Negative 404 caching prevents redundant network queries
+    resp_404 = MagicMock(status_code=404, headers={})
+    with patch.object(ext_session, "get", return_value=resp_404) as mock_get404:
+        assert client.name_to_smiles("nonexistent_additive_zz99") is None
+        assert client.name_to_smiles("nonexistent_additive_zz99") is None
+        assert mock_get404.call_count == 1
+
+
+def test_a4_07_morgan_chirality_desalt_threshold_compat_and_parenthetical():
+    """Verify chirality-aware MorganGenerator, core standardization, threshold enforcement, compatibility branches, and parentheticals."""
+    from rdkit import Chem
+    from discovery.similarity import detect_functional_groups, normalize_baseline_salt
+
+    engine = RDKitSimilarityEngine()
+
+    # Chirality distinguishes D-Sorbitol vs D-Mannitol (< 1.0)
+    sorb = "O[C@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO"
+    mann = "O[C@@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO"
+    chiral_sim = engine.compute_tanimoto(sorb, mann)
+    assert chiral_sim is not None and 0.60 < chiral_sim < 0.90
+
+    # Desalted/uncharged core similarity unifies Sodium citrate with Citric Acid
+    sc = "[Na+].[Na+].[Na+].C(C(=O)[O-])C(CC(=O)[O-])(C(=O)[O-])O"
+    ca = "C(C(=O)O)C(CC(=O)O)(C(=O)O)O"
+    assert engine.compute_tanimoto(sc, ca, standardize_core=False) < 0.50
+    assert engine.compute_tanimoto(sc, ca, standardize_core=True) == pytest.approx(1.0)
+    core_hits = engine.find_similar_candidates(
+        sc, top_n=3, threshold=0.80, use_pubchem=False, standardize_core=True
+    )
+    assert len(core_hits) >= 1 and core_hits[0].name == "Citric Acid"
+
+    # Explicit threshold enforcement (no silent irrelevant fallback by default)
+    strict_hits = engine.find_similar_candidates("c1ccccc1", threshold=0.90, use_pubchem=False)
+    assert strict_hits == []
+    fallback_hits = engine.find_similar_candidates(
+        "c1ccccc1", top_n=2, threshold=0.90, use_pubchem=False, allow_fallback=True
+    )
+    assert len(fallback_hits) == 2
+    assert "below threshold fallback" in fallback_hits[0].similarity_metric
+
+    # Dedicated ether_polyether & carboxylate compatibility profiles (not generic fallback)
+    dme_note, dme_bd = assess_electrolyte_compatibility(Chem.MolFromSmiles("COCCOC"), "2 M ZnSO4")
+    assert "ether" in dme_note.lower()
+    assert dme_bd["Zn(OTf)2"].status == "Highly Compatible"
+
+    cit_note, cit_bd = assess_electrolyte_compatibility(Chem.MolFromSmiles(ca), "2 M ZnSO4")
+    assert "chelating" in cit_note.lower() or "carboxylate" in cit_note.lower()
+    assert cit_bd["ZnCl2"].status == "Caution / Conditional"
+    assert cit_bd["Zn(CH3COO)2"].status == "Highly Compatible"
+
+    # Functional group detection: Ethanol without name -> alcohol; word boundaries on name heuristics
+    assert "alcohol" in detect_functional_groups(Chem.MolFromSmiles("CCO"))
+    assert "quaternary_ammonium" not in detect_functional_groups(None, name="Stomach acid")
+    assert "amide_urea" not in detect_functional_groups(Chem.MolFromSmiles("C(=S)(N)N"), name="Thiourea")
+
+    # Salt normalization aliases & precedence
+    assert normalize_baseline_salt("1 M Zn(CF3SO3)2") == "Zn(OTf)2"
+    assert normalize_baseline_salt("1 M Zn(Ac)2") == "Zn(CH3COO)2"
+    assert normalize_baseline_salt("1 M Zn(CH3CO2)2") == "Zn(CH3COO)2"
+    assert normalize_baseline_salt("1 M Zinc Bis(trifluoromethanesulfonyl)imide") == "Zn(TFSI)2"
+    assert normalize_baseline_salt("2 M Zn(OTf)2 vs ZnSO4") == "Zn(OTf)2"
+
+    # Trailing parenthetical stripping in resolve_chemical_name_to_smiles
+    assert engine.resolve_chemical_name_to_smiles("1,3-Dimethyl-2-imidazolidinone (DMI)") == "CN1CCN(C)C1=O"
+    assert engine.resolve_chemical_name_to_smiles("Copper(II) sulfate (CuSO4)") == "[Cu+2].[O-]S(=O)(=O)[O-]"
+
 
 
 
