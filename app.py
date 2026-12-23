@@ -19,7 +19,7 @@ import hashlib
 import logging
 import tempfile
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Sequence
 
 from dotenv import load_dotenv
 
@@ -49,7 +49,11 @@ from models import (
     ZincIonBatteryContext,
     ConcentrationAnchor,
     DoEPlan,
+    FormulationPoint,
     DispensingSchedule,
+    RoboticVial,
+    BODiagnostics,
+    WetLabCampaignSnapshot,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -67,6 +71,7 @@ from models import (
 )
 from map_orchestrator import (
     MAPOrchestrator,
+    _build_locked_constraints,
     create_benchmark_cycler_file,
     sync_custom_formulation_pipeline,
 )
@@ -79,6 +84,7 @@ from optimization.concentration_anchor import (
 from optimization.doe_engine import DoEEngine
 from optimization.bo_engine import (
     BayesianOptimizationEngine,
+    get_default_objectives,
     infer_objectives_from_observations,
 )
 from optimization.dispenser import RoboticDispenserEngine
@@ -496,6 +502,15 @@ def init_session_state() -> None:
     ss.setdefault("bo_round_schedules", [])
     ss.setdefault("bo_last_diagnostics", None)
     ss.setdefault("bo_last_surface_data", None)
+    ss.setdefault("_bo_ledger_editor_version", 0)
+    ss.setdefault("_bo_ledger_context", None)
+    ss.setdefault("_bo_ledger_last_synced_digest", None)
+    ss.setdefault("_bo_ledger_base_df", None)
+    ss.setdefault("_bo_ledger_base_profile", None)
+    ss.setdefault("_demo_tab3_plan_sig", None)
+    ss.setdefault("_custom_tab3_plan_sig", None)
+    ss.setdefault("_bo_snapshot_upload_ver", 0)
+    ss.setdefault("_bo_results_upload_ver", 0)
 
 
 def _sync_mode_namespaces() -> None:
@@ -1130,6 +1145,1504 @@ def _render_tab1_bo_diagnostics_studio() -> None:
         )
 
 
+# -----------------------------------------------------------------------------
+# Tab 3 Helpers: Plan Matching, OT-2 Unlock & Wet-Lab Ask/Tell BO Studio
+# -----------------------------------------------------------------------------
+_BO_LEDGER_STATUS_CHOICES: List[str] = [
+    "pending_cycling",
+    "viable",
+    "shorted",
+    "soft_short",
+    "passivated",
+    "right_censored",
+]
+
+_BO_PROFILE_COLUMN_SPECS: Dict[str, List[Tuple[str, str, str, Tuple[str, ...]]]] = {
+    "Zn||Zn": [
+        ("active_lifespan_hours", "Active Lifespan (h)", "%.1f", ()),
+        ("mean_overpotential_mv", "Mean Overpotential (mV)", "%.1f", ()),
+    ],
+    "Zn||Cu": [
+        ("average_ce_percent", "Average CE (%)", "%.2f", ()),
+        ("mean_nucleation_overpotential_mv", "Nucleation Overpotential (mV)", "%.1f", ()),
+    ],
+    "Full Cell": [
+        ("capacity_retention_percent", "Capacity Retention (%)", "%.1f", ()),
+        ("average_energy_efficiency_percent", "Energy Efficiency (%)", "%.1f", ()),
+    ],
+    "EIS": [
+        ("asr_rct_ohm_cm2", "Rct·A (Ω·cm²)", "%.2f", ("charge_transfer_resistance_rct_ohm",)),
+        ("asr_rs_ohm_cm2", "Rs·A (Ω·cm²)", "%.2f", ("solution_resistance_rs_ohm",)),
+    ],
+    "LSV": [
+        ("electrochemical_stability_window_v", "ESW (V)", "%.2f", ()),
+        ("corrosion_current_jcorr_ma_cm2", "j_corr (mA/cm²)", "%.3f", ()),
+    ],
+}
+
+
+def _safe_float_or_none(val: Any) -> Optional[float]:
+    """Convert numeric cell value to finite float or None (handling NaN/blank/bool safely)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in {"nan", "none", "null", "n/a", "-"}:
+            return None
+        val = s
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _coerce_ledger_observations(raw_items: Any) -> List[OptimizationObservation]:
+    """Coerce session_state ledger entries into validated OptimizationObservation objects."""
+    if not raw_items:
+        return []
+    out: List[OptimizationObservation] = []
+    for item in raw_items:
+        if isinstance(item, OptimizationObservation):
+            out.append(item)
+        elif isinstance(item, FormulatedCellResult):
+            out.append(OptimizationObservation.from_cell_result(item))
+        elif isinstance(item, dict):
+            try:
+                out.append(OptimizationObservation.model_validate(item))
+            except Exception:
+                continue
+    return out
+
+
+def _ledger_digest(obs_list: List[OptimizationObservation]) -> str:
+    """Deterministic SHA-256 digest of a ledger observation list for change detection."""
+    h = hashlib.sha256()
+    for obs in obs_list:
+        h.update(obs.model_dump_json().encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _obs_to_ui_status(obs: OptimizationObservation) -> str:
+    """Map canonical OptimizationObservation fields to the 6-value Tab 3 UI status."""
+    st_val = str(obs.status or "pending_cycling").strip().lower()
+    fm_val = str(obs.failure_mode or "none").strip().lower()
+    if st_val == "pending_cycling":
+        return "pending_cycling"
+    if obs.is_censored or st_val == "censored":
+        return "right_censored"
+    if fm_val == "soft_short":
+        return "soft_short"
+    if st_val == "shorted" or fm_val in {"dendritic_short", "short_circuit"}:
+        return "shorted"
+    if st_val == "passivated" or fm_val in {"polarization_cut_off", "passivation"}:
+        return "passivated"
+    if st_val == "viable" and obs.is_viable:
+        return "viable"
+    return "shorted"
+
+
+def _compute_observation_score(
+    profile: str,
+    obj_vals: Dict[str, Optional[float]],
+    is_viable: bool,
+    status: str,
+) -> Optional[float]:
+    """Compute a consistent technique-adapted scalar merit score for wet-lab observations."""
+    if status == "pending_cycling":
+        return None
+    if not is_viable:
+        return 0.0
+
+    if profile == "Zn||Zn":
+        life = _safe_float_or_none(obj_vals.get("active_lifespan_hours"))
+        overpot = _safe_float_or_none(obj_vals.get("mean_overpotential_mv"))
+        if life is None or overpot is None:
+            return None
+        return round(max(0.0, life) / (1.0 + max(0.0, overpot) / 50.0), 3)
+    if profile == "Zn||Cu":
+        ce = _safe_float_or_none(obj_vals.get("average_ce_percent"))
+        nuc = _safe_float_or_none(obj_vals.get("mean_nucleation_overpotential_mv"))
+        if ce is None or nuc is None:
+            return None
+        return round(min(max(ce, 0.0), 100.0) / (1.0 + max(0.0, nuc) / 100.0), 3)
+    if profile == "Full Cell":
+        ret = _safe_float_or_none(obj_vals.get("capacity_retention_percent"))
+        ee = _safe_float_or_none(obj_vals.get("average_energy_efficiency_percent"))
+        if ret is None:
+            return None
+        if ee is not None:
+            return round(max(0.0, ret) * (0.5 + 0.5 * min(max(ee, 0.0), 100.0) / 100.0), 3)
+        return round(max(0.0, ret), 3)
+    if profile == "EIS":
+        rct = _safe_float_or_none(
+            obj_vals.get("asr_rct_ohm_cm2")
+            if obj_vals.get("asr_rct_ohm_cm2") is not None
+            else obj_vals.get("charge_transfer_resistance_rct_ohm")
+        )
+        rs = _safe_float_or_none(
+            obj_vals.get("asr_rs_ohm_cm2")
+            if obj_vals.get("asr_rs_ohm_cm2") is not None
+            else obj_vals.get("solution_resistance_rs_ohm")
+        )
+        if rct is None:
+            return None
+        return round(1000.0 / (1.0 + max(0.0, rct) + max(0.0, rs or 0.0)), 3)
+    if profile == "LSV":
+        esw = _safe_float_or_none(obj_vals.get("electrochemical_stability_window_v"))
+        jc = _safe_float_or_none(obj_vals.get("corrosion_current_jcorr_ma_cm2"))
+        if esw is None:
+            return None
+        return round((max(0.0, esw) * 50.0) / (1.0 + max(0.0, jc or 0.0)), 3)
+    return None
+
+
+def _extract_profile_metric_value(
+    obs: OptimizationObservation,
+    key: str,
+    fallback_keys: Tuple[str, ...],
+) -> Optional[float]:
+    for k in (key, *fallback_keys):
+        if k in obs.objectives and obs.objectives[k] is not None:
+            return _safe_float_or_none(obs.objectives[k])
+        if k in obs.extra_metrics and obs.extra_metrics[k] is not None:
+            return _safe_float_or_none(obs.extra_metrics[k])
+    return None
+
+
+def _ledger_to_editor_dataframe(
+    obs_list: List[OptimizationObservation],
+    profile: str,
+) -> pd.DataFrame:
+    """Build a typed DataFrame for Tab 3's editable Wet-Lab Campaign Ledger."""
+    specs = _BO_PROFILE_COLUMN_SPECS.get(profile, _BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
+    col1_key, col1_lbl, _, col1_fb = specs[0]
+    col2_key, col2_lbl, _, col2_fb = specs[1]
+
+    if not obs_list:
+        return pd.DataFrame({
+            "sample_id": pd.Series(dtype="string"),
+            "vial_id": pd.Series(dtype="string"),
+            "iteration_round": pd.Series(dtype="int64"),
+            "additive_conc_mM": pd.Series(dtype="float64"),
+            "salt_conc_M": pd.Series(dtype="float64"),
+            col1_lbl: pd.Series(dtype="float64"),
+            col2_lbl: pd.Series(dtype="float64"),
+            "status": pd.Series(dtype="string"),
+        })
+
+    rows: List[Dict[str, Any]] = []
+    for obs in obs_list:
+        rows.append({
+            "sample_id": str(obs.sample_id or ""),
+            "vial_id": str(obs.vial_id or ""),
+            "iteration_round": int(obs.iteration_round),
+            "additive_conc_mM": float(obs.additive_conc_mM),
+            "salt_conc_M": float(obs.salt_conc_M),
+            col1_lbl: _extract_profile_metric_value(obs, col1_key, col1_fb),
+            col2_lbl: _extract_profile_metric_value(obs, col2_key, col2_fb),
+            "status": _obs_to_ui_status(obs),
+        })
+    return pd.DataFrame(rows)
+
+
+def _build_observation_from_row_fields(
+    *,
+    sample_id: str,
+    vial_id: Optional[str],
+    iteration_round: int,
+    additive_conc_mM: float,
+    salt_conc_M: float,
+    obj1_val: Optional[float],
+    obj2_val: Optional[float],
+    ui_status: str,
+    profile: str,
+    base_obs: Optional[OptimizationObservation] = None,
+    source_filename: Optional[str] = None,
+    source_sha256: Optional[str] = None,
+) -> Tuple[OptimizationObservation, bool]:
+    """
+    Build a validated OptimizationObservation from tabular fields, enforcing Cycle-1 short
+    overpotential auto-masking and technique-adapted objective keys.
+    Returns `(obs, overpotential_was_masked)`.
+    """
+    specs = _BO_PROFILE_COLUMN_SPECS.get(profile, _BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
+    col1_key = specs[0][0]
+    col2_key = specs[1][0]
+
+    st_norm = str(ui_status or "pending_cycling").strip().lower().replace(" ", "_").replace("-", "_")
+    if st_norm in {"censored", "survivor", "right_censored"}:
+        st_norm = "right_censored"
+    elif st_norm in {"pending", "pending_cycling", ""}:
+        st_norm = "pending_cycling"
+    elif st_norm in {"short", "shorted", "dendritic_short", "short_circuit"}:
+        st_norm = "shorted"
+    elif st_norm == "soft_short":
+        st_norm = "soft_short"
+    elif st_norm in {"passivated", "passivation", "polarization_cut_off"}:
+        st_norm = "passivated"
+    elif st_norm in {"viable", "completed", "ok", "stable"}:
+        st_norm = "viable"
+    else:
+        st_norm = "pending_cycling"
+
+    v1 = _safe_float_or_none(obj1_val)
+    v2 = _safe_float_or_none(obj2_val)
+    was_masked = False
+
+    objectives = dict(base_obs.objectives) if base_obs is not None else {}
+    extra_metrics = dict(base_obs.extra_metrics) if base_obs is not None else {}
+
+    obs_status: str = "pending_cycling"
+    failure_mode: str = "none"
+    is_viable: bool = False
+    is_censored: bool = False
+    censor_bound: Optional[float] = None
+
+    if st_norm == "pending_cycling":
+        obs_status = "pending_cycling"
+        failure_mode = "none"
+        is_viable = False
+        is_censored = False
+    elif st_norm == "viable":
+        obs_status = "viable"
+        failure_mode = "none"
+        is_viable = (v1 is not None) or (v2 is not None)
+        is_censored = False
+    elif st_norm == "right_censored":
+        obs_status = "censored"
+        failure_mode = "none"
+        is_viable = (v1 is not None) or (v2 is not None)
+        is_censored = True
+        if profile == "Zn||Zn" and v1 is not None and v1 >= 0.0:
+            censor_bound = float(v1)
+    elif st_norm in {"shorted", "soft_short", "passivated"}:
+        obs_status = "passivated" if st_norm == "passivated" else "shorted"
+        failure_mode = (
+            "polarization_cut_off"
+            if st_norm == "passivated"
+            else ("soft_short" if st_norm == "soft_short" else "dendritic_short")
+        )
+        is_censored = False
+        if profile == "Zn||Zn":
+            # Auto-mask overpotential on Cycle-1 / instant failures (lifespan missing or <= 2.0 h)
+            is_cycle1_fail = (v1 is None) or (v1 <= 2.0)
+            if is_cycle1_fail:
+                if v2 is not None:
+                    was_masked = True
+                v2 = None
+                v1 = 0.0 if v1 is None else max(0.0, float(v1))
+                is_viable = False
+                extra_metrics["active_cycles"] = 0.0
+            else:
+                is_viable = True
+        else:
+            # Non-Zn||Zn short/passivation marks non-viable and masks instant-short nucleation η
+            is_viable = False
+            if profile == "Zn||Cu" and st_norm in {"shorted", "soft_short"} and (v1 is None or v1 <= 0.0):
+                if v2 is not None:
+                    was_masked = True
+                v2 = None
+
+    objectives[col1_key] = v1
+    objectives[col2_key] = v2
+    if profile == "EIS":
+        # Keep raw ohm fallbacks synchronized when user edits ASR columns directly
+        if v1 is not None and "charge_transfer_resistance_rct_ohm" not in objectives:
+            objectives["charge_transfer_resistance_rct_ohm"] = v1
+        if v2 is not None and "solution_resistance_rs_ohm" not in objectives:
+            objectives["solution_resistance_rs_ohm"] = v2
+
+    perf_score = _compute_observation_score(profile, objectives, is_viable, obs_status)
+
+    obs = OptimizationObservation(
+        sample_id=str(sample_id).strip(),
+        vial_id=str(vial_id).strip() if vial_id else None,
+        iteration_round=max(0, int(iteration_round)),
+        additive_conc_mM=max(0.0, float(additive_conc_mM)),
+        salt_conc_M=max(0.0, float(salt_conc_M)),
+        temperature_C=base_obs.temperature_C if base_obs is not None else None,
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        performance_score=perf_score,
+        status=obs_status,  # type: ignore[arg-type]
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=is_censored,
+        censor_bound_hours=censor_bound,
+        data_origin=(base_obs.data_origin if base_obs is not None else "wet_lab"),
+        source_filename=source_filename or (base_obs.source_filename if base_obs is not None else None),
+        source_sha256=source_sha256 or (base_obs.source_sha256 if base_obs is not None else None),
+        timestamp=base_obs.timestamp if base_obs is not None else None,
+    )
+    return obs, was_masked
+
+
+def _editor_dataframe_to_ledger(
+    df: pd.DataFrame,
+    existing_obs: List[OptimizationObservation],
+    profile: str,
+) -> Tuple[List[OptimizationObservation], int]:
+    """Convert edited Tab 3 st.data_editor DataFrame back into slim OptimizationObservations."""
+    specs = _BO_PROFILE_COLUMN_SPECS.get(profile, _BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
+    col1_lbl = specs[0][1]
+    col2_lbl = specs[1][1]
+
+    by_sid = {o.sample_id.strip().lower(): o for o in existing_obs if o.sample_id}
+    by_vid = {o.vial_id.strip().lower(): o for o in existing_obs if o.vial_id}
+
+    parsed: List[OptimizationObservation] = []
+    masked_count = 0
+
+    for idx, row in df.iterrows():
+        raw_sid = str(row.get("sample_id") or "").strip()
+        raw_vid = str(row.get("vial_id") or "").strip()
+        add_c = _safe_float_or_none(row.get("additive_conc_mM"))
+        salt_c = _safe_float_or_none(row.get("salt_conc_M"))
+        if not raw_sid and add_c is None and salt_c is None:
+            continue
+
+        sid = raw_sid or f"S{len(parsed) + 1:02d}"
+        base = by_sid.get(sid.lower()) or (by_vid.get(raw_vid.lower()) if raw_vid else None)
+        rnd_f = _safe_float_or_none(row.get("iteration_round"))
+        rnd = int(round(rnd_f)) if rnd_f is not None else (base.iteration_round if base else 0)
+        add_val = add_c if add_c is not None else (base.additive_conc_mM if base else 0.0)
+        salt_val = salt_c if salt_c is not None else (base.salt_conc_M if base else 2.0)
+        ui_st = str(row.get("status") or "pending_cycling").strip()
+
+        obs, was_masked = _build_observation_from_row_fields(
+            sample_id=sid,
+            vial_id=raw_vid or (base.vial_id if base else None),
+            iteration_round=rnd,
+            additive_conc_mM=add_val,
+            salt_conc_M=salt_val,
+            obj1_val=row.get(col1_lbl),
+            obj2_val=row.get(col2_lbl),
+            ui_status=ui_st,
+            profile=profile,
+            base_obs=base,
+        )
+        if was_masked:
+            masked_count += 1
+        parsed.append(obs)
+
+    return parsed, masked_count
+
+
+def _import_lab_results_to_ledger(
+    raw_bytes: bytes,
+    filename: str,
+    existing_obs: List[OptimizationObservation],
+    profile: str,
+) -> Tuple[List[OptimizationObservation], int, int]:
+    """
+    Parse a batch CSV or XLSX lab-results table and merge measurements into the BO Campaign Ledger.
+    Matches rows by `sample_id` or `vial_id` (updating in place) and appends any new samples.
+    """
+    ext = Path(filename).suffix.lower()
+    if ext == ".csv":
+        df_in = pd.read_csv(io.BytesIO(raw_bytes))
+    elif ext in {".xlsx", ".xls"}:
+        df_in = pd.read_excel(io.BytesIO(raw_bytes))
+    else:
+        raise ValueError(f"Unsupported lab-results format '{ext}'. Please upload .csv or .xlsx.")
+
+    if df_in.empty:
+        raise ValueError("Uploaded lab-results table contains zero rows.")
+
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    norm_cols = {
+        re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_"): c
+        for c in df_in.columns
+    }
+
+    def _find_col(candidates: Sequence[str]) -> Optional[str]:
+        for cand in candidates:
+            key = re.sub(r"[^a-z0-9]+", "_", cand.strip().lower()).strip("_")
+            if key in norm_cols:
+                return norm_cols[key]
+        return None
+
+    c_sid = _find_col(["sample_id", "sample", "id"])
+    c_vid = _find_col(["vial_id", "vial", "well", "coordinate"])
+    c_rnd = _find_col(["iteration_round", "round", "batch"])
+    c_add = _find_col(["additive_conc_mm", "additive_mm", "additive_conc", "conc_mm", "additive"])
+    c_salt = _find_col(["salt_conc_m", "salt_m", "salt_conc", "salt"])
+    c_status = _find_col(["status", "outcome", "cell_status", "result"])
+
+    specs = _BO_PROFILE_COLUMN_SPECS.get(profile, _BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
+    alias_map: Dict[str, List[str]] = {
+        "active_lifespan_hours": ["active_lifespan_hours", "active_lifespan_h", "lifespan_h", "lifespan_hours", "lifespan"],
+        "mean_overpotential_mv": ["mean_overpotential_mv", "overpotential_mv", "overpotential", "eta_mv"],
+        "average_ce_percent": ["average_ce_percent", "average_ce", "ce_percent", "ce"],
+        "mean_nucleation_overpotential_mv": ["mean_nucleation_overpotential_mv", "nucleation_overpotential_mv", "nucleation_mv"],
+        "capacity_retention_percent": ["capacity_retention_percent", "capacity_retention", "retention_percent", "retention"],
+        "average_energy_efficiency_percent": ["average_energy_efficiency_percent", "energy_efficiency_percent", "energy_efficiency", "ee_percent"],
+        "asr_rct_ohm_cm2": ["asr_rct_ohm_cm2", "rct_a", "charge_transfer_resistance_rct_ohm", "rct_ohm", "rct"],
+        "asr_rs_ohm_cm2": ["asr_rs_ohm_cm2", "rs_a", "solution_resistance_rs_ohm", "rs_ohm", "rs"],
+        "electrochemical_stability_window_v": ["electrochemical_stability_window_v", "esw_v", "esw"],
+        "corrosion_current_jcorr_ma_cm2": ["corrosion_current_jcorr_ma_cm2", "j_corr_ma_cm2", "jcorr_ma_cm2", "jcorr"],
+    }
+    c_obj1 = _find_col([specs[0][0], specs[0][1], *alias_map.get(specs[0][0], [])])
+    c_obj2 = _find_col([specs[1][0], specs[1][1], *alias_map.get(specs[1][0], [])])
+
+    merged = [o.model_copy(deep=True) for o in existing_obs]
+    idx_by_sid = {o.sample_id.strip().lower(): i for i, o in enumerate(merged) if o.sample_id}
+    idx_by_vid = {o.vial_id.strip().lower(): i for i, o in enumerate(merged) if o.vial_id}
+
+    imported_count = 0
+    masked_count = 0
+
+    for _, row in df_in.iterrows():
+        sid_raw = str(row[c_sid]).strip() if c_sid and pd.notna(row[c_sid]) else ""
+        vid_raw = str(row[c_vid]).strip() if c_vid and pd.notna(row[c_vid]) else ""
+        match_idx = idx_by_sid.get(sid_raw.lower()) if sid_raw else None
+        if match_idx is None and vid_raw:
+            match_idx = idx_by_vid.get(vid_raw.lower())
+        base = merged[match_idx] if match_idx is not None else None
+
+        add_v = _safe_float_or_none(row[c_add]) if c_add else None
+        salt_v = _safe_float_or_none(row[c_salt]) if c_salt else None
+        if base is None and (add_v is None or salt_v is None):
+            continue
+
+        obj1_v = _safe_float_or_none(row[c_obj1]) if c_obj1 else None
+        obj2_v = _safe_float_or_none(row[c_obj2]) if c_obj2 else None
+        raw_st = str(row[c_status]).strip() if c_status and pd.notna(row[c_status]) else ""
+        if not raw_st:
+            raw_st = "viable" if (obj1_v is not None or obj2_v is not None) else "pending_cycling"
+
+        rnd_v = _safe_float_or_none(row[c_rnd]) if c_rnd else None
+        rnd_int = int(round(rnd_v)) if rnd_v is not None else (base.iteration_round if base else 0)
+        sid_final = sid_raw or (base.sample_id if base else f"S{len(merged) + 1:02d}")
+        vid_final = vid_raw or (base.vial_id if base else None)
+
+        obs, was_masked = _build_observation_from_row_fields(
+            sample_id=sid_final,
+            vial_id=vid_final,
+            iteration_round=rnd_int,
+            additive_conc_mM=add_v if add_v is not None else (base.additive_conc_mM if base else 0.0),
+            salt_conc_M=salt_v if salt_v is not None else (base.salt_conc_M if base else 2.0),
+            obj1_val=obj1_v,
+            obj2_val=obj2_v,
+            ui_status=raw_st,
+            profile=profile,
+            base_obs=base,
+            source_filename=filename,
+            source_sha256=file_sha,
+        )
+        if was_masked:
+            masked_count += 1
+        if match_idx is not None:
+            merged[match_idx] = obs
+        else:
+            idx_by_sid[obs.sample_id.lower()] = len(merged)
+            if obs.vial_id:
+                idx_by_vid[obs.vial_id.lower()] = len(merged)
+            merged.append(obs)
+        imported_count += 1
+
+    return merged, imported_count, masked_count
+
+
+def _seed_pending_observations_from_schedule(
+    plan: DoEPlan,
+    schedule: DispensingSchedule,
+) -> List[OptimizationObservation]:
+    """Create 1-to-1 pending_cycling OptimizationObservations from a plan & OT-2 schedule."""
+    seeded: List[OptimizationObservation] = []
+    for idx, vial in enumerate(schedule.vials):
+        fp = plan.formulations[idx] if idx < len(plan.formulations) else None
+        sid = (fp.sample_id if fp is not None else None) or vial.sample_id or vial.vial_id
+        seeded.append(
+            OptimizationObservation(
+                sample_id=sid,
+                vial_id=vial.vial_id,
+                iteration_round=int(getattr(schedule, "iteration_round", getattr(plan, "iteration_round", 0))),
+                additive_conc_mM=float(vial.additive_conc_mM),
+                salt_conc_M=float(vial.salt_conc_M),
+                temperature_C=vial.temperature_C,
+                status="pending_cycling",
+                is_viable=False,
+                is_censored=False,
+                data_origin="wet_lab",
+            )
+        )
+    return seeded
+
+
+def _merge_round_plans(round_plans: Sequence[DoEPlan]) -> Optional[DoEPlan]:
+    """Build a cumulative DoEPlan spanning all formulations across Round 0..k without mutating inputs."""
+    if not round_plans:
+        return None
+    if len(round_plans) == 1:
+        return round_plans[0].model_copy(deep=True)
+    base = round_plans[0]
+    latest = round_plans[-1]
+    all_forms: List[FormulationPoint] = []
+    seen_ids: set[str] = set()
+    for p in round_plans:
+        for f in p.formulations:
+            key = f"{p.iteration_round}:{f.sample_id}"
+            if key not in seen_ids:
+                seen_ids.add(key)
+                all_forms.append(f.model_copy(deep=True))
+    merged_meta = dict(base.metadata or {})
+    merged_meta.update(latest.metadata or {})
+    merged_meta["cumulative_rounds"] = len(round_plans)
+    return latest.model_copy(
+        deep=True,
+        update={
+            "anchor": base.anchor.model_copy(deep=True),
+            "formulations": all_forms,
+            "metadata": merged_meta,
+            "iteration_round": latest.iteration_round,
+        },
+    )
+
+
+def _merge_round_schedules(
+    round_schedules: Sequence[DispensingSchedule],
+) -> Optional[DispensingSchedule]:
+    """Build a cumulative DispensingSchedule spanning all vials across Round 0..k."""
+    if not round_schedules:
+        return None
+    if len(round_schedules) == 1:
+        return round_schedules[0].model_copy(deep=True)
+    merged = round_schedules[0].model_copy(deep=True)
+    all_vials: List[RoboticVial] = [v.model_copy(deep=True) for v in merged.vials]
+    seen_vids = {v.vial_id for v in all_vials}
+    all_warnings = list(merged.warnings)
+    requires_cosolvent = bool(merged.requires_cosolvent_or_solid_dosing)
+    max_round = int(merged.iteration_round)
+
+    for s in round_schedules[1:]:
+        max_round = max(max_round, int(s.iteration_round))
+        requires_cosolvent = requires_cosolvent or bool(s.requires_cosolvent_or_solid_dosing)
+        for v in s.vials:
+            if v.vial_id not in seen_vids:
+                seen_vids.add(v.vial_id)
+                all_vials.append(v.model_copy(deep=True))
+        for w in s.warnings:
+            if w not in all_warnings:
+                all_warnings.append(w)
+
+    merged.vials = all_vials
+    merged.total_vials = len(all_vials)
+    merged.warnings = all_warnings
+    merged.requires_cosolvent_or_solid_dosing = requires_cosolvent
+    merged.iteration_round = max_round
+    return merged
+
+
+def _build_tab3_active_constraints(
+    plan: DoEPlan,
+    schedule: DispensingSchedule,
+    enforce_stock_balance: bool,
+    enforce_min_pipette: bool,
+) -> FormulationConstraints:
+    """Build FormulationConstraints aligned with active Round 0 stocks and sidebar hardware toggles."""
+    salt_rng = plan.target_salt_molarity_range or [1.0, 3.0]
+    add_stock = (
+        float(schedule.additive_stock_conc_mM)
+        if schedule.additive_stock_conc_mM and float(schedule.additive_stock_conc_mM) > 0.0
+        else None
+    )
+    salt_stock = (
+        float(schedule.salt_stock_conc_M)
+        if schedule.salt_stock_conc_M and float(schedule.salt_stock_conc_M) > 0.0
+        else None
+    )
+    return _build_locked_constraints(
+        anchor=plan.anchor,
+        salt_range=(float(salt_rng[0]), float(salt_rng[1])),
+        additive_stock_conc_mM=add_stock,
+        salt_stock_conc_M=salt_stock,
+        total_volume_uL=float(schedule.total_volume_per_vial_uL),
+        min_pipette_uL=5.0 if enforce_min_pipette else 0.0,
+        enforce_stock_balance=bool(enforce_stock_balance),
+        enforce_min_pipette=bool(enforce_min_pipette),
+    )
+
+
+def _compute_wetlab_bo_surface(
+    observations: List[OptimizationObservation],
+    constraints: FormulationConstraints,
+    profile: str,
+    strategy: str = "balanced",
+    grid_size: int = 36,
+) -> Dict[str, Any]:
+    """Compute a 2D GP/acquisition contour surface in memory from wet-lab ledger observations."""
+    objectives = get_default_objectives(profile)
+    bo_eng = BayesianOptimizationEngine(
+        constraints=constraints,
+        objectives=objectives,
+        n_restarts_optimizer=0,
+    )
+    bo_eng.tell(observations, seed=42)
+    return bo_eng.predict_surface(grid_size=grid_size, strategy=strategy)
+
+
+def _campaign_matches_active_plan(
+    campaign_res: Optional[CampaignResult],
+    anchor: ConcentrationAnchor,
+    plan: DoEPlan,
+    doe_method: str,
+    num_doe_samples: int,
+) -> bool:
+    """
+    Guard against Tab 3 split-brain display (A7-04): return True ONLY when `campaign_res`
+    matches the active `(additive_name, target_salt, smiles, doe_method, num_samples)`.
+    """
+    if campaign_res is None or not campaign_res.cell_results:
+        return False
+    base_plan = (
+        campaign_res.formulation_plans[0]
+        if campaign_res.formulation_plans
+        else campaign_res.formulation_plan
+    )
+    if base_plan is None or base_plan.anchor is None:
+        return False
+    c_anc = base_plan.anchor
+    if (c_anc.additive_name or "").strip().lower() != (anchor.additive_name or "").strip().lower():
+        return False
+    c_salt = (campaign_res.target_salt or c_anc.target_electrolyte_salt or "").strip()
+    if c_salt != (anchor.target_electrolyte_salt or "").strip():
+        return False
+    if (c_anc.smiles or "").strip() != (anchor.smiles or "").strip():
+        return False
+    req_method = (doe_method or plan.method or "lhs").strip().lower()
+    if (base_plan.method or "").strip().lower() != req_method:
+        return False
+    if req_method != "ccd" and len(base_plan.formulations) != int(num_doe_samples):
+        return False
+    return True
+
+
+def _restore_wetlab_snapshot_to_session(
+    source: Any,
+    session_state: Any,
+) -> WetLabCampaignSnapshot:
+    """
+    Restore a WetLabCampaignSnapshot via MAPOrchestrator.import_campaign_snapshot()
+    into session state without touching workspace disk or losing multi-round history.
+    """
+    snap = MAPOrchestrator().import_campaign_snapshot(source)
+    anc = snap.anchor
+    salt = snap.target_salt or anc.target_electrolyte_salt
+    meta = snap.metadata or {}
+
+    session_state["custom_additive_name"] = anc.additive_name
+    session_state["custom_smiles"] = anc.smiles or ""
+    session_state["tab2_custom_additive_name_input"] = anc.additive_name
+    session_state["tab2_custom_smiles_input"] = anc.smiles or ""
+    session_state["selected_additive_name"] = anc.additive_name
+    session_state["tab2_mol_select"] = anc.additive_name
+    session_state["published_conc_input"] = float(anc.published_concentration)
+    session_state["parent_electrolyte_input"] = str(anc.parent_electrolyte or "2 M ZnSO₄")
+    session_state["is_active_baseline_unspecified"] = bool(anc.is_baseline_unspecified)
+
+    if salt in CANONICAL_ELECTROLYTE_PROFILES:
+        session_state["selected_target_salt"] = salt
+        session_state["sidebar_target_salt_select"] = salt
+        session_state["step2_target_electrolyte_select"] = salt
+    else:
+        session_state["selected_target_salt"] = salt
+
+    if snap.al_strategy in _AL_STRATEGY_OPTIONS:
+        session_state["al_strategy_code"] = snap.al_strategy
+
+    saved_prof = meta.get("bo_objective_profile")
+    if saved_prof in _OBJECTIVE_PROFILE_OPTIONS:
+        session_state["bo_objective_profile"] = saved_prof
+
+    if snap.constraints is not None:
+        session_state["bo_enforce_stock_balance"] = bool(snap.constraints.enforce_stock_balance)
+        session_state["bo_enforce_min_pipette"] = bool(snap.constraints.enforce_min_pipette)
+
+    round_plans = list(snap.round_plans or [])
+    round_schedules = list(snap.round_schedules or [])
+
+    if round_plans:
+        base_method = str(round_plans[0].method or "lhs").strip().lower()
+        if base_method in _DOE_METHOD_OPTIONS:
+            session_state["doe_method"] = base_method
+        r0_n = len(round_plans[0].formulations)
+        if 3 <= r0_n <= 12:
+            session_state["num_doe_samples"] = int(r0_n)
+    if round_schedules:
+        rf = round_schedules[-1].rack_format
+        if rf in _RACK_FORMAT_OPTIONS:
+            session_state["rack_format"] = rf
+        session_state["total_vol_ul"] = float(round_schedules[-1].total_volume_per_vial_uL)
+
+    merged_plan = _merge_round_plans(round_plans)
+    merged_sched = _merge_round_schedules(round_schedules)
+    if merged_plan is None or merged_sched is None:
+        # Reconstruct Round 0 container from snapshot anchor if snapshot had observations only
+        _, merged_plan, merged_sched = sync_custom_formulation_pipeline(
+            additive_name=anc.additive_name,
+            published_conc_mM=float(anc.published_concentration),
+            parent_electrolyte=anc.parent_electrolyte,
+            target_electrolyte=salt,
+            smiles=anc.smiles,
+            doe_method=str(session_state.get("doe_method", "lhs")),
+            num_samples=int(session_state.get("num_doe_samples", DEFAULT_DOE_SAMPLES)),
+            rack_format=str(session_state.get("rack_format", "24-vial rack")),
+            total_volume_uL=float(session_state.get("total_vol_ul", 2000.0)),
+            session_state=session_state,
+            update_custom=True,
+        )
+        round_plans = [merged_plan]
+        round_schedules = [merged_sched]
+
+    session_state["bo_round_plans"] = round_plans
+    session_state["bo_round_schedules"] = round_schedules
+    session_state["custom_formulation_plan"] = merged_plan
+    session_state["custom_dispensing_schedule"] = merged_sched
+    session_state["extracted_formulation_plan"] = merged_plan
+    session_state["extracted_dispensing_schedule"] = merged_sched
+
+    restored_obs = list(snap.observations or [])
+    session_state["bo_campaign_ledger"] = restored_obs
+    session_state["_bo_ledger_context"] = (anc.additive_name.strip().lower(), salt)
+    session_state["_bo_ledger_last_synced_digest"] = None
+    session_state["_bo_ledger_base_df"] = None
+
+    # Restore latest BO diagnostics and recompute 2D GP contour if available
+    latest_diag: Optional[BODiagnostics] = None
+    for p in reversed(round_plans):
+        raw_d = (p.metadata or {}).get("bo_diagnostics")
+        if isinstance(raw_d, dict):
+            try:
+                latest_diag = BODiagnostics.model_validate(raw_d)
+                break
+            except Exception:
+                pass
+    session_state["bo_last_diagnostics"] = latest_diag
+
+    active_cons = snap.constraints or _build_tab3_active_constraints(
+        plan=round_plans[0],
+        schedule=merged_sched,
+        enforce_stock_balance=bool(session_state.get("bo_enforce_stock_balance", True)),
+        enforce_min_pipette=bool(session_state.get("bo_enforce_min_pipette", True)),
+    )
+    if restored_obs:
+        try:
+            surf = _compute_wetlab_bo_surface(
+                observations=restored_obs,
+                constraints=active_cons,
+                profile=str(session_state.get("bo_objective_profile", "Zn||Zn")),
+                strategy=str(session_state.get("al_strategy_code", "balanced")),
+                grid_size=36,
+            )
+            session_state["bo_last_surface_data"] = {
+                "context": (anc.additive_name.strip().lower(), salt),
+                "surface_data": surf,
+                "constraints": active_cons,
+                "strategy": str(session_state.get("al_strategy_code", "balanced")),
+                "profile": str(session_state.get("bo_objective_profile", "Zn||Zn")),
+            }
+        except Exception:
+            session_state["bo_last_surface_data"] = None
+    else:
+        session_state["bo_last_surface_data"] = None
+
+    # Stamp freshness signature so the immediate rerun preserves restored multi-round plans
+    session_state["_custom_tab3_plan_sig"] = (
+        anc.additive_name,
+        anc.smiles or "",
+        round(float(session_state["published_conc_input"]), 6),
+        str(session_state["parent_electrolyte_input"]).strip(),
+        str(session_state["selected_target_salt"]),
+        str(session_state.get("doe_method", "lhs")).lower(),
+        int(session_state.get("num_doe_samples", DEFAULT_DOE_SAMPLES)),
+        str(session_state.get("rack_format", "24-vial rack")),
+        round(float(session_state.get("total_vol_ul", 2000.0)), 3),
+        bool(session_state.get("bo_enforce_stock_balance", True)),
+        bool(session_state.get("bo_enforce_min_pipette", True)),
+    )
+    return snap
+
+
+def _render_tab3_ot2_dispensing_section(
+    *,
+    plan: DoEPlan,
+    schedule: DispensingSchedule,
+    anchor: ConcentrationAnchor,
+    selected_target_salt: str,
+    campaign_res: Optional[CampaignResult],
+    campaign_matches_plan: bool,
+    bo_ledger: List[OptimizationObservation],
+    bo_round_schedules: List[DispensingSchedule],
+) -> None:
+    """
+    Render the unified Opentrons OT-2 Dispensing Schedule table, Rack Coordinate Heatmap,
+    Liquid Handling Parameters, and Solubility/Unit/Feasibility alerts in BOTH Demo & Custom Mode.
+    """
+    # Map vial_id -> (sample_id, iteration_round) across multi-round campaigns or wet-lab schedules
+    vial_meta: Dict[str, Tuple[str, int]] = {}
+    for s_hist in bo_round_schedules or []:
+        r_idx = int(getattr(s_hist, "iteration_round", 0))
+        for v_h in s_hist.vials:
+            vial_meta[v_h.vial_id] = (v_h.sample_id or v_h.vial_id, r_idx)
+    for obs in bo_ledger or []:
+        if obs.vial_id:
+            vial_meta[obs.vial_id] = (obs.sample_id, int(obs.iteration_round))
+    if campaign_matches_plan and campaign_res and campaign_res.cell_results:
+        for c in campaign_res.cell_results:
+            vial_meta[c.vial_id] = (c.sample_id, int(getattr(c, "iteration_round", 0)))
+
+    # Prominent Unit-Conversion, Co-Solvent/Solid-Dosing, and Infeasible-Vial Alerts
+    if getattr(anchor, "unit_conversion_warning", None):
+        st.warning(f"⚠️ **Concentration Unit Alert:** {anchor.unit_conversion_warning}")
+
+    if getattr(schedule, "requires_cosolvent_or_solid_dosing", False):
+        st.error(
+            f"🧪 **Co-Solvent or Solid Micro-Dosing Required:** Required additive stock "
+            f"({schedule.additive_stock_conc_mM:g} mM) exceeds the aqueous Delaney ESOL saturation "
+            f"limit for {anchor.additive_name}. Prepare a water-miscible co-solvent stock or use direct solid dosing."
+        )
+
+    infeasible_vials = [v for v in schedule.vials if not getattr(v, "is_feasible", True)]
+    if infeasible_vials:
+        bad_ids = ", ".join(
+            f"{v.vial_id} ({v.sample_id or v.vial_id})" for v in infeasible_vials
+        )
+        st.error(
+            f"🚫 **Infeasible OT-2 Volumetric Balance ({len(infeasible_vials)} vial(s)):** "
+            f"{bad_ids} require stock volumes exceeding {schedule.total_volume_per_vial_uL:g} µL "
+            f"(dispense volumes zeroed to prevent overflow). Increase stock concentration or enable "
+            f"'Lock Stock Bottles (Volume Balance)' in the sidebar."
+        )
+
+    st.markdown(
+        f'<div class="section-title">{escape_html(tr("sec_ot2_protocol"))}</div>',
+        unsafe_allow_html=True,
+    )
+    vial_records: List[Dict[str, Any]] = []
+    for idx, v in enumerate(schedule.vials):
+        fp = plan.formulations[idx] if idx < len(plan.formulations) else None
+        s_id, r_num = vial_meta.get(
+            v.vial_id,
+            (
+                v.sample_id or (fp.sample_id if fp is not None else v.vial_id),
+                int(getattr(schedule, "iteration_round", 0)),
+            ),
+        )
+        vial_records.append({
+            "Sample ID": s_id,
+            "Vial": v.vial_id,
+            "Round": f"R{r_num}",
+            "Row/Col": f"{v.row}{v.col}",
+            "Additive (mM)": round(float(v.additive_conc_mM), 3),
+            "Salt (M)": round(float(v.salt_conc_M), 3),
+            "Additive Stock (µL)": round(float(v.additive_stock_uL), 2),
+            "Salt Stock (µL)": round(float(v.salt_stock_uL), 2),
+            "Water Diluent (µL)": round(float(v.water_uL), 2),
+            "Asp / Disp (µL/s)": f"{v.aspiration_rate_ul_s:.0f} / {v.dispense_rate_ul_s:.0f}",
+            "Feasible": "✅ Yes" if getattr(v, "is_feasible", True) else "❌ Infeasible",
+            "Warnings": len(v.warnings),
+        })
+
+    sched_h = max(175, min(380, 42 + len(vial_records) * 35))
+    st.dataframe(
+        pd.DataFrame(vial_records),
+        hide_index=True,
+        width="stretch",
+        height=sched_h,
+        alt=(
+            f"Opentrons OT-2 robotic dispensing schedule for {anchor.additive_name} in "
+            f"{selected_target_salt} showing sample-to-vial coordinates, stock volumes, and feasibility status"
+        ),
+    )
+
+    # Interactive Opentrons OT-2 24-vial rack / 96-well plate layout heatmap
+    st.markdown(
+        f'<div class="section-title">{escape_html(tr("sec_deck_layout"))}</div>',
+        unsafe_allow_html=True,
+    )
+    if schedule.rack_format == "24-vial rack":
+        grid_rows = ["A", "B", "C", "D"]
+        grid_cols = [1, 2, 3, 4, 5, 6]
+    else:
+        grid_rows = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        grid_cols = list(range(1, 13))
+
+    vial_map = {(v.row, v.col): v for v in schedule.vials}
+    z_vals: List[List[float]] = []
+    text_vals: List[List[str]] = []
+    custom_vals: List[List[List[Any]]] = []
+
+    for r in grid_rows:
+        z_row: List[float] = []
+        t_row: List[str] = []
+        c_row: List[List[Any]] = []
+        for c in grid_cols:
+            if (r, c) in vial_map:
+                v = vial_map[(r, c)]
+                s_id, r_num = vial_meta.get(
+                    v.vial_id,
+                    (v.sample_id or v.vial_id, int(getattr(schedule, "iteration_round", 0))),
+                )
+                feas_tag = "" if getattr(v, "is_feasible", True) else "<br>⚠ INFEAS"
+                z_row.append(float(v.additive_stock_uL))
+                t_row.append(
+                    f"<b>{escape_html(v.vial_id)}</b> ({escape_html(s_id)})<br>"
+                    f"R{r_num} • <b>{v.additive_stock_uL:.0f} µL</b>{feas_tag}"
+                )
+                c_row.append([
+                    escape_html(v.vial_id),
+                    escape_html(s_id),
+                    f"Round {r_num}",
+                    float(v.additive_conc_mM),
+                    float(v.salt_conc_M),
+                    float(v.additive_stock_uL),
+                    float(v.salt_stock_uL),
+                    float(v.water_uL),
+                    float(v.aspiration_rate_ul_s),
+                    float(v.dispense_rate_ul_s),
+                    escape_html("; ".join(v.warnings)) if v.warnings else "None",
+                ])
+            else:
+                z_row.append(0.0)
+                t_row.append("—")
+                c_row.append([
+                    "Unassigned",
+                    "-",
+                    "Unassigned",
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    float(schedule.default_aspiration_rate_ul_s),
+                    float(schedule.default_dispense_rate_ul_s),
+                    "None",
+                ])
+        z_vals.append(z_row)
+        text_vals.append(t_row)
+        custom_vals.append(c_row)
+
+    heatmap_font_size = 12 if len(grid_cols) <= 6 else 9
+    fig_heatmap = go.Figure(data=go.Heatmap(
+        z=z_vals,
+        x=[f"Col {c}" for c in grid_cols],
+        y=grid_rows,
+        text=text_vals,
+        texttemplate="%{text}",
+        textfont={"size": heatmap_font_size, "family": "system-ui, -apple-system, sans-serif"},
+        colorscale="Tealgrn",
+        hoverongaps=False,
+        customdata=custom_vals,
+        hovertemplate=(
+            "<b>Vial %{customdata[0]} (%{y}%{x})</b><br>"
+            "Sample ID: %{customdata[1]} (%{customdata[2]})<br>"
+            "Additive Conc: %{customdata[3]:.2f} mM<br>"
+            "Salt Conc: %{customdata[4]:.2f} M<br>"
+            "Additive Stock: %{customdata[5]:.1f} µL<br>"
+            "Salt Stock: %{customdata[6]:.1f} µL<br>"
+            "Diluent Water: %{customdata[7]:.1f} µL<br>"
+            "Aspiration Rate: %{customdata[8]:.1f} µL/s<br>"
+            "Dispense Rate: %{customdata[9]:.1f} µL/s<br>"
+            "Warnings: %{customdata[10]}<extra></extra>"
+        ),
+        colorbar=dict(title="Additive Stock (µL)"),
+    ))
+    fig_heatmap.update_layout(
+        title=dict(
+            text=(
+                f"<b>OT-2 Deck Coordinate Layout ({escape_html(schedule.rack_format)} — "
+                f"Slot {schedule.ot2_deck_slot})</b><br><sup>Multi-Round Continuity ({len(schedule.vials)} Assigned Wells)</sup>"
+            ),
+            x=0.5,
+            xanchor="center",
+            font=dict(size=14),
+        ),
+        yaxis=dict(
+            autorange="reversed",
+            tickfont=dict(size=12),
+            title=dict(text="Row", font=dict(size=13)),
+            automargin=True,
+        ),
+        xaxis=dict(
+            tickfont=dict(size=12),
+            title=dict(text="Column", font=dict(size=13)),
+            automargin=True,
+        ),
+        height=390 if len(grid_rows) == 4 else 530,
+        margin=dict(l=45, r=25, t=65, b=40),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    st.plotly_chart(
+        fig_heatmap,
+        width="stretch",
+        alt=(
+            f"Opentrons OT-2 {schedule.rack_format} deck coordinate heatmap showing additive stock volumes "
+            f"across {len(schedule.vials)} assigned wells for {anchor.additive_name}"
+        ),
+    )
+
+    # Liquid Handling Automation Callouts & Viscosity Adaptation
+    st.markdown(
+        f'<div class="section-title">{escape_html(tr("sec_liquid_handling"))}</div>',
+        unsafe_allow_html=True,
+    )
+    c_rob1, c_rob2, c_rob3, c_rob4 = st.columns(4)
+    with c_rob1:
+        st.metric("OT-2 Deck Slot", f"Slot {schedule.ot2_deck_slot}")
+    with c_rob2:
+        st.metric("Aspiration Rate", f"{schedule.default_aspiration_rate_ul_s:.1f} µL/s")
+    with c_rob3:
+        st.metric("Dispense Rate", f"{schedule.default_dispense_rate_ul_s:.1f} µL/s")
+    with c_rob4:
+        is_visc = (
+            schedule.default_aspiration_rate_ul_s < 40.0
+            or selected_target_salt in ("ZnCl2", "Zn(TFSI)2")
+        )
+        st.metric("Viscosity Throttle", "50% Slow Rate (25 µL/s)" if is_visc else "Standard (50 µL/s)")
+
+    if is_visc:
+        st.info(tr("viscosity_throttle_info"))
+
+    if schedule.warnings:
+        for w in schedule.warnings:
+            st.warning(f"⚠️ {w}")
+    elif not infeasible_vials and not getattr(schedule, "requires_cosolvent_or_solid_dosing", False):
+        st.success(tr("pipetting_success"))
+
+
+@st.fragment
+def _render_tab3_wetlab_bo_studio() -> None:
+    """
+    Isolated @st.fragment Wet-Lab Campaign Ledger & Bayesian Optimization Ask/Tell Studio:
+    - Editable st.data_editor backed by st.session_state["bo_campaign_ledger"]
+    - Technique-adapted objective columns (bo_objective_profile) & 6 status values
+    - Auto-masking Cycle-1 short overpotentials
+    - Batch CSV/XLSX lab-results import & Save/Load Campaign Snapshot (.json)
+    - "Suggest Next Batch (BO)" wired to MAPOrchestrator.suggest_next_batch(...)
+      respecting stock-balance + 5 uL pipette guardrails, overlaying 2D GP/acquisition
+      contour, displaying per-candidate μ ± σ & P(viable) rationale, and appending Round k
+      vials to free OT-2 coordinates.
+    """
+    ss = st.session_state
+    plan: Optional[DoEPlan] = ss.get("custom_formulation_plan") or ss.get("extracted_formulation_plan")
+    schedule: Optional[DispensingSchedule] = ss.get("custom_dispensing_schedule") or ss.get("extracted_dispensing_schedule")
+    if plan is None or schedule is None or plan.anchor is None:
+        return
+
+    anchor = plan.anchor
+    selected_target_salt = str(ss.get("selected_target_salt", anchor.target_electrolyte_salt))
+    bo_objective_profile = str(ss.get("bo_objective_profile", "Zn||Zn"))
+    al_strategy_code = str(ss.get("al_strategy_code", "balanced"))
+    bo_batch_size = int(ss.get("bo_batch_size", 2))
+    bo_enforce_stock_balance = bool(ss.get("bo_enforce_stock_balance", True))
+    bo_enforce_min_pipette = bool(ss.get("bo_enforce_min_pipette", True))
+
+    round_plans: List[DoEPlan] = list(ss.get("bo_round_plans") or [plan])
+    round_schedules: List[DispensingSchedule] = list(ss.get("bo_round_schedules") or [schedule])
+    base_plan = round_plans[0]
+    active_constraints = _build_tab3_active_constraints(
+        plan=base_plan,
+        schedule=schedule,
+        enforce_stock_balance=bo_enforce_stock_balance,
+        enforce_min_pipette=bo_enforce_min_pipette,
+    )
+
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="section-title" style="margin-top: 0;">{escape_html(tr("tab3_ledger_title"))}</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(tr("tab3_ledger_desc"))
+
+        # Sync immutable base_df ONLY on external ledger mutations (eliminates st.data_editor double-input loop)
+        ledger_obs = _coerce_ledger_observations(ss.get("bo_campaign_ledger", []))
+        if not ledger_obs:
+            ledger_obs = _seed_pending_observations_from_schedule(plan, schedule)
+            ss["bo_campaign_ledger"] = ledger_obs
+
+        cur_digest = _ledger_digest(ledger_obs)
+        if (
+            ss.get("_bo_ledger_base_df") is None
+            or ss.get("_bo_ledger_base_profile") != bo_objective_profile
+            or cur_digest != ss.get("_bo_ledger_last_synced_digest")
+        ):
+            ss["_bo_ledger_base_df"] = _ledger_to_editor_dataframe(ledger_obs, bo_objective_profile)
+            ss["_bo_ledger_base_profile"] = bo_objective_profile
+            ss["_bo_ledger_editor_version"] = int(ss.get("_bo_ledger_editor_version", 0)) + 1
+            ss["_bo_ledger_last_synced_digest"] = cur_digest
+
+        editor_ver = int(ss.get("_bo_ledger_editor_version", 0))
+        col_specs = _BO_PROFILE_COLUMN_SPECS.get(bo_objective_profile, _BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
+        col1_key, col1_lbl, col1_fmt, _ = col_specs[0]
+        col2_key, col2_lbl, col2_fmt, _ = col_specs[1]
+
+        editor_col_config = {
+            "sample_id": st.column_config.TextColumn("Sample ID", width="small"),
+            "vial_id": st.column_config.TextColumn("Vial", width="small"),
+            "iteration_round": st.column_config.NumberColumn("Round", min_value=0, step=1, format="%d"),
+            "additive_conc_mM": st.column_config.NumberColumn(
+                f"{anchor.additive_name} (mM)", min_value=0.0, format="%.3f"
+            ),
+            "salt_conc_M": st.column_config.NumberColumn(
+                f"{format_chem_formula(selected_target_salt)} (M)", min_value=0.0, format="%.3f"
+            ),
+            col1_lbl: st.column_config.NumberColumn(col1_lbl, format=col1_fmt),
+            col2_lbl: st.column_config.NumberColumn(col2_lbl, format=col2_fmt),
+            "status": st.column_config.SelectboxColumn(
+                "Status",
+                options=_BO_LEDGER_STATUS_CHOICES,
+                required=True,
+                help=(
+                    "Cell outcome: pending_cycling, viable, shorted (Cycle-1 shorts auto-mask overpotential), "
+                    "soft_short, passivated, or right_censored (survivor L ≥ T_max)."
+                ),
+            ),
+        }
+
+        edited_df = st.data_editor(
+            ss["_bo_ledger_base_df"],
+            key=f"bo_ledger_editor_v{editor_ver}_{bo_objective_profile}",
+            num_rows="dynamic",
+            column_config=editor_col_config,
+            hide_index=True,
+            width="stretch",
+            alt=(
+                f"Editable wet-lab Bayesian Optimization campaign ledger for {anchor.additive_name} "
+                f"in {selected_target_salt} using the {bo_objective_profile} objective profile"
+            ),
+        )
+
+        synced_obs, masked_count = _editor_dataframe_to_ledger(
+            edited_df, ledger_obs, bo_objective_profile
+        )
+        ss["bo_campaign_ledger"] = synced_obs
+        ss["_bo_ledger_last_synced_digest"] = _ledger_digest(synced_obs)
+
+        # Compute live ledger KPIs
+        evaluated_obs = [o for o in synced_obs if o.status != "pending_cycling"]
+        viable_obs = [o for o in evaluated_obs if o.is_viable]
+        censored_obs = [o for o in evaluated_obs if o.is_censored]
+        failed_obs = [o for o in evaluated_obs if not o.is_viable]
+        max_wells = RACK_MAX_WELLS.get(schedule.rack_format, 24)
+        free_wells = max(0, max_wells - len(schedule.vials))
+
+        c_k1, c_k2, c_k3, c_k4 = st.columns(4)
+        with c_k1:
+            st.metric("Observed / Total", f"{len(evaluated_obs)} / {len(synced_obs)}")
+        with c_k2:
+            st.metric(
+                "Viable Cells",
+                str(len(viable_obs)),
+                delta=f"{len(censored_obs)} right-censored" if censored_obs else None,
+            )
+        with c_k3:
+            st.metric("Shorted / Failed", str(len(failed_obs)))
+        with c_k4:
+            st.metric(
+                "Free OT-2 Wells",
+                f"{free_wells} / {max_wells}",
+                delta=schedule.rack_format,
+                delta_color="off",
+            )
+
+        has_masked_cycle1 = masked_count > 0 or any(
+            (not o.is_viable)
+            and o.status in ("shorted", "passivated")
+            and o.objectives.get("mean_overpotential_mv") is None
+            for o in evaluated_obs
+        )
+        if has_masked_cycle1:
+            st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
+
+        if len(viable_obs) < 3:
+            st.info(tr("tab3_cold_start_notice", viable=len(viable_obs), needed=3))
+
+        # Primary Action Bar: Suggest Next Batch (BO) & Save Campaign Snapshot (.json)
+        snapshot_payload = MAPOrchestrator().export_campaign_snapshot(
+            anchor=base_plan.anchor,
+            observations=synced_obs,
+            constraints=active_constraints,
+            round_plans=round_plans,
+            round_schedules=round_schedules,
+            target_salt=selected_target_salt,
+            objectives=get_default_objectives(bo_objective_profile),
+            al_strategy=al_strategy_code,
+            metadata={
+                "bo_objective_profile": bo_objective_profile,
+                "doe_method": str(ss.get("doe_method", "lhs")),
+                "num_doe_samples": int(ss.get("num_doe_samples", DEFAULT_DOE_SAMPLES)),
+                "bo_batch_size": bo_batch_size,
+                "rack_format": schedule.rack_format,
+                "total_vol_ul": float(schedule.total_volume_per_vial_uL),
+            },
+        )
+        snapshot_json_str = json.dumps(snapshot_payload, indent=2)
+        safe_snap_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", anchor.additive_name).strip("_") or "campaign"
+
+        col_act1, col_act2 = st.columns([1.45, 1.0], vertical_alignment="center")
+        with col_act1:
+            suggest_clicked = st.button(
+                tr("tab3_btn_suggest_next_batch"),
+                key="tab3_btn_suggest_next_batch",
+                type="primary",
+                width="stretch",
+                help=tr("tab3_btn_suggest_next_batch_help"),
+            )
+        with col_act2:
+            st.download_button(
+                f"💾 {tr('tab3_btn_save_snapshot')}",
+                data=snapshot_json_str,
+                file_name=f"zib_bo_snapshot_{safe_snap_slug}.json",
+                mime="application/json",
+                key="tab3_btn_save_campaign_snapshot",
+                width="stretch",
+            )
+
+        if suggest_clicked:
+            if free_wells <= 0:
+                st.error(
+                    f"OT-2 deck capacity reached ({len(schedule.vials)}/{max_wells} wells used in "
+                    f"{schedule.rack_format}). Switch to '96-well plate' or start a new formulation round."
+                )
+            else:
+                eff_q = min(bo_batch_size, free_wells)
+                next_round = max(
+                    [int(getattr(p, "iteration_round", 0)) for p in round_plans]
+                    + [int(o.iteration_round) for o in synced_obs],
+                    default=0,
+                ) + 1
+                try:
+                    orch = MAPOrchestrator()
+                    next_plan, next_sched, bo_diag = orch.suggest_next_batch(
+                        anchor=base_plan.anchor,
+                        observations=synced_obs,
+                        constraints=active_constraints,
+                        batch_size=eff_q,
+                        al_strategy=al_strategy_code,
+                        existing_vials=list(schedule.vials),
+                        iteration_round=next_round,
+                        seed=42 + next_round * 17,
+                        rack_format=schedule.rack_format,
+                        total_volume_uL=float(schedule.total_volume_per_vial_uL),
+                        additive_stock_conc_mM=active_constraints.additive_stock_conc_mM,
+                        salt_stock_conc_M=active_constraints.salt_stock_conc_M,
+                        deck_slot=schedule.ot2_deck_slot,
+                        objectives=get_default_objectives(bo_objective_profile),
+                        min_pipette_uL=active_constraints.min_pipette_uL,
+                    )
+
+                    new_round_plans = list(round_plans) + [next_plan]
+                    new_round_schedules = list(round_schedules) + [next_sched]
+                    merged_plan = _merge_round_plans(new_round_plans)
+                    merged_sched = _merge_round_schedules(new_round_schedules)
+
+                    # Append new pending vials to campaign ledger with 1-to-1 sample_id -> vial_id mapping
+                    new_pending = _seed_pending_observations_from_schedule(next_plan, next_sched)
+                    existing_sids = {o.sample_id for o in synced_obs}
+                    updated_ledger = list(synced_obs) + [
+                        p_obs for p_obs in new_pending if p_obs.sample_id not in existing_sids
+                    ]
+
+                    surf_data = _compute_wetlab_bo_surface(
+                        observations=synced_obs,
+                        constraints=active_constraints,
+                        profile=bo_objective_profile,
+                        strategy=al_strategy_code,
+                        grid_size=36,
+                    )
+
+                    ss["bo_round_plans"] = new_round_plans
+                    ss["bo_round_schedules"] = new_round_schedules
+                    ss["custom_formulation_plan"] = merged_plan
+                    ss["custom_dispensing_schedule"] = merged_sched
+                    ss["extracted_formulation_plan"] = merged_plan
+                    ss["extracted_dispensing_schedule"] = merged_sched
+                    ss["bo_campaign_ledger"] = updated_ledger
+                    ss["_bo_ledger_last_synced_digest"] = None
+                    ss["bo_last_diagnostics"] = bo_diag
+                    ss["bo_last_surface_data"] = {
+                        "context": (anchor.additive_name.strip().lower(), selected_target_salt),
+                        "surface_data": surf_data,
+                        "constraints": active_constraints,
+                        "strategy": al_strategy_code,
+                        "profile": bo_objective_profile,
+                    }
+                    st.toast(
+                        f"Round {next_round}: proposed {len(next_sched.vials)} feasible formulation(s) "
+                        f"on OT-2 vials {', '.join(v.vial_id for v in next_sched.vials)}.",
+                        icon="🧠",
+                    )
+                    st.rerun(scope="app")
+                except Exception as bo_exc:
+                    logger.exception("Wet-lab suggest_next_batch failed")
+                    st.error(f"Bayesian Optimization proposal failed: {bo_exc}")
+
+        # Batch CSV/XLSX Lab-Results Import & Load Campaign Snapshot (.json)
+        col_imp, col_snap = st.columns(2, vertical_alignment="top")
+        with col_imp:
+            res_ver = int(ss.get("_bo_results_upload_ver", 0))
+            up_results = st.file_uploader(
+                tr("tab3_import_results_label"),
+                type=["csv", "xlsx"],
+                key=f"tab3_ledger_results_upload_{res_ver}",
+                help=tr("tab3_import_results_help"),
+            )
+            if up_results is not None:
+                if st.button(
+                    "📥 Import Lab Results into Ledger",
+                    key=f"btn_tab3_import_results_{res_ver}",
+                    width="stretch",
+                ):
+                    try:
+                        updated_obs, imp_n, imp_masked = _import_lab_results_to_ledger(
+                            raw_bytes=up_results.getvalue(),
+                            filename=up_results.name,
+                            existing_obs=synced_obs,
+                            profile=bo_objective_profile,
+                        )
+                        ss["bo_campaign_ledger"] = updated_obs
+                        ss["_bo_ledger_last_synced_digest"] = None
+                        ss["_bo_results_upload_ver"] = res_ver + 1
+                        msg = f"Imported {imp_n} lab result row(s) from {up_results.name}."
+                        if imp_masked > 0:
+                            msg += f" ({imp_masked} Cycle-1 short overpotential masked)"
+                        st.toast(msg, icon="📊")
+                        st.rerun()
+                    except Exception as imp_exc:
+                        st.error(f"Failed to import lab results: {imp_exc}")
+
+        with col_snap:
+            snap_ver = int(ss.get("_bo_snapshot_upload_ver", 0))
+            up_snap = st.file_uploader(
+                tr("tab3_load_snapshot_label"),
+                type=["json"],
+                key=f"tab3_load_snapshot_upload_{snap_ver}",
+                help=tr("tab3_load_snapshot_help"),
+            )
+            if up_snap is not None:
+                if st.button(
+                    "📂 Restore Campaign Snapshot",
+                    key=f"btn_tab3_restore_snapshot_{snap_ver}",
+                    width="stretch",
+                ):
+                    try:
+                        raw_txt = up_snap.getvalue().decode("utf-8")
+                        restored_snap = _restore_wetlab_snapshot_to_session(raw_txt, ss)
+                        ss["_bo_snapshot_upload_ver"] = snap_ver + 1
+                        st.toast(
+                            tr("tab3_snapshot_loaded_toast", count=len(restored_snap.observations)),
+                            icon="📂",
+                        )
+                        st.rerun(scope="app")
+                    except Exception as snap_exc:
+                        st.error(f"Invalid Campaign Snapshot JSON: {snap_exc}")
+
+        # Display Latest Proposed Batch Rationale (predicted μ ± σ & P(viable)) + 2D GP/Acquisition Contour
+        last_diag: Optional[BODiagnostics] = ss.get("bo_last_diagnostics")
+        last_surf_pack = ss.get("bo_last_surface_data")
+        cur_ctx = (anchor.additive_name.strip().lower(), selected_target_salt)
+        surf_matches = isinstance(last_surf_pack, dict) and last_surf_pack.get("context") == cur_ctx
+
+        if last_diag is not None and surf_matches:
+            st.markdown("---")
+            st.markdown(f"**{escape_html(tr('tab3_bo_suggestions_title'))}** (Round {last_diag.iteration_round})")
+
+            if last_diag.is_cold_start:
+                st.info(
+                    tr("tab3_cold_start_notice", viable=last_diag.n_observations_viable, needed=3)
+                )
+
+            if last_diag.candidates:
+                vial_by_sid = {v.sample_id: v.vial_id for v in schedule.vials if v.sample_id}
+                cand_rows: List[Dict[str, Any]] = []
+                for cand in last_diag.candidates:
+                    row_d: Dict[str, Any] = {
+                        "Sample ID": cand.sample_id,
+                        "Vial": vial_by_sid.get(cand.sample_id, "—"),
+                        "Additive (mM)": round(float(cand.additive_conc_mM), 3),
+                        "Salt (M)": round(float(cand.salt_conc_M), 3),
+                    }
+                    for ok_key, ok_lbl, _, _ in col_specs:
+                        pm = cand.predicted_means.get(ok_key)
+                        ps = cand.predicted_stds.get(ok_key)
+                        if pm is not None and ps is not None:
+                            row_d[f"Pred {ok_lbl}"] = f"{float(pm):.2f} ± {float(ps):.2f}"
+                        elif pm is not None:
+                            row_d[f"Pred {ok_lbl}"] = f"{float(pm):.2f}"
+                        else:
+                            row_d[f"Pred {ok_lbl}"] = "Cold-start (Sobol)"
+                    row_d["P(viable)"] = f"{float(cand.viability_probability):.1%}"
+                    row_d["Acquisition"] = round(float(cand.acquisition_value), 4)
+                    row_d["Rationale"] = cand.rationale or cand.acquisition_name
+                    cand_rows.append(row_d)
+
+                st.dataframe(
+                    pd.DataFrame(cand_rows),
+                    hide_index=True,
+                    width="stretch",
+                    alt=(
+                        f"Proposed Round {last_diag.iteration_round} Bayesian Optimization candidates "
+                        f"with predicted posterior mean, uncertainty, viability probability, and rationale"
+                    ),
+                )
+
+            # Interactive 2D GP / Acquisition Contour Overlay (isolated inside @st.fragment)
+            if bo_objective_profile == "Zn||Zn":
+                layer_opts = ["acquisition", "lifespan_mu", "lifespan_sigma", "overpotential_mu", "p_viable"]
+                layer_lbls = {
+                    "acquisition": tr("bo_layer_acquisition"),
+                    "lifespan_mu": tr("bo_layer_lifespan_mu"),
+                    "lifespan_sigma": tr("bo_layer_lifespan_sigma"),
+                    "overpotential_mu": tr("bo_layer_overpotential_mu"),
+                    "p_viable": tr("bo_layer_p_viable"),
+                }
+            else:
+                layer_opts = ["acquisition", f"mu:{col1_key}", f"sigma:{col1_key}", f"mu:{col2_key}", "p_viable"]
+                layer_lbls = {
+                    "acquisition": tr("bo_layer_acquisition"),
+                    f"mu:{col1_key}": f"μ({col1_lbl})",
+                    f"sigma:{col1_key}": f"σ({col1_lbl})",
+                    f"mu:{col2_key}": f"μ({col2_lbl})",
+                    "p_viable": tr("bo_layer_p_viable"),
+                }
+
+            sel_layer_w = st.segmented_control(
+                tr("bo_surface_layer_label"),
+                options=layer_opts,
+                default="acquisition",
+                required=True,
+                format_func=lambda k: layer_lbls.get(k, k),
+                key=f"tab3_bo_surface_layer_{bo_objective_profile}",
+            )
+            active_layer = sel_layer_w if sel_layer_w in layer_opts else "acquisition"
+
+            fig_wetlab_bo = create_bo_surface_figure(
+                surface_data=last_surf_pack.get("surface_data"),
+                observations=synced_obs,
+                next_batch=last_diag.candidates,
+                constraints=last_surf_pack.get("constraints") or active_constraints,
+                layer=active_layer,
+                title=(
+                    f"{layer_lbls.get(active_layer, active_layer)} — "
+                    f"{anchor.additive_name} in {format_chem_formula(selected_target_salt)}"
+                ),
+                height=440,
+            )
+            st.plotly_chart(
+                fig_wetlab_bo,
+                width="stretch",
+                alt=(
+                    f"2D Gaussian Process {layer_lbls.get(active_layer, active_layer)} contour for "
+                    f"{anchor.additive_name} in {selected_target_salt} showing feasible stock-pipette polytope, "
+                    f"recorded wet-lab cells, and proposed Round {last_diag.iteration_round} batch"
+                ),
+            )
+
+
 init_session_state()
 
 
@@ -1509,7 +3022,11 @@ else:
         ("formulation", tr("tab_step2_custom")),
         ("analysis", tr("tab_step3_custom")),
     ]
-    if bool(st.session_state.get("bo_campaign_ledger")) or st.session_state.get("custom_campaign_result") is not None:
+    _has_recorded_bo_obs = any(
+        (o.get("status") if isinstance(o, dict) else getattr(o, "status", "pending_cycling")) != "pending_cycling"
+        for o in (st.session_state.get("bo_campaign_ledger") or [])
+    )
+    if _has_recorded_bo_obs or st.session_state.get("custom_campaign_result") is not None:
         _tab_specs.append(("summary", tr("tab_summary_custom")))
 
 _tab_ids = [tid for tid, _ in _tab_specs]
@@ -1527,10 +3044,16 @@ if _pending_tab_id and _pending_tab_id in _tab_id_to_label:
     st.session_state["_active_tab_id"] = _pending_tab_id
     st.session_state["main_active_tab"] = _tab_id_to_label[_pending_tab_id]
 
-# Preserve logical active tab across language toggles and Demo <-> Custom mode switches
-if st.session_state.get("main_active_tab") not in _tab_labels:
+# Preserve logical active tab across language toggles, Demo <-> Custom mode switches,
+# and dynamic Custom Tab 5 appearance (when st.tabs label tuple changes length)
+_prev_tab_labels = st.session_state.get("_last_rendered_tab_labels")
+if (
+    st.session_state.get("main_active_tab") not in _tab_labels
+    or (_prev_tab_labels is not None and tuple(_prev_tab_labels) != tuple(_tab_labels))
+):
     _cur_tid = st.session_state.get("_active_tab_id")
     st.session_state["main_active_tab"] = _tab_id_to_label.get(_cur_tid, _tab_labels[0])
+st.session_state["_last_rendered_tab_labels"] = list(_tab_labels)
 
 _rendered_tabs = st.tabs(_tab_labels, key="main_active_tab", on_change="rerun")
 _tab_containers = dict(zip(_tab_ids, _rendered_tabs))
@@ -3747,65 +5270,65 @@ if tab_step2 is not None and tab_step2.open:
             st.markdown(f"### **{tr('tab3_title')}**")
             st.markdown(tr("tab3_desc"))
 
-            # Step 2 Educational Explanation Guide (Demo Mode Only)
-            with st.expander(f"💡 {tr('step2_demo_guide_title')}", expanded=True):
-                st.markdown(
-                    f"""
-                    <p style="font-size: 0.95rem; margin-bottom: 12px;">{tr('step2_demo_guide_intro')}</p>
-                    <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 10px 16px; align-items: stretch;">
-                        <div style="background: rgba(31, 119, 180, 0.06); border-left: 3px solid #1f77b4; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
-                            <strong style="color: #1f77b4;">{tr('step2_demo_guide_step1_title')}</strong><br>
-                            <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step1_desc')}</span>
+            # Step 2 Educational Explanation Guide (Demo Mode Only — persistent_expander)
+            exp_demo_guide = persistent_expander(
+                f"💡 {tr('step2_demo_guide_title')}",
+                state_key="step2_demo_guide_exp",
+                default_expanded=True,
+            )
+            if exp_demo_guide.open:
+                with exp_demo_guide:
+                    st.markdown(
+                        f"""
+                        <p style="font-size: 0.95rem; margin-bottom: 12px;">{tr('step2_demo_guide_intro')}</p>
+                        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 10px 16px; align-items: stretch;">
+                            <div style="background: rgba(31, 119, 180, 0.06); border-left: 3px solid #1f77b4; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
+                                <strong style="color: #1f77b4;">{tr('step2_demo_guide_step1_title')}</strong><br>
+                                <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step1_desc')}</span>
+                            </div>
+                            <div style="background: rgba(44, 160, 44, 0.06); border-left: 3px solid #2ca02c; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
+                                <strong style="color: #2ca02c;">{tr('step2_demo_guide_step3_title')}</strong><br>
+                                <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step3_desc')}</span>
+                            </div>
+                            <div style="background: rgba(230, 57, 70, 0.06); border-left: 3px solid #e63946; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
+                                <strong style="color: #e63946;">{tr('step2_demo_guide_step2_title')}</strong><br>
+                                <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step2_desc')}</span>
+                            </div>
+                            <div style="background: rgba(255, 127, 14, 0.06); border-left: 3px solid #ff7f0e; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
+                                <strong style="color: #ff7f0e;">{tr('step2_demo_guide_step4_title')}</strong><br>
+                                <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step4_desc')}</span>
+                            </div>
                         </div>
-                        <div style="background: rgba(44, 160, 44, 0.06); border-left: 3px solid #2ca02c; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
-                            <strong style="color: #2ca02c;">{tr('step2_demo_guide_step3_title')}</strong><br>
-                            <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step3_desc')}</span>
-                        </div>
-                        <div style="background: rgba(230, 57, 70, 0.06); border-left: 3px solid #e63946; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
-                            <strong style="color: #e63946;">{tr('step2_demo_guide_step2_title')}</strong><br>
-                            <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step2_desc')}</span>
-                        </div>
-                        <div style="background: rgba(255, 127, 14, 0.06); border-left: 3px solid #ff7f0e; padding: 10px 14px; border-radius: 4px; height: 100%; box-sizing: border-box;">
-                            <strong style="color: #ff7f0e;">{tr('step2_demo_guide_step4_title')}</strong><br>
-                            <span style="font-size: 0.88rem;">{tr('step2_demo_guide_step4_desc')}</span>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                        """,
+                        unsafe_allow_html=True,
+                    )
 
         all_additives = get_all_additives()
         mol_options = [a["name"] for a in all_additives]
         salt_options = list(CANONICAL_ELECTROLYTE_PROFILES.keys())
 
         if is_demo:
-            st.markdown(f'<div style="font-size: 0.88rem; font-weight: 600; margin: 8px 0 6px 0; color: inherit;">💡 {tr("preloaded_examples_label")}</div>', unsafe_allow_html=True)
-            col_ex1, col_ex2, col_ex3, col_ex4, col_ex5 = st.columns(5)
-            with col_ex1:
-                if st.button("D-Sorbitol", key="btn_demo_ex_sorbitol", use_container_width=True):
-                    st.session_state["tab2_mol_select"] = "D-Sorbitol"
-                    st.session_state["selected_additive_name"] = "D-Sorbitol"
-                    st.rerun()
-            with col_ex2:
-                if st.button("Trehalose", key="btn_demo_ex_trehalose", use_container_width=True):
-                    st.session_state["tab2_mol_select"] = "Trehalose"
-                    st.session_state["selected_additive_name"] = "Trehalose"
-                    st.rerun()
-            with col_ex3:
-                if st.button("TEABr", key="btn_demo_ex_teabr", use_container_width=True):
-                    st.session_state["tab2_mol_select"] = "Tetraethylammonium bromide"
-                    st.session_state["selected_additive_name"] = "Tetraethylammonium bromide"
-                    st.rerun()
-            with col_ex4:
-                if st.button("Thiourea", key="btn_demo_ex_thiourea", use_container_width=True):
-                    st.session_state["tab2_mol_select"] = "Thiourea"
-                    st.session_state["selected_additive_name"] = "Thiourea"
-                    st.rerun()
-            with col_ex5:
-                if st.button("Glucose", key="btn_demo_ex_glucose", use_container_width=True):
-                    st.session_state["tab2_mol_select"] = "Glucose"
-                    st.session_state["selected_additive_name"] = "Glucose"
-                    st.rerun()
+            st.markdown(
+                f'<div style="font-size: 0.88rem; font-weight: 600; margin: 8px 0 6px 0; color: inherit;">💡 {escape_html(tr("preloaded_examples_label"))}</div>',
+                unsafe_allow_html=True,
+            )
+            _demo_chips = [
+                ("D-Sorbitol", "D-Sorbitol", "btn_demo_ex_sorbitol"),
+                ("Trehalose", "Trehalose", "btn_demo_ex_trehalose"),
+                ("TEABr", "Tetraethylammonium bromide", "btn_demo_ex_teabr"),
+                ("Thiourea", "Thiourea", "btn_demo_ex_thiourea"),
+                ("Glucose", "Glucose", "btn_demo_ex_glucose"),
+            ]
+            for _chip_col, (_chip_lbl, _chip_mol, _chip_key) in zip(st.columns(5), _demo_chips):
+                with _chip_col:
+                    if st.button(_chip_lbl, key=_chip_key, width="stretch"):
+                        st.session_state["tab2_mol_select"] = _chip_mol
+                        st.session_state["selected_additive_name"] = _chip_mol
+                        st.session_state["published_conc_input"] = 15.0
+                        st.session_state["parent_electrolyte_input"] = "2 M ZnSO₄"
+                        st.session_state["is_active_baseline_unspecified"] = False
+                        st.session_state["_demo_tab3_plan_sig"] = None
+                        st.rerun()
 
             selected_target_salt = st.session_state.get("selected_target_salt", "Zn(OTf)2")
 
@@ -3978,7 +5501,10 @@ if tab_step2 is not None and tab_step2.open:
             st.info(tr("custom_mode_step1_empty_notice"))
 
         if is_demo and target_smiles:
-            st.markdown(f'<div class="section-title">{tr("sec_additive_pool")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title">{escape_html(tr("sec_additive_pool"))}</div>',
+                unsafe_allow_html=True,
+            )
             df_sim = compute_similarity_ranking(target_smiles)
             st.dataframe(
                 df_sim,
@@ -4004,84 +5530,237 @@ if tab_step2 is not None and tab_step2.open:
                     "Primary Functional Group": st.column_config.TextColumn("Primary Functional Group", width="medium"),
                 },
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 height=280,
+                alt=f"Structural Tanimoto similarity and aqueous Delaney ESOL solubility ranking relative to {target_name}",
             )
 
-        # Use campaign's existing formulation plan and schedule if available
+        # Use mode-namespaced formulation plan & schedule and key freshness on full 11-parameter tuple (A7-05)
         campaign_res = st.session_state.get("custom_campaign_result") if not is_demo else st.session_state.campaign_result
 
         if not is_demo:
-            # Custom Experiment Mode: only display if a custom plan has been generated/transferred
             plan = st.session_state.get("custom_formulation_plan") or st.session_state.get("extracted_formulation_plan")
             schedule = st.session_state.get("custom_dispensing_schedule") or st.session_state.get("extracted_dispensing_schedule")
             anchor = plan.anchor if plan else None
         else:
-            if st.session_state.get("extracted_formulation_plan"):
-                plan = st.session_state["extracted_formulation_plan"]
-                schedule = st.session_state["extracted_dispensing_schedule"]
-                anchor = plan.anchor
-            elif campaign_res and campaign_res.formulation_plan:
+            plan = st.session_state.get("demo_formulation_plan") or st.session_state.get("extracted_formulation_plan")
+            schedule = st.session_state.get("demo_dispensing_schedule") or st.session_state.get("extracted_dispensing_schedule")
+            anchor = plan.anchor if plan else None
+
+        sig_key = "_demo_tab3_plan_sig" if is_demo else "_custom_tab3_plan_sig"
+        active_add_for_sig = target_name or (anchor.additive_name if anchor else "")
+        active_smi_for_sig = (target_smiles or "") if target_name else ((anchor.smiles or "") if anchor else "")
+        active_conc_for_sig = float(published_conc_input) if target_name else (
+            float(anchor.published_concentration) if anchor else float(published_conc_input)
+        )
+        active_parent_for_sig = str(parent_electrolyte_input or "").strip() if target_name else (
+            str(anchor.parent_electrolyte or "").strip() if anchor else str(parent_electrolyte_input or "").strip()
+        )
+        desired_plan_sig = (
+            active_add_for_sig,
+            active_smi_for_sig,
+            round(active_conc_for_sig, 6),
+            active_parent_for_sig,
+            str(selected_target_salt),
+            str(doe_method).lower(),
+            int(num_doe_samples),
+            str(rack_format),
+            round(float(total_vol_ul), 3),
+            bool(bo_enforce_stock_balance),
+            bool(bo_enforce_min_pipette),
+        )
+
+        # In Demo Mode, reuse campaign_res ONLY when it strictly matches the full active parameters
+        demo_camp_reused = False
+        if is_demo and active_add_for_sig and campaign_res is not None and campaign_res.formulation_plan is not None:
+            c_base = campaign_res.formulation_plans[0] if campaign_res.formulation_plans else campaign_res.formulation_plan
+            c_anc = c_base.anchor
+            c_sched = campaign_res.dispensing_schedule
+            c_cons = campaign_res.constraints
+            if (
+                _campaign_matches_active_plan(
+                    campaign_res,
+                    c_anc.model_copy(
+                        update={
+                            "additive_name": active_add_for_sig,
+                            "target_electrolyte_salt": selected_target_salt,
+                            "smiles": active_smi_for_sig,
+                        }
+                    ),
+                    c_base,
+                    doe_method,
+                    num_doe_samples,
+                )
+                and abs(float(c_anc.published_concentration) - active_conc_for_sig) < 1e-4
+                and c_sched.rack_format == rack_format
+                and abs(float(c_sched.total_volume_per_vial_uL) - float(total_vol_ul)) < 1e-2
+                and (c_cons is None or bool(c_cons.enforce_stock_balance) == bool(bo_enforce_stock_balance))
+            ):
                 plan = campaign_res.formulation_plan
                 schedule = campaign_res.dispensing_schedule
+                anchor = c_anc
+                st.session_state["demo_formulation_plan"] = plan
+                st.session_state["demo_dispensing_schedule"] = schedule
+                st.session_state["extracted_formulation_plan"] = plan
+                st.session_state["extracted_dispensing_schedule"] = schedule
+                st.session_state[sig_key] = desired_plan_sig
+                demo_camp_reused = True
+
+        # Immediate synchronization whenever any of the 11 formulation/hardware parameters change (A7-05)
+        needs_resync = (
+            bool(active_add_for_sig)
+            and (not demo_camp_reused)
+            and (
+                plan is None
+                or schedule is None
+                or anchor is None
+                or st.session_state.get(sig_key) != desired_plan_sig
+            )
+        )
+        if needs_resync:
+            prev_anchor_same = (
+                anchor is not None
+                and anchor.additive_name.strip().lower() == active_add_for_sig.strip().lower()
+                and (anchor.smiles or "").strip() == active_smi_for_sig.strip()
+            )
+            prev_unit_warn = getattr(anchor, "unit_conversion_warning", None) if prev_anchor_same else None
+            prev_pub_unit = getattr(anchor, "published_unit", "mM") if prev_anchor_same else "mM"
+            prev_unspec = getattr(anchor, "is_baseline_unspecified", False) if prev_anchor_same else bool(
+                st.session_state.get("is_active_baseline_unspecified", False)
+            )
+            prev_reported = getattr(anchor, "reported_in_file", True) if prev_anchor_same else (not prev_unspec)
+
+            try:
+                _anc_tmp = ConcentrationAnchorEngine().calculate_anchor(
+                    additive_name=active_add_for_sig,
+                    published_conc_mM=active_conc_for_sig,
+                    parent_electrolyte=active_parent_for_sig or "2 M ZnSO₄",
+                    target_electrolyte=selected_target_salt,
+                    smiles=active_smi_for_sig or None,
+                    is_baseline_unspecified=prev_unspec,
+                    reported_in_file=prev_reported,
+                    published_unit=prev_pub_unit,
+                    unit_conversion_warning=prev_unit_warn,
+                )
+                _salt_prof_tmp = CANONICAL_ELECTROLYTE_PROFILES.get(
+                    selected_target_salt,
+                    CANONICAL_ELECTROLYTE_PROFILES["ZnSO4"],
+                )
+                _salt_rng_tmp = (
+                    float(_salt_prof_tmp["molarity_range"][0]),
+                    float(_salt_prof_tmp["molarity_range"][1]),
+                )
+                _r0_constraints = FormulationConstraints.from_anchor(
+                    anchor=_anc_tmp,
+                    salt_range=_salt_rng_tmp,
+                    total_volume_uL=float(total_vol_ul),
+                    min_pipette_uL=5.0 if bo_enforce_min_pipette else 0.0,
+                    enforce_stock_balance=bool(bo_enforce_stock_balance),
+                    enforce_min_pipette=bool(bo_enforce_min_pipette),
+                )
+                plan = DoEEngine().create_plan(
+                    anchor=_anc_tmp,
+                    method=doe_method,
+                    num_samples=int(num_doe_samples),
+                    seed=42,
+                    constraints=_r0_constraints,
+                    total_volume_uL=float(total_vol_ul),
+                    min_pipette_uL=5.0 if bo_enforce_min_pipette else 0.0,
+                )
+                schedule = RoboticDispenserEngine().generate_schedule(
+                    plan=plan,
+                    rack_format=rack_format,
+                    total_volume_uL=float(total_vol_ul),
+                    min_pipette_uL=5.0 if bo_enforce_min_pipette else 0.0,
+                )
                 anchor = plan.anchor
                 st.session_state["extracted_formulation_plan"] = plan
                 st.session_state["extracted_dispensing_schedule"] = schedule
-            else:
-                plan = None
-                schedule = None
-                anchor = None
-
-        # Immediate cross-salt and molecule synchronization
-        if target_name:
-            if plan is None or anchor is None or anchor.additive_name != target_name or anchor.target_electrolyte_salt != selected_target_salt or anchor.smiles != (target_smiles or ""):
-                anchor, plan, schedule = sync_custom_formulation_pipeline(
-                    additive_name=target_name,
-                    published_conc_mM=published_conc_input,
-                    parent_electrolyte=parent_electrolyte_input,
-                    target_electrolyte=selected_target_salt,
-                    smiles=target_smiles,
-                    doe_method=doe_method,
-                    num_samples=num_doe_samples,
-                    seed=42,
-                    rack_format=rack_format,
-                    total_volume_uL=total_vol_ul,
-                    session_state=st.session_state,
-                    update_custom=(not is_demo),
-                )
-        elif plan is not None and anchor is not None:
-            if anchor.target_electrolyte_salt != selected_target_salt:
-                anchor, plan, schedule = sync_custom_formulation_pipeline(
-                    additive_name=anchor.additive_name,
-                    published_conc_mM=anchor.published_concentration,
-                    parent_electrolyte=anchor.parent_electrolyte,
-                    target_electrolyte=selected_target_salt,
-                    smiles=anchor.smiles,
-                    doe_method=doe_method,
-                    num_samples=num_doe_samples,
-                    seed=42,
-                    rack_format=rack_format,
-                    total_volume_uL=total_vol_ul,
-                    session_state=st.session_state,
-                )
+                if is_demo:
+                    st.session_state["demo_formulation_plan"] = plan
+                    st.session_state["demo_dispensing_schedule"] = schedule
+                else:
+                    st.session_state["custom_formulation_plan"] = plan
+                    st.session_state["custom_dispensing_schedule"] = schedule
+                    st.session_state["bo_round_plans"] = [plan]
+                    st.session_state["bo_round_schedules"] = [schedule]
+                    new_ctx = (anchor.additive_name.strip().lower(), selected_target_salt)
+                    prev_ctx = st.session_state.get("_bo_ledger_context")
+                    cur_ledger = _coerce_ledger_observations(st.session_state.get("bo_campaign_ledger", []))
+                    all_pending = all(o.status == "pending_cycling" for o in cur_ledger)
+                    if prev_ctx != new_ctx or not cur_ledger or all_pending:
+                        st.session_state["bo_campaign_ledger"] = _seed_pending_observations_from_schedule(plan, schedule)
+                        st.session_state["_bo_ledger_context"] = new_ctx
+                        st.session_state["_bo_ledger_last_synced_digest"] = None
+                        st.session_state["bo_last_diagnostics"] = None
+                        st.session_state["bo_last_surface_data"] = None
+                    else:
+                        existing_sids = {o.sample_id for o in cur_ledger}
+                        extra_pending = [
+                            p_o for p_o in _seed_pending_observations_from_schedule(plan, schedule)
+                            if p_o.sample_id not in existing_sids
+                        ]
+                        if extra_pending:
+                            st.session_state["bo_campaign_ledger"] = cur_ledger + extra_pending
+                            st.session_state["_bo_ledger_last_synced_digest"] = None
+                st.session_state[sig_key] = desired_plan_sig
+            except Exception as sync_exc:
+                logger.exception("Tab 3 formulation sync failed")
+                st.error(f"Unable to synchronize formulation plan & OT-2 schedule: {sync_exc}")
 
         if plan is None or schedule is None or anchor is None:
             st.info(tr("custom_mode_step2_empty_notice"))
+            if not is_demo:
+                with st.container(border=True):
+                    st.markdown(f"**📂 {escape_html(tr('tab3_load_snapshot_label'))}**")
+                    empty_snap_ver = int(st.session_state.get("_bo_snapshot_upload_ver", 0))
+                    up_empty_snap = st.file_uploader(
+                        tr("tab3_load_snapshot_label"),
+                        type=["json"],
+                        key=f"tab3_empty_snapshot_upload_{empty_snap_ver}",
+                        help=tr("tab3_load_snapshot_help"),
+                        label_visibility="collapsed",
+                    )
+                    if up_empty_snap is not None and st.button(
+                        "📂 Restore Campaign Snapshot",
+                        key=f"btn_tab3_empty_restore_snapshot_{empty_snap_ver}",
+                        type="primary",
+                        width="content",
+                    ):
+                        try:
+                            restored_snap = _restore_wetlab_snapshot_to_session(
+                                up_empty_snap.getvalue().decode("utf-8"), st.session_state
+                            )
+                            st.session_state["_bo_snapshot_upload_ver"] = empty_snap_ver + 1
+                            st.toast(
+                                tr("tab3_snapshot_loaded_toast", count=len(restored_snap.observations)),
+                                icon="📂",
+                            )
+                            st.rerun()
+                        except Exception as snap_exc:
+                            st.error(f"Invalid Campaign Snapshot JSON: {snap_exc}")
         else:
-            # Prominent Consolidated Active Formulation Context Banner (Additive & Electrolytes)
+            # Prominent Consolidated Active Formulation Context Banner (Additive & Electrolytes — XSS escaped)
             chem_formula = format_chem_formula(get_chemical_formula(anchor.smiles or "", anchor.additive_name))
-            formula_html = f' <span style="font-size: 0.95rem; font-weight: 600;">({chem_formula})</span>' if chem_formula else ""
+            safe_add_name_html = escape_html(anchor.additive_name)
+            safe_chem_formula_html = escape_html(chem_formula)
+            formula_html = f' <span style="font-size: 0.95rem; font-weight: 600;">({safe_chem_formula_html})</span>' if chem_formula else ""
             parent_elyte_clean = format_chem_formula(anchor.parent_electrolyte or f"{anchor.parent_molarity:.1f} M {anchor.parent_salt}")
             target_elyte_clean = format_chem_formula(anchor.target_electrolyte or f"{anchor.target_salt_molarity:.1f} M {anchor.target_electrolyte_salt}")
+            safe_parent_elyte_html = escape_html(parent_elyte_clean)
+            safe_target_elyte_html = escape_html(target_elyte_clean)
 
             banner_smiles_html = (
                 f'<div class="active-banner-smiles" style="font-size: 0.82rem; margin-top: 4px; color: inherit; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px;">'
-                f'<strong style="white-space: nowrap; flex-shrink: 0;">{tr("active_smiles_label")}:</strong> '
-                f'<code style="font-size: 0.80rem; background: rgba(128, 128, 128, 0.1); padding: 2px 6px; border-radius: 4px; word-break: break-all; overflow-wrap: anywhere;">{anchor.smiles}</code>'
+                f'<strong style="white-space: nowrap; flex-shrink: 0;">{escape_html(tr("active_smiles_label"))}:</strong> '
+                f'<code style="font-size: 0.80rem; background: rgba(128, 128, 128, 0.1); padding: 2px 6px; border-radius: 4px; word-break: break-all; overflow-wrap: anywhere;">{escape_html(anchor.smiles)}</code>'
                 f'</div>'
             ) if anchor.smiles else ""
 
-            st.markdown(f'<div class="section-title" style="margin-bottom: 8px;">{tr("sec_active_additive_overview")} &amp; {tr("active_formulation_label")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title" style="margin-bottom: 8px;">{escape_html(tr("sec_active_additive_overview"))} &amp; {escape_html(tr("active_formulation_label"))}</div>',
+                unsafe_allow_html=True,
+            )
 
             with st.container(border=True):
                 col_b_add, col_b_dropdown, col_b_transfer = st.columns([1.35, 1.25, 1.55], vertical_alignment="center")
@@ -4090,7 +5769,7 @@ if tab_step2 is not None and tab_step2.open:
                         f"""
                         <div style="padding: 2px 0; min-width: 0;">
                             <div style="font-size: 1.18rem; font-weight: 700; overflow-wrap: break-word;">
-                                🧪 <strong>{anchor.additive_name}</strong>{formula_html}
+                                🧪 <strong>{safe_add_name_html}</strong>{formula_html}
                             </div>
                             {banner_smiles_html}
                         </div>
@@ -4099,10 +5778,10 @@ if tab_step2 is not None and tab_step2.open:
                     )
                 with col_b_dropdown:
                     st.markdown(
-                        f'<div class="active-banner-target-label" style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; color: #2ca02c; margin-bottom: 3px; white-space: nowrap;">🎯 {tr("target_electrolyte")}</div>',
+                        f'<div class="active-banner-target-label" style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; color: #2ca02c; margin-bottom: 3px; white-space: nowrap;">🎯 {escape_html(tr("target_electrolyte"))}</div>',
                         unsafe_allow_html=True,
                     )
-                    if st.session_state.get("step2_target_electrolyte_select") != selected_target_salt:
+                    if st.session_state.get("step2_target_electrolyte_select") != selected_target_salt and selected_target_salt in salt_options:
                         st.session_state["step2_target_electrolyte_select"] = selected_target_salt
                     step2_target_salt = st.selectbox(
                         f"🎯 {tr('target_electrolyte')}",
@@ -4153,20 +5832,24 @@ if tab_step2 is not None and tab_step2.open:
                 if st.session_state.get("is_active_baseline_unspecified", False):
                     is_baseline_unspecified = True
 
-                _parent_conc_banner_lbl = f"Assumed {anchor.published_concentration:.1f} mM" if is_baseline_unspecified else f"{anchor.published_concentration:.1f} mM"
+                _parent_conc_banner_lbl = escape_html(
+                    f"Assumed {anchor.published_concentration:.1f} mM"
+                    if is_baseline_unspecified
+                    else f"{anchor.published_concentration:.1f} mM"
+                )
 
                 with col_b_transfer:
                     st.markdown(
                         f"""
                         <div class="active-banner-transfer-row" style="display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: nowrap;">
                             <div class="active-banner-elyte-box active-banner-parent-box" style="width: fit-content; min-width: 150px; max-width: 240px; background: rgba(31, 119, 180, 0.1); border: 1px solid rgba(31, 119, 180, 0.3); border-radius: 6px; padding: 8px 12px; text-align: right; min-height: 52px; display: flex; flex-direction: column; justify-content: center; box-sizing: border-box;">
-                                <div style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; white-space: nowrap; color: #1f77b4;">{tr("parent_electrolyte_label")}</div>
-                                <div style="font-size: 0.95rem; font-weight: 700; white-space: nowrap; color: #1f77b4;">{parent_elyte_clean} <span style="font-size: 0.80rem; font-weight: 600; color: #1f77b4;">({_parent_conc_banner_lbl})</span></div>
+                                <div style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; white-space: nowrap; color: #1f77b4;">{escape_html(tr("parent_electrolyte_label"))}</div>
+                                <div style="font-size: 0.95rem; font-weight: 700; white-space: nowrap; color: #1f77b4;">{safe_parent_elyte_html} <span style="font-size: 0.80rem; font-weight: 600; color: #1f77b4;">({_parent_conc_banner_lbl})</span></div>
                             </div>
                             <div class="active-banner-arrow" style="font-size: 1.3rem; text-align: center; flex-shrink: 0; padding: 0 2px; color: #1f77b4; font-weight: bold;">➔</div>
                             <div class="active-banner-elyte-box active-banner-target-box" style="width: fit-content; min-width: 150px; max-width: 240px; background: rgba(44, 160, 44, 0.1); border: 1px solid rgba(44, 160, 44, 0.3); border-radius: 6px; padding: 8px 12px; text-align: left; min-height: 52px; display: flex; flex-direction: column; justify-content: center; box-sizing: border-box;">
-                                <div style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; white-space: nowrap; color: #2ca02c;">{tr("target_electrolyte_label")}</div>
-                                <div style="font-size: 0.95rem; font-weight: 700; white-space: nowrap; color: #2ca02c;">{target_elyte_clean} <span style="font-size: 0.80rem; font-weight: 600; color: #2ca02c;">(Factor: {anchor.scaling_factor:.2f}x)</span></div>
+                                <div style="font-size: 0.72rem; text-transform: uppercase; font-weight: 700; white-space: nowrap; color: #2ca02c;">{escape_html(tr("target_electrolyte_label"))}</div>
+                                <div style="font-size: 0.95rem; font-weight: 700; white-space: nowrap; color: #2ca02c;">{safe_target_elyte_html} <span style="font-size: 0.80rem; font-weight: 600; color: #2ca02c;">(Factor: {anchor.scaling_factor:.2f}x)</span></div>
                             </div>
                         </div>
                         """,
@@ -4181,11 +5864,11 @@ if tab_step2 is not None and tab_step2.open:
                         card_label,
                         f"{anchor.published_concentration:.1f} mM",
                         f"(Standard {parent_elyte_clean} Reference)",
-                        help=f"{tr('metric_assumed_baseline')}: {anchor.published_concentration:.1f} mM ({tr('standard_ref_label', salt=parent_elyte_clean)})"
+                        help=f"{tr('metric_assumed_baseline')}: {anchor.published_concentration:.1f} mM ({tr('standard_ref_label', salt=parent_elyte_clean)})",
                     )
                     st.markdown(
-                        f'<div style="margin-top: 4px;"><span class="badge-tag badge-amber" style="font-size: 0.76rem; font-weight: 600;">⚠️ {tr("unspecified_in_upload_tag")}</span></div>',
-                        unsafe_allow_html=True
+                        f'<div style="margin-top: 4px;"><span class="badge-tag badge-amber" style="font-size: 0.76rem; font-weight: 600;">⚠️ {escape_html(tr("unspecified_in_upload_tag"))}</span></div>',
+                        unsafe_allow_html=True,
                     )
                 else:
                     card_label = f"{tr('metric_lit_baseline')}: {anchor.published_concentration:.1f} mM {tr('in_salt_label', salt=parent_elyte_clean)}"
@@ -4193,7 +5876,7 @@ if tab_step2 is not None and tab_step2.open:
                         card_label,
                         f"{anchor.published_concentration:.1f} mM",
                         f"in {parent_elyte_clean}",
-                        help=f"{tr('metric_lit_baseline')}: {anchor.published_concentration:.1f} mM in {parent_elyte_clean}"
+                        help=f"{tr('metric_lit_baseline')}: {anchor.published_concentration:.1f} mM in {parent_elyte_clean}",
                     )
             with col_anc2:
                 st.metric(tr("metric_scaling_factor"), f"{anchor.scaling_factor:.2f}x", f"Shift to {target_elyte_clean}")
@@ -4206,534 +5889,552 @@ if tab_step2 is not None and tab_step2.open:
                     "Capped: " + str(anchor.is_capped_by_solubility) if anchor.solubility_ceiling_mM is not None else "Outside ESOL domain",
                 )
 
-            st.markdown(f'<div class="callout-box"><strong>{tr("mechanistic_scaling_label")}</strong> {format_chem_formula(anchor.electrolyte_adjustment_rationale)}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="callout-box"><strong>{escape_html(tr("mechanistic_scaling_label"))}</strong> '
+                f'{escape_html(format_chem_formula(anchor.electrolyte_adjustment_rationale))}</div>',
+                unsafe_allow_html=True,
+            )
 
-            doe_container_height = 540
-            if is_demo:
-                col_doe_plot, col_vial_table = st.columns([1.4, 1.6])
-            else:
-                col_doe_plot, col_plan_table = st.columns([1.25, 1.75])
+            campaign_matches_plan = _campaign_matches_active_plan(
+                campaign_res, anchor, plan, doe_method, num_doe_samples
+            )
+            bo_round_plans_active: List[DoEPlan] = (
+                list(st.session_state.get("bo_round_plans") or [plan]) if not is_demo else []
+            )
+            bo_round_schedules_active: List[DispensingSchedule] = (
+                list(st.session_state.get("bo_round_schedules") or [schedule]) if not is_demo else []
+            )
+            bo_ledger_active: List[OptimizationObservation] = (
+                _coerce_ledger_observations(st.session_state.get("bo_campaign_ledger", []))
+                if not is_demo
+                else []
+            )
+
+            col_doe_plot, col_plan_table = st.columns([1.25, 1.75])
 
             with col_doe_plot:
-                with st.container(height=doe_container_height, border=False):
-                    st.markdown(f'<div class="section-title">{tr("sec_doe_space")}</div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="section-title">{escape_html(tr("sec_doe_space"))}</div>',
+                    unsafe_allow_html=True,
+                )
 
-                    if campaign_res and campaign_res.cell_results:
-                        pts = []
-                        for c in campaign_res.cell_results:
-                            rnd = getattr(c, "iteration_round", 0)
-                            pts.append({
-                                "Sample ID": c.sample_id,
-                                f"{anchor.additive_name} Conc (mM)": c.additive_conc_mM,
-                                f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)": c.salt_conc_M,
-                                "Optimization Round": f"Round {rnd} ({'Baseline DoE' if rnd == 0 else 'Adaptive DoE'})",
-                                "Point Type": getattr(c, "point_type", "lhs"),
-                                "Vial": c.vial_id,
-                            })
-                        pts_df = pd.DataFrame(pts)
-                        doe_title_text = (
-                            f"<b>DoE Multi-Round Formulation Space</b>"
-                            f"<br><sup>{anchor.additive_name} in {target_elyte_clean} ({len(pts_df)} Formulations Evaluated)</sup>"
-                        )
-                        fig_doe = px.scatter(
-                            pts_df,
-                            x=f"{anchor.additive_name} Conc (mM)",
-                            y=f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)",
-                            color="Optimization Round",
-                            color_discrete_map={
-                                "Round 0 (Baseline DoE)": "#1f77b4",
-                                "Round 1 (Adaptive DoE)": "#2ca02c",
-                                "Round 2 (Adaptive DoE)": "#ff7f0e",
-                            },
-                            text="Sample ID",
-                            hover_data=["Vial", f"{anchor.additive_name} Conc (mM)", f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)", "Point Type"],
-                        )
-                    else:
-                        pts_df = pd.DataFrame([
-                            {"Sample ID": f.sample_id, f"{anchor.additive_name} Conc (mM)": f.additive_conc_mM, f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)": f.salt_conc_M}
-                            for f in plan.formulations
-                        ])
-                        doe_title_text = (
-                            f"<b>{plan.method.upper()} Formulation Matrix</b>"
-                            f"<br><sup>{anchor.additive_name} in {target_elyte_clean} ({len(pts_df)} Points)</sup>"
-                        )
-                        fig_doe = px.scatter(
-                            pts_df,
-                            x=f"{anchor.additive_name} Conc (mM)",
-                            y=f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)",
-                            text="Sample ID",
-                            hover_data=[f"{anchor.additive_name} Conc (mM)", f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)"],
-                        )
+                _round_color_map = {
+                    "Round 0 (Baseline DoE)": "#1f77b4",
+                    "Round 1 (Adaptive DoE)": "#2ca02c",
+                    "Round 2 (Adaptive DoE)": "#ff7f0e",
+                    "Round 3 (Adaptive DoE)": "#9467bd",
+                    "Round 4 (Adaptive DoE)": "#e377c2",
+                    "Round 5 (Adaptive DoE)": "#17becf",
+                }
+                x_col_name = f"{anchor.additive_name} Conc (mM)"
+                y_col_name = f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)"
 
-                    # Collision-aware label placement for Reference star and planned sample points
-                    ref_x = float(anchor.shifted_anchor_conc)
-                    ref_y = float(CANONICAL_ELECTROLYTE_PROFILES[selected_target_salt]["default_molarity"])
-                    x_col_name = f"{anchor.additive_name} Conc (mM)"
-                    y_col_name = f"{format_chem_formula(anchor.target_electrolyte_salt)} Salt Conc (M)"
-
-                    sample_xs = [float(v) for v in pts_df[x_col_name].tolist()] if not pts_df.empty else [ref_x]
-                    sample_ys = [float(v) for v in pts_df[y_col_name].tolist()] if not pts_df.empty else [ref_y]
-                    all_x_vals = sample_xs + [ref_x] + ([float(anchor.solubility_ceiling_mM)] if anchor.solubility_ceiling_mM else [])
-                    all_y_vals = sample_ys + [ref_y]
-
-                    x_min_val, x_max_val = min(all_x_vals), max(all_x_vals)
-                    y_min_val, y_max_val = min(all_y_vals), max(all_y_vals)
-                    x_span = max(x_max_val - x_min_val, 1e-6)
-                    y_span = max(y_max_val - y_min_val, 1e-6)
-
-                    x_max_pts = max(sample_xs + [ref_x])
-                    x_span_pts = max(x_max_pts - min(sample_xs + [ref_x]), 1e-6)
-                    near_right_edge = ((x_max_pts - ref_x) / x_span_pts <= 0.15) if x_max_pts > min(sample_xs + [ref_x]) else False
-                    near_esol_cap = (
-                        anchor.solubility_ceiling_mM is not None
-                        and abs(float(anchor.solubility_ceiling_mM) - ref_x) / max(float(anchor.solubility_ceiling_mM), x_span, 1e-6) <= 0.15
-                    )
-                    ref_text_pos = "middle left" if (near_right_edge or near_esol_cap) else "middle right"
-
-                    # Map plot data domain to virtual screen pixels (W=420, H=300; screen y increases downward)
-                    plot_w_px, plot_h_px = 420.0, 300.0
-                    x_pad_low = x_min_val - 0.14 * x_span
-                    x_pad_high = x_max_val + 0.18 * x_span
-                    y_pad_low = y_min_val - 0.16 * y_span
-                    y_pad_high = y_max_val + 0.16 * y_span
-                    x_dom_span = max(x_pad_high - x_pad_low, 1e-6)
-                    y_dom_span = max(y_pad_high - y_pad_low, 1e-6)
-
-                    def _to_screen_px(xv: float, yv: float):
-                        sx = ((float(xv) - x_pad_low) / x_dom_span) * plot_w_px
-                        sy = (1.0 - (float(yv) - y_pad_low) / y_dom_span) * plot_h_px
-                        return sx, sy
-
-                    ref_sx, ref_sy = _to_screen_px(ref_x, ref_y)
-                    ref_lbl_sx = ref_sx + (-54.0 if ref_text_pos == "middle left" else 54.0)
-                    ref_lbl_sy = ref_sy
-
-                    # Bounding boxes: (center_x, center_y, half_width, half_height)
-                    placed_label_boxes = [(ref_lbl_sx, ref_lbl_sy, 50.0, 12.0)]
-                    all_marker_px = [_to_screen_px(x, y) for x, y in zip(sample_xs, sample_ys)] + [(ref_sx, ref_sy)]
-
-                    # 2-tier radial pixel offset candidates: (ax, ay, use_leader, pos_fallback)
-                    # Note: in Plotly axref="pixel"/ayref="pixel", ay > 0 is downward on screen, ay < 0 is upward
-                    pixel_offset_candidates = [
-                        # Tier 1: Close compass offsets (no leader arrow needed unless clustered)
-                        (0, 20, False, "bottom center"),
-                        (0, -20, False, "top center"),
-                        (28, 0, False, "middle right"),
-                        (-28, 0, False, "middle left"),
-                        (24, 17, False, "bottom right"),
-                        (-24, -17, False, "top left"),
-                        (24, -17, False, "top right"),
-                        (-24, 17, False, "bottom left"),
-                        # Tier 2: Cluster fan-out offsets with crisp leader line (separates S01/S04/S05 cleanly)
-                        (-38, -26, True, "top left"),
-                        (38, -26, True, "top right"),
-                        (38, 26, True, "bottom right"),
-                        (-38, 26, True, "bottom left"),
-                        (0, -38, True, "top center"),
-                        (0, 38, True, "bottom center"),
-                        (48, 0, True, "middle right"),
-                        (-48, 0, True, "middle left"),
-                        # Tier 3: Wide fan-out for 4+ tightly clustered points
-                        (-52, -36, True, "top left"),
-                        (52, -36, True, "top right"),
-                        (52, 36, True, "bottom right"),
-                        (-52, 36, True, "bottom left"),
-                    ]
-
-                    placed_cluster_pts = []
-                    for tr_obj in fig_doe.data:
-                        tr_positions = []
-                        tr_xs = list(tr_obj.x) if tr_obj.x is not None else []
-                        tr_ys = list(tr_obj.y) if tr_obj.y is not None else []
-                        tr_texts = list(tr_obj.text) if getattr(tr_obj, "text", None) is not None else [f"S{i+1:02d}" for i in range(len(tr_xs))]
-                        # Render markers only on the scatter trace; annotations handle non-overlapping labels
-                        tr_obj.mode = "markers"
-                        tr_obj.marker.size = 10
-                        tr_obj.marker.line = dict(width=1.2, color="#1e293b")
-
-                        for px_raw, py_raw, lbl_val in zip(tr_xs, tr_ys, tr_texts):
-                            psx, psy = _to_screen_px(float(px_raw), float(py_raw))
-                            lbl_str = str(lbl_val)
-                            lbl_hw = max(21.0, len(lbl_str) * 4.5 + 6.0)
-                            lbl_hh = 11.0
-
-                            # Count how many already-placed points sit within 24px of this point (tight cluster like S01/S04/S05)
-                            cluster_neighbors = sum(
-                                1 for (prev_sx, prev_sy) in placed_cluster_pts
-                                if ((psx - prev_sx) ** 2 + (psy - prev_sy) ** 2) ** 0.5 < 24.0
-                            )
-
-                            best_cand = pixel_offset_candidates[0]
-                            best_cost = float("inf")
-                            for idx_cand, cand in enumerate(pixel_offset_candidates):
-                                ax_c, ay_c, use_leader, pos_fb = cand
-                                lx, ly = psx + ax_c, psy + ay_c
-                                # If this point is the 2nd+ member of a tight cluster, slightly prefer Tier 2 fan-out slots
-                                if cluster_neighbors >= 1 and not use_leader:
-                                    cost = 12.0 + idx_cand * 0.2
-                                else:
-                                    cost = idx_cand * 0.35
-
-                                # 1. Bounding-box collision penalty against all placed labels (including Reference)
-                                for (bx, by, bhw, bhh) in placed_label_boxes:
-                                    overlap_x = (lbl_hw + bhw + 6.0) - abs(lx - bx)
-                                    overlap_y = (lbl_hh + bhh + 5.0) - abs(ly - by)
-                                    if overlap_x > 0 and overlap_y > 0:
-                                        cost += overlap_x * overlap_y * 50.0 + 2000.0
-
-                                # 2. Collision penalty against all point marker dots
-                                for (msx, msy) in all_marker_px:
-                                    overlap_mx = (lbl_hw + 9.0) - abs(lx - msx)
-                                    overlap_my = (lbl_hh + 9.0) - abs(ly - msy)
-                                    if overlap_mx > 0 and overlap_my > 0:
-                                        cost += overlap_mx * overlap_my * 35.0 + 800.0
-
-                                # 3. Plot boundary penalty so labels stay well inside the axes
-                                if lx - lbl_hw < 8.0:
-                                    cost += (8.0 - (lx - lbl_hw)) * 40.0
-                                if lx + lbl_hw > plot_w_px - 8.0:
-                                    cost += ((lx + lbl_hw) - (plot_w_px - 8.0)) * 40.0
-                                if ly - lbl_hh < 8.0:
-                                    cost += (8.0 - (ly - lbl_hh)) * 40.0
-                                if ly + lbl_hh > plot_h_px - 8.0:
-                                    cost += ((ly + lbl_hh) - (plot_h_px - 8.0)) * 40.0
-
-                                if cost < best_cost:
-                                    best_cost = cost
-                                    best_cand = cand
-
-                            sel_ax, sel_ay, sel_leader, sel_pos_fb = best_cand
-                            tr_positions.append(sel_pos_fb)
-                            placed_label_boxes.append((psx + sel_ax, psy + sel_ay, lbl_hw, lbl_hh))
-                            placed_cluster_pts.append((psx, psy))
-                            show_line = bool(sel_leader or cluster_neighbors >= 1)
-
-                            fig_doe.add_annotation(
-                                x=float(px_raw),
-                                y=float(py_raw),
-                                xref="x",
-                                yref="y",
-                                text=f"<b>{lbl_str}</b>",
-                                showarrow=True,
-                                arrowhead=0,
-                                arrowwidth=1.2 if show_line else 1.0,
-                                arrowcolor="rgba(100, 116, 139, 0.75)" if show_line else "rgba(0, 0, 0, 0)",
-                                ax=sel_ax,
-                                ay=sel_ay,
-                                axref="pixel",
-                                ayref="pixel",
-                                font=dict(size=11, color="#0f172a"),
-                                bgcolor="rgba(255, 255, 255, 0.85)",
-                                borderpad=1,
-                            )
-                        tr_obj.textposition = tr_positions if len(tr_positions) > 1 else (tr_positions[0] if tr_positions else "bottom center")
-
-                    # Add Anchor Point Marker with collision-aware horizontal label placement
-                    fig_doe.add_trace(go.Scatter(
-                        x=[anchor.shifted_anchor_conc],
-                        y=[CANONICAL_ELECTROLYTE_PROFILES[selected_target_salt]["default_molarity"]],
-                        mode="markers+text",
-                        name="Reference Center",
-                        text=["  ★ REFERENCE"],
-                        textposition=ref_text_pos,
-                        marker=dict(symbol="star", size=16, color="#d62728", line=dict(width=1.5, color="black")),
-                    ))
-
-                    # Add Delaney ESOL Saturation Ceiling vertical line
-                    if anchor.solubility_ceiling_mM:
-                        fig_doe.add_vline(
-                            x=anchor.solubility_ceiling_mM,
-                            line_width=2,
-                            line_dash="dash",
-                            line_color="#e63946",
-                            annotation_text=f"ESOL 80% Cap ({format_solubility_conc(anchor.solubility_ceiling_mM)})",
-                            annotation_position="top left",
-                            annotation_font_color="#e63946",
-                        )
-
-                    fig_doe.update_layout(
-                        title=dict(
-                            text=doe_title_text,
-                            x=0.5,
-                            xanchor="center",
-                            y=0.95,
-                            yanchor="top",
-                            font=dict(size=14),
-                        ),
-                        xaxis=dict(title=dict(standoff=10), range=[x_pad_low, x_pad_high], automargin=True),
-                        yaxis=dict(range=[y_pad_low, y_pad_high], automargin=True),
-                        legend=dict(
-                            orientation="h",
-                            yanchor="top",
-                            y=-0.25,
-                            xanchor="center",
-                            x=0.5,
-                            title_text="",
-                        ),
-                        template="plotly_white",
-                        margin=dict(l=55, r=25, t=68, b=95),
-                        height=465,
-                    )
-                    st.plotly_chart(fig_doe, use_container_width=True)
-
-            if is_demo:
-                with col_vial_table:
-                    with st.container(height=doe_container_height, border=False):
-                        st.markdown(f'<div class="section-title">{tr("sec_ot2_protocol")}</div>', unsafe_allow_html=True)
-                        vial_records = []
-                        for v in schedule.vials:
-                            vial_records.append({
-                                "Vial": v.vial_id,
-                                "Row/Col": f"{v.row}{v.col}",
-                                "Additive Stock (µL)": v.additive_stock_uL,
-                                "Salt Stock (µL)": v.salt_stock_uL,
-                                "Water Diluent (µL)": v.water_uL,
-                                "Asp Rate (µL/s)": v.aspiration_rate_ul_s,
-                                "Disp Rate (µL/s)": v.dispense_rate_ul_s,
-                                "Warnings": len(v.warnings),
-                            })
-                        st.dataframe(pd.DataFrame(vial_records), hide_index=True, use_container_width=True, height=465)
-
-                # Interactive Opentrons OT-2 24-vial rack / 96-well plate layout heatmap
-                st.markdown(f'<div class="section-title">{tr("sec_deck_layout")}</div>', unsafe_allow_html=True)
-
-                if schedule.rack_format == "24-vial rack":
-                    grid_rows = ["A", "B", "C", "D"]
-                    grid_cols = [1, 2, 3, 4, 5, 6]
-                else:
-                    grid_rows = ["A", "B", "C", "D", "E", "F", "G", "H"]
-                    grid_cols = list(range(1, 13))
-
-                # Map vials by coordinate
-                vial_map = {(v.row, v.col): v for v in schedule.vials}
-
-                # Associate sample IDs and iteration rounds with vials
-                cell_by_vial = {}
-                if campaign_res and campaign_res.cell_results:
+                if campaign_matches_plan and campaign_res and campaign_res.cell_results:
+                    pts = []
                     for c in campaign_res.cell_results:
-                        cell_by_vial[c.vial_id] = c
+                        rnd = int(getattr(c, "iteration_round", 0) or 0)
+                        pts.append({
+                            "Sample ID": c.sample_id,
+                            x_col_name: float(c.additive_conc_mM),
+                            y_col_name: float(c.salt_conc_M),
+                            "Optimization Round": f"Round {rnd} ({'Baseline DoE' if rnd == 0 else 'Adaptive DoE'})",
+                            "Point Type": getattr(c, "point_type", "lhs"),
+                            "Vial": c.vial_id,
+                        })
+                    pts_df = pd.DataFrame(pts)
+                    doe_title_text = (
+                        f"<b>DoE Multi-Round Formulation Space</b>"
+                        f"<br><sup>{safe_add_name_html} in {safe_target_elyte_html} ({len(pts_df)} Formulations Evaluated)</sup>"
+                    )
+                    fig_doe = px.scatter(
+                        pts_df,
+                        x=x_col_name,
+                        y=y_col_name,
+                        color="Optimization Round",
+                        color_discrete_map=_round_color_map,
+                        text="Sample ID",
+                        hover_data=["Vial", x_col_name, y_col_name, "Point Type"],
+                    )
+                elif (not is_demo) and len(bo_round_plans_active) >= 2:
+                    vial_lookup = {v.sample_id: v.vial_id for v in schedule.vials if v.sample_id}
+                    pts = []
+                    for rp in bo_round_plans_active:
+                        rnd = int(getattr(rp, "iteration_round", 0) or 0)
+                        for f in rp.formulations:
+                            pts.append({
+                                "Sample ID": f.sample_id,
+                                x_col_name: float(f.additive_conc_mM),
+                                y_col_name: float(f.salt_conc_M),
+                                "Optimization Round": f"Round {rnd} ({'Baseline DoE' if rnd == 0 else 'Adaptive DoE'})",
+                                "Point Type": f.point_type,
+                                "Vial": vial_lookup.get(f.sample_id, "—"),
+                            })
+                    pts_df = pd.DataFrame(pts)
+                    doe_title_text = (
+                        f"<b>Wet-Lab Multi-Round Formulation Space</b>"
+                        f"<br><sup>{safe_add_name_html} in {safe_target_elyte_html} ({len(pts_df)} Formulations Across {len(bo_round_plans_active)} Rounds)</sup>"
+                    )
+                    fig_doe = px.scatter(
+                        pts_df,
+                        x=x_col_name,
+                        y=y_col_name,
+                        color="Optimization Round",
+                        color_discrete_map=_round_color_map,
+                        text="Sample ID",
+                        hover_data=["Vial", x_col_name, y_col_name, "Point Type"],
+                    )
+                else:
+                    pts_df = pd.DataFrame([
+                        {
+                            "Sample ID": f.sample_id,
+                            x_col_name: float(f.additive_conc_mM),
+                            y_col_name: float(f.salt_conc_M),
+                        }
+                        for f in plan.formulations
+                    ])
+                    doe_title_text = (
+                        f"<b>{escape_html(plan.method.upper())} Formulation Matrix</b>"
+                        f"<br><sup>{safe_add_name_html} in {safe_target_elyte_html} ({len(pts_df)} Points)</sup>"
+                    )
+                    fig_doe = px.scatter(
+                        pts_df,
+                        x=x_col_name,
+                        y=y_col_name,
+                        text="Sample ID",
+                        hover_data=[x_col_name, y_col_name],
+                    )
 
-                z_vals = []
-                text_vals = []
-                custom_vals = []
+                # Collision-aware label placement & non-squashing ESOL 80% ceiling (A7-03 & A7-04)
+                ref_x = float(anchor.shifted_anchor_conc)
+                _salt_prof_plot = CANONICAL_ELECTROLYTE_PROFILES.get(selected_target_salt)
+                ref_y = float(
+                    _salt_prof_plot["default_molarity"]
+                    if isinstance(_salt_prof_plot, dict) and _salt_prof_plot.get("default_molarity") is not None
+                    else (anchor.target_salt_molarity or plan.target_salt_default_molarity or 2.0)
+                )
 
-                for r in grid_rows:
-                    z_row = []
-                    t_row = []
-                    c_row = []
-                    for c in grid_cols:
-                        if (r, c) in vial_map:
-                            v = vial_map[(r, c)]
-                            cell_item = cell_by_vial.get(v.vial_id)
-                            s_id = cell_item.sample_id if cell_item else v.vial_id
-                            r_num = getattr(cell_item, "iteration_round", getattr(schedule, "iteration_round", 0)) if cell_item else getattr(schedule, "iteration_round", 0)
+                sample_xs = [float(v) for v in pts_df[x_col_name].tolist() if math.isfinite(float(v))] if not pts_df.empty else [ref_x]
+                sample_ys = [float(v) for v in pts_df[y_col_name].tolist() if math.isfinite(float(v))] if not pts_df.empty else [ref_y]
+                pts_x_vals = sample_xs + [ref_x]
+                x_max_pts = max(pts_x_vals)
+                x_min_pts = min(pts_x_vals)
 
-                            z_row.append(v.additive_stock_uL)
-                            t_row.append(f"<b>{v.vial_id}</b><br>R{r_num}<br><b>{v.additive_stock_uL:.0f} µL</b>")
-                            c_row.append([
-                                v.vial_id,
-                                s_id,
-                                f"Round {r_num}",
-                                v.additive_conc_mM,
-                                v.salt_conc_M,
-                                v.additive_stock_uL,
-                                v.salt_stock_uL,
-                                v.water_uL,
-                                v.aspiration_rate_ul_s,
-                                v.dispense_rate_ul_s,
-                                "; ".join(v.warnings) if v.warnings else "None",
-                            ])
-                        else:
-                            z_row.append(0.0)
-                            t_row.append("—")
-                            c_row.append([
-                                "Unassigned",
-                                "-",
-                                "Unassigned",
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                schedule.default_aspiration_rate_ul_s,
-                                schedule.default_dispense_rate_ul_s,
-                                "None",
-                            ])
-                    z_vals.append(z_row)
-                    text_vals.append(t_row)
-                    custom_vals.append(c_row)
+                esol_cap_val: Optional[float] = (
+                    float(anchor.solubility_ceiling_mM)
+                    if (
+                        anchor.solubility_ceiling_mM is not None
+                        and math.isfinite(float(anchor.solubility_ceiling_mM))
+                        and float(anchor.solubility_ceiling_mM) > 0.0
+                    )
+                    else None
+                )
+                show_esol_vline = bool(
+                    esol_cap_val is not None and esol_cap_val <= 2.5 * max(x_max_pts, 1e-6)
+                )
 
-                heatmap_font_size = 13 if len(grid_cols) <= 6 else 10
-                fig_heatmap = go.Figure(data=go.Heatmap(
-                    z=z_vals,
-                    x=[f"Col {c}" for c in grid_cols],
-                    y=grid_rows,
-                    text=text_vals,
-                    texttemplate="%{text}",
-                    textfont={"size": heatmap_font_size, "family": "system-ui, -apple-system, sans-serif"},
-                    colorscale="Tealgrn",
-                    hoverongaps=False,
-                    customdata=custom_vals,
-                    hovertemplate=(
-                        "<b>Vial %{customdata[0]} (%{y}%{x})</b><br>"
-                        "Sample ID: %{customdata[1]} (%{customdata[2]})<br>"
-                        "Additive Conc: %{customdata[3]:.1f} mM<br>"
-                        "Salt Conc: %{customdata[4]:.2f} M<br>"
-                        "Additive Stock: %{customdata[5]:.1f} µL<br>"
-                        "Salt Stock: %{customdata[6]:.1f} µL<br>"
-                        "Diluent Water: %{customdata[7]:.1f} µL<br>"
-                        "Aspiration Rate: %{customdata[8]:.1f} µL/s<br>"
-                        "Dispense Rate: %{customdata[9]:.1f} µL/s<br>"
-                        "Warnings: %{customdata[10]}<extra></extra>"
-                    ),
-                    colorbar=dict(title="Additive Stock (µL)"),
+                all_x_vals = pts_x_vals + ([esol_cap_val] if show_esol_vline and esol_cap_val is not None else [])
+                all_y_vals = sample_ys + [ref_y]
+
+                x_min_val, x_max_val = min(all_x_vals), max(all_x_vals)
+                y_min_val, y_max_val = min(all_y_vals), max(all_y_vals)
+                x_span = max(x_max_val - x_min_val, 1e-6)
+                y_span = max(y_max_val - y_min_val, 1e-6)
+
+                x_span_pts = max(x_max_pts - x_min_pts, 1e-6)
+                near_right_edge = ((x_max_pts - ref_x) / x_span_pts <= 0.15) if x_max_pts > x_min_pts else False
+                near_esol_cap = bool(
+                    show_esol_vline
+                    and esol_cap_val is not None
+                    and abs(esol_cap_val - ref_x) / max(esol_cap_val, x_span, 1e-6) <= 0.15
+                )
+                ref_text_pos = "middle left" if (near_right_edge or near_esol_cap) else "middle right"
+
+                # Map plot data domain to virtual screen pixels (W=420, H=300; screen y increases downward)
+                plot_w_px, plot_h_px = 420.0, 300.0
+                x_pad_low = x_min_val - 0.14 * x_span
+                x_pad_high = x_max_val + 0.18 * x_span
+                y_pad_low = y_min_val - 0.16 * y_span
+                y_pad_high = y_max_val + 0.16 * y_span
+                x_dom_span = max(x_pad_high - x_pad_low, 1e-6)
+                y_dom_span = max(y_pad_high - y_pad_low, 1e-6)
+
+                def _to_screen_px(xv: float, yv: float):
+                    sx = ((float(xv) - x_pad_low) / x_dom_span) * plot_w_px
+                    sy = (1.0 - (float(yv) - y_pad_low) / y_dom_span) * plot_h_px
+                    return sx, sy
+
+                ref_sx, ref_sy = _to_screen_px(ref_x, ref_y)
+                ref_lbl_sx = ref_sx + (-54.0 if ref_text_pos == "middle left" else 54.0)
+                ref_lbl_sy = ref_sy
+
+                # Bounding boxes: (center_x, center_y, half_width, half_height)
+                placed_label_boxes = [(ref_lbl_sx, ref_lbl_sy, 50.0, 12.0)]
+                all_marker_px = [_to_screen_px(x, y) for x, y in zip(sample_xs, sample_ys)] + [(ref_sx, ref_sy)]
+
+                pixel_offset_candidates = [
+                    (0, 20, False, "bottom center"),
+                    (0, -20, False, "top center"),
+                    (28, 0, False, "middle right"),
+                    (-28, 0, False, "middle left"),
+                    (24, 17, False, "bottom right"),
+                    (-24, -17, False, "top left"),
+                    (24, -17, False, "top right"),
+                    (-24, 17, False, "bottom left"),
+                    (-38, -26, True, "top left"),
+                    (38, -26, True, "top right"),
+                    (38, 26, True, "bottom right"),
+                    (-38, 26, True, "bottom left"),
+                    (0, -38, True, "top center"),
+                    (0, 38, True, "bottom center"),
+                    (48, 0, True, "middle right"),
+                    (-48, 0, True, "middle left"),
+                    (-52, -36, True, "top left"),
+                    (52, -36, True, "top right"),
+                    (52, 36, True, "bottom right"),
+                    (-52, 36, True, "bottom left"),
+                ]
+
+                placed_cluster_pts = []
+                for tr_obj in fig_doe.data:
+                    tr_positions = []
+                    tr_xs = list(tr_obj.x) if tr_obj.x is not None else []
+                    tr_ys = list(tr_obj.y) if tr_obj.y is not None else []
+                    tr_texts = list(tr_obj.text) if getattr(tr_obj, "text", None) is not None else [f"S{i+1:02d}" for i in range(len(tr_xs))]
+                    tr_obj.mode = "markers"
+                    tr_obj.marker.size = 10
+                    tr_obj.marker.line = dict(width=1.2, color="#1e293b")
+
+                    for px_raw, py_raw, lbl_val in zip(tr_xs, tr_ys, tr_texts):
+                        psx, psy = _to_screen_px(float(px_raw), float(py_raw))
+                        lbl_str = escape_html(str(lbl_val))
+                        lbl_hw = max(21.0, len(str(lbl_val)) * 4.5 + 6.0)
+                        lbl_hh = 11.0
+
+                        cluster_neighbors = sum(
+                            1 for (prev_sx, prev_sy) in placed_cluster_pts
+                            if ((psx - prev_sx) ** 2 + (psy - prev_sy) ** 2) ** 0.5 < 24.0
+                        )
+
+                        best_cand = pixel_offset_candidates[0]
+                        best_cost = float("inf")
+                        for idx_cand, cand in enumerate(pixel_offset_candidates):
+                            ax_c, ay_c, use_leader, pos_fb = cand
+                            lx, ly = psx + ax_c, psy + ay_c
+                            cost = (12.0 + idx_cand * 0.2) if (cluster_neighbors >= 1 and not use_leader) else (idx_cand * 0.35)
+
+                            for (bx, by, bhw, bhh) in placed_label_boxes:
+                                overlap_x = (lbl_hw + bhw + 6.0) - abs(lx - bx)
+                                overlap_y = (lbl_hh + bhh + 5.0) - abs(ly - by)
+                                if overlap_x > 0 and overlap_y > 0:
+                                    cost += overlap_x * overlap_y * 50.0 + 2000.0
+
+                            for (msx, msy) in all_marker_px:
+                                overlap_mx = (lbl_hw + 9.0) - abs(lx - msx)
+                                overlap_my = (lbl_hh + 9.0) - abs(ly - msy)
+                                if overlap_mx > 0 and overlap_my > 0:
+                                    cost += overlap_mx * overlap_my * 35.0 + 800.0
+
+                            if lx - lbl_hw < 8.0:
+                                cost += (8.0 - (lx - lbl_hw)) * 40.0
+                            if lx + lbl_hw > plot_w_px - 8.0:
+                                cost += ((lx + lbl_hw) - (plot_w_px - 8.0)) * 40.0
+                            if ly - lbl_hh < 8.0:
+                                cost += (8.0 - (ly - lbl_hh)) * 40.0
+                            if ly + lbl_hh > plot_h_px - 8.0:
+                                cost += ((ly + lbl_hh) - (plot_h_px - 8.0)) * 40.0
+
+                            if cost < best_cost:
+                                best_cost = cost
+                                best_cand = cand
+
+                        sel_ax, sel_ay, sel_leader, sel_pos_fb = best_cand
+                        tr_positions.append(sel_pos_fb)
+                        placed_label_boxes.append((psx + sel_ax, psy + sel_ay, lbl_hw, lbl_hh))
+                        placed_cluster_pts.append((psx, psy))
+                        show_line = bool(sel_leader or cluster_neighbors >= 1)
+
+                        fig_doe.add_annotation(
+                            x=float(px_raw),
+                            y=float(py_raw),
+                            xref="x",
+                            yref="y",
+                            text=f"<b>{lbl_str}</b>",
+                            showarrow=True,
+                            arrowhead=0,
+                            arrowwidth=1.2 if show_line else 1.0,
+                            arrowcolor="rgba(100, 116, 139, 0.75)" if show_line else "rgba(0, 0, 0, 0)",
+                            ax=sel_ax,
+                            ay=sel_ay,
+                            axref="pixel",
+                            ayref="pixel",
+                            font=dict(size=11, color="#0f172a"),
+                            bgcolor="rgba(255, 255, 255, 0.88)",
+                            bordercolor="rgba(148, 163, 184, 0.45)",
+                            borderwidth=0.8,
+                            borderpad=1.5,
+                        )
+                    tr_obj.textposition = tr_positions if len(tr_positions) > 1 else (tr_positions[0] if tr_positions else "bottom center")
+
+                # Add Anchor Reference Center Star (guarded against non-canonical salts)
+                fig_doe.add_trace(go.Scatter(
+                    x=[ref_x],
+                    y=[ref_y],
+                    mode="markers+text",
+                    name="Reference Center",
+                    text=["  ★ REFERENCE"],
+                    textposition=ref_text_pos,
+                    marker=dict(symbol="star", size=16, color="#d62728", line=dict(width=1.5, color="#111827")),
                 ))
-                fig_heatmap.update_layout(
+
+                # Non-squashing Delaney ESOL Saturation Ceiling marker (A7-04)
+                if show_esol_vline and esol_cap_val is not None:
+                    fig_doe.add_vline(
+                        x=esol_cap_val,
+                        line_width=2,
+                        line_dash="dash",
+                        line_color="#e63946",
+                        annotation_text=f"ESOL 80% Cap ({format_solubility_conc(esol_cap_val)})",
+                        annotation_position="top left",
+                        annotation_font_color="#e63946",
+                    )
+                elif esol_cap_val is not None:
+                    fig_doe.add_annotation(
+                        xref="paper",
+                        yref="paper",
+                        x=0.99,
+                        y=0.99,
+                        xanchor="right",
+                        yanchor="top",
+                        showarrow=False,
+                        text=f"ESOL 80% Cap: {format_solubility_conc(esol_cap_val)} (high headroom)",
+                        bgcolor="rgba(249, 115, 22, 0.16)",
+                        bordercolor="#f97316",
+                        borderwidth=1,
+                        borderpad=4,
+                        font=dict(size=11),
+                    )
+
+                fig_doe.update_layout(
                     title=dict(
-                        text=f"<b>OT-2 Deck Coordinate Layout ({schedule.rack_format} — Slot {schedule.ot2_deck_slot})</b><br><sup>Multi-Round Continuity</sup>",
+                        text=doe_title_text,
                         x=0.5,
                         xanchor="center",
+                        y=0.95,
+                        yanchor="top",
                         font=dict(size=14),
                     ),
-                    yaxis=dict(
-                        autorange="reversed",
-                        tickfont=dict(size=12),
-                        title=dict(text="Row", font=dict(size=13)),
-                        automargin=True,
+                    xaxis=dict(title=dict(standoff=10), range=[x_pad_low, x_pad_high], automargin=True),
+                    yaxis=dict(range=[y_pad_low, y_pad_high], automargin=True),
+                    legend=dict(
+                        orientation="h",
+                        yanchor="top",
+                        y=-0.25,
+                        xanchor="center",
+                        x=0.5,
+                        title_text="",
                     ),
-                    xaxis=dict(
-                        tickfont=dict(size=12),
-                        title=dict(text="Column", font=dict(size=13)),
-                        automargin=True,
-                    ),
-                    height=400 if len(grid_rows) == 4 else 540,
-                    margin=dict(l=45, r=25, t=65, b=40),
+                    margin=dict(l=55, r=25, t=68, b=95),
+                    height=465,
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
                 )
-                st.plotly_chart(fig_heatmap, use_container_width=True)
+                st.plotly_chart(
+                    fig_doe,
+                    width="stretch",
+                    alt=(
+                        f"2D electrolyte formulation space for {anchor.additive_name} in {target_elyte_clean} "
+                        f"showing {len(pts_df)} planned concentrations and reference anchor"
+                    ),
+                )
 
-                # Liquid Handling Automation Callouts & Viscosity Adaptation
-                st.markdown(f'<div class="section-title">{tr("sec_liquid_handling")}</div>', unsafe_allow_html=True)
-                c_rob1, c_rob2, c_rob3, c_rob4 = st.columns(4)
-                with c_rob1:
-                    st.metric("OT-2 Deck Slot", f"Slot {schedule.ot2_deck_slot}")
-                with c_rob2:
-                    st.metric("Aspiration Rate", f"{schedule.default_aspiration_rate_ul_s:.1f} µL/s")
-                with c_rob3:
-                    st.metric("Dispense Rate", f"{schedule.default_dispense_rate_ul_s:.1f} µL/s")
-                with c_rob4:
-                    is_visc = (schedule.default_aspiration_rate_ul_s < 40.0 or selected_target_salt in ("ZnCl2", "Zn(TFSI)2"))
-                    st.metric("Viscosity Throttle", "50% Slow Rate (25 µL/s)" if is_visc else "Standard (50 µL/s)")
+            with col_plan_table:
+                st.markdown(
+                    f'<div class="section-title">{escape_html(tr("sec_doe_formulation_table"))}</div>',
+                    unsafe_allow_html=True,
+                )
+                vial_by_sample = {v.sample_id: v.vial_id for v in schedule.vials if v.sample_id}
+                doe_records: List[Dict[str, Any]] = []
+                for idx_f, f in enumerate(plan.formulations):
+                    fallback_vial = schedule.vials[idx_f].vial_id if idx_f < len(schedule.vials) else "—"
+                    rec: Dict[str, Any] = {
+                        tr("col_sample_id"): f.sample_id,
+                        "Vial": vial_by_sample.get(f.sample_id, fallback_vial),
+                        f"{anchor.additive_name} (mM)": round(float(f.additive_conc_mM), 3),
+                        f"{format_chem_formula(anchor.target_electrolyte_salt)} (M)": round(float(f.salt_conc_M), 3),
+                        tr("col_point_type"): f.point_type.upper(),
+                    }
+                    if f.temperature_C is not None:
+                        rec[tr("col_temperature")] = f"{f.temperature_C:.1f} °C"
+                    doe_records.append(rec)
+                calc_table_height = max(145, min(250, 42 + len(doe_records) * 35))
+                st.dataframe(
+                    pd.DataFrame(doe_records),
+                    hide_index=True,
+                    width="stretch",
+                    height=calc_table_height,
+                    alt=(
+                        f"Planned electrolyte formulation matrix for {anchor.additive_name} in "
+                        f"{target_elyte_clean} with sample IDs, OT-2 vials, concentrations, and design point types"
+                    ),
+                )
 
-                if is_visc:
-                    st.info(tr("viscosity_throttle_info"))
+                cur_lang = st.session_state.get("app_language", "en")
 
-                if schedule.warnings:
-                    for w in schedule.warnings:
-                        st.warning(f"⚠️ {w}")
+                # 1. Anchor & Scaling Description (XSS escaped)
+                _ref_type_en = "assumed exploratory baseline" if is_baseline_unspecified else "literature baseline"
+                _ref_type_fr = "référence exploratoire supposée" if is_baseline_unspecified else "référence"
+                _ref_type_zh = "假设探索基准" if is_baseline_unspecified else "文献基准"
+                if anchor.scaling_factor != 1.0:
+                    if cur_lang == "fr":
+                        anchor_desc = (
+                            f"Centré à <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> dans {safe_target_elyte_html} "
+                            f"(obtenu par mise à l'échelle de {anchor.published_concentration:.1f} mM ({_ref_type_fr}) dans "
+                            f"{safe_parent_elyte_html} par un facteur <strong>{anchor.scaling_factor:.2f}×</strong> selon la "
+                            f"permittivité diélectrique, la viscosité et le nombre donneur)."
+                        )
+                    elif cur_lang == "zh":
+                        anchor_desc = (
+                            f"配方中心锚定于 {safe_target_elyte_html} 中的 <strong>{anchor.shifted_anchor_conc:.1f} mM</strong>"
+                            f"（基于介电常数、动力学粘度与给体数 DN 差异，由 {safe_parent_elyte_html} 中的{_ref_type_zh} "
+                            f"{anchor.published_concentration:.1f} mM 经 <strong>{anchor.scaling_factor:.2f}×</strong> 比例换算外推）。"
+                        )
+                    else:
+                        anchor_desc = (
+                            f"Centered at <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> in {safe_target_elyte_html} "
+                            f"(scaled from {_ref_type_en} {anchor.published_concentration:.1f} mM in {safe_parent_elyte_html} "
+                            f"by <strong>{anchor.scaling_factor:.2f}×</strong> based on dielectric constant, viscosity, and donor number ratios)."
+                        )
                 else:
-                    st.success(tr("pipetting_success"))
-            else:
-                with col_plan_table:
-                    with st.container(height=doe_container_height, border=False):
-                        st.markdown(f'<div class="section-title">{tr("sec_doe_formulation_table")}</div>', unsafe_allow_html=True)
-                        doe_records = []
-                        for f in plan.formulations:
-                            rec = {
-                                tr("col_sample_id"): f.sample_id,
-                                f"{anchor.additive_name} (mM)": f.additive_conc_mM,
-                                f"{format_chem_formula(anchor.target_electrolyte_salt)} (M)": f.salt_conc_M,
-                                tr("col_point_type"): f.point_type.upper(),
-                            }
-                            if f.temperature_C is not None:
-                                rec[tr("col_temperature")] = f"{f.temperature_C:.1f} °C"
-                            doe_records.append(rec)
-                        calc_table_height = max(135, min(210, 38 + len(doe_records) * 35))
-                        st.dataframe(pd.DataFrame(doe_records), hide_index=True, use_container_width=True, height=calc_table_height)
-
-                        cur_lang = st.session_state.get("app_language", "en")
-
-                        # 1. Anchor & Scaling Description
-                        _ref_type_en = "assumed exploratory baseline" if is_baseline_unspecified else "literature baseline"
-                        _ref_type_fr = "référence exploratoire supposée" if is_baseline_unspecified else "référence"
-                        _ref_type_zh = "假设探索基准" if is_baseline_unspecified else "文献基准"
-                        if anchor.scaling_factor != 1.0:
-                            if cur_lang == "fr":
-                                anchor_desc = f"Centré à <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> dans {target_elyte_clean} (obtenu par mise à l'échelle de {anchor.published_concentration:.1f} mM ({_ref_type_fr}) dans {parent_elyte_clean} par un facteur <strong>{anchor.scaling_factor:.2f}×</strong> selon la permittivité diélectrique, la viscosité et le nombre donneur)."
-                            elif cur_lang == "zh":
-                                anchor_desc = f"配方中心锚定于 {target_elyte_clean} 中的 <strong>{anchor.shifted_anchor_conc:.1f} mM</strong>（基于介电常数、动力学粘度与给体数 DN 差异，由 {parent_elyte_clean} 中的{_ref_type_zh} {anchor.published_concentration:.1f} mM 经 <strong>{anchor.scaling_factor:.2f}×</strong> 比例换算外推）。"
-                            else:
-                                anchor_desc = f"Centered at <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> in {target_elyte_clean} (scaled from {_ref_type_en} {anchor.published_concentration:.1f} mM in {parent_elyte_clean} by <strong>{anchor.scaling_factor:.2f}×</strong> based on dielectric constant, viscosity, and donor number ratios)."
-                        else:
-                            if cur_lang == "fr":
-                                anchor_desc = f"Centré à <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> dans {target_elyte_clean} (conforme à la {_ref_type_fr} {parent_elyte_clean} grâce aux énergies de solvatation équivalentes)."
-                            elif cur_lang == "zh":
-                                anchor_desc = f"配方中心锚定于 {target_elyte_clean} 中的 <strong>{anchor.shifted_anchor_conc:.1f} mM</strong>（与 {parent_elyte_clean} {_ref_type_zh}一致，两体系溶剂化热力学能量相当）。"
-                            else:
-                                anchor_desc = f"Centered at <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> in {target_elyte_clean} (matching {_ref_type_en} in {parent_elyte_clean} due to equivalent solvation energetics)."
-
-                        # 2. Solubility Protection Description
-                        ceil_val = anchor.solubility_ceiling_mM or 0.0
-                        ceil_str = format_solubility_conc(ceil_val)
-                        if cur_lang == "fr":
-                            solubility_desc = f"Plage de concentration en additif : [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
-                            if anchor.is_capped_by_solubility:
-                                solubility_desc += f", strictement bridée par le <strong>plafond de sécurité Delaney ESOL 80% ({ceil_str})</strong> afin d'éliminer la sursaturation locale, le relargage et la nucléation de dendrites."
-                            else:
-                                solubility_desc += f", restant sous le seuil théorique de saturation Delaney ESOL ({ceil_str}) pour garantir une parfaite dissolution."
-                        elif cur_lang == "zh":
-                            solubility_desc = f"添加剂浓度探索区间为 [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
-                            if anchor.is_capped_by_solubility:
-                                solubility_desc += f"，受 <strong>Delaney ESOL 80% 溶解度安全上限 ({ceil_str})</strong> 刚性约束，彻底防止高离子强度下的局部过饱和、盐析效应与析出诱发枝晶。"
-                            else:
-                                solubility_desc += f"，远低于 Delaney ESOL 水相饱和溶解度阈值 ({ceil_str})，确保完全分子级均相溶解。"
-                        else:
-                            solubility_desc = f"Additive concentrations range across [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
-                            if anchor.is_capped_by_solubility:
-                                solubility_desc += f", capped by the <strong>Delaney ESOL 80% safety cap ({ceil_str})</strong> to prevent localized supersaturation, salting-out, and precipitate-nucleated dendrites."
-                            else:
-                                solubility_desc += f", safely below the Delaney ESOL aqueous saturation threshold ({ceil_str}) to ensure complete molecular dissolution."
-
-                        # 3. Sampling Method Description
-                        sampling_desc = tr("doe_rationale_lhs_desc") if plan.method.lower() == "lhs" else tr("doe_rationale_ccd_desc")
-
-                        # 4. Salt Molarity Window Description
-                        salt_min = plan.target_salt_molarity_range[0] if plan.target_salt_molarity_range else 1.0
-                        salt_max = plan.target_salt_molarity_range[1] if plan.target_salt_molarity_range else 3.0
-                        salt_base = plan.target_salt_default_molarity
-                        if cur_lang == "fr":
-                            salt_desc = f"La molarité du sel varie entre [<strong>{salt_min:.1f} M</strong> et <strong>{salt_max:.1f} M</strong>] autour du niveau de référence ({salt_base:.1f} M) pour évaluer l'équilibre entre réduction de l'activité de l'eau libre et cinétique de désolvatation de l'additif."
-                        elif cur_lang == "zh":
-                            salt_desc = f"主盐摩尔浓度在基准 ({salt_base:.1f} M) 周围的 [<strong>{salt_min:.1f} M</strong>, <strong>{salt_max:.1f} M</strong>] 窗口内变化，旨在评估自由水分子活度抑制程度与添加剂脱溶剂化动力学之间的协同竞争关系。"
-                        else:
-                            salt_desc = f"Salt molarity spans [<strong>{salt_min:.1f} M</strong>, <strong>{salt_max:.1f} M</strong>] around baseline ({salt_base:.1f} M) to evaluate the interplay between free water activity suppression and additive desolvation kinetics."
-
-                        st.markdown(
-                            f"""
-                            <div style="margin-top: 8px; padding: 10px 13px; background: rgba(128, 128, 128, 0.05); border: 1px solid rgba(128, 128, 128, 0.18); border-radius: 8px; font-size: 0.84rem; line-height: 1.5; color: inherit;">
-                                <div style="font-weight: 700; font-size: 0.88rem; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;">
-                                    <span>💡 {tr("sec_doe_rationale_title")}</span>
-                                    <span class="badge-tag badge-blue" style="font-size: 0.70rem; font-weight: 600; text-transform: uppercase;">{plan.method.upper()} Design</span>
-                                </div>
-                                <div style="margin-bottom: 5px;">
-                                    <strong>🎯 {tr("doe_rationale_anchor_label")}:</strong> {anchor_desc}
-                                </div>
-                                <div style="margin-bottom: 5px;">
-                                    <strong>🛡️ {tr("doe_rationale_solubility_label")}:</strong> {solubility_desc}
-                                </div>
-                                <div style="margin-bottom: 5px;">
-                                    <strong>📊 {tr("doe_rationale_sampling_label")} ({plan.method.upper()}):</strong> {sampling_desc}
-                                </div>
-                                <div>
-                                    <strong>⚡ {tr("doe_rationale_salt_label")}:</strong> {salt_desc}
-                                </div>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
+                    if cur_lang == "fr":
+                        anchor_desc = (
+                            f"Centré à <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> dans {safe_target_elyte_html} "
+                            f"(conforme à la {_ref_type_fr} {safe_parent_elyte_html} grâce aux énergies de solvatation équivalentes)."
+                        )
+                    elif cur_lang == "zh":
+                        anchor_desc = (
+                            f"配方中心锚定于 {safe_target_elyte_html} 中的 <strong>{anchor.shifted_anchor_conc:.1f} mM</strong>"
+                            f"（与 {safe_parent_elyte_html} {_ref_type_zh}一致，两体系溶剂化热力学能量相当）。"
+                        )
+                    else:
+                        anchor_desc = (
+                            f"Centered at <strong>{anchor.shifted_anchor_conc:.1f} mM</strong> in {safe_target_elyte_html} "
+                            f"(matching {_ref_type_en} in {safe_parent_elyte_html} due to equivalent solvation energetics)."
                         )
 
-            # Download Buttons for Editable Formats (Excel, Word, Text) and Machine Data (JSON)
-            with st.expander(f"📥 {tr('sec_download_protocol_plan')}", expanded=False):
-                if is_demo:
+                # 2. Solubility Protection Description — explicit branch when solubility_ceiling_mM is None (A7-03)
+                if anchor.solubility_ceiling_mM is None:
+                    if cur_lang == "fr":
+                        solubility_desc = (
+                            f"Plage de concentration en additif : [<strong>{anchor.min_conc:.1f}</strong>, "
+                            f"<strong>{anchor.max_conc:.1f} mM</strong>] ; l'estimation de solubilité aqueuse Delaney ESOL "
+                            f"est <strong>N/A (hors domaine d'applicabilité ESOL — SMILES absent/invalide, sel inorganique ou polymère)</strong>. "
+                            f"Vérifiez la solubilité expérimentale avant distribution."
+                        )
+                    elif cur_lang == "zh":
+                        solubility_desc = (
+                            f"添加剂浓度探索区间为 [<strong>{anchor.min_conc:.1f}</strong>, "
+                            f"<strong>{anchor.max_conc:.1f} mM</strong>]；Delaney ESOL 水相溶解度预测为 "
+                            f"<strong>N/A（超出 ESOL 适用域，例如缺少/无效 SMILES、无机盐或高分子聚合物）</strong>，"
+                            f"高浓度配液前请进行实验溶解度核验。"
+                        )
+                    else:
+                        solubility_desc = (
+                            f"Additive concentrations range across [<strong>{anchor.min_conc:.1f}</strong>, "
+                            f"<strong>{anchor.max_conc:.1f} mM</strong>]; Delaney ESOL aqueous solubility estimation is "
+                            f"<strong>N/A (outside ESOL applicability domain — missing/invalid SMILES, inorganic salt, or polymer)</strong>. "
+                            f"Verify physical solubility experimentally prior to high-concentration dispensing."
+                        )
+                else:
+                    ceil_str = escape_html(format_solubility_conc(anchor.solubility_ceiling_mM))
+                    if cur_lang == "fr":
+                        solubility_desc = f"Plage de concentration en additif : [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
+                        if anchor.is_capped_by_solubility:
+                            solubility_desc += f", strictement bridée par le <strong>plafond de sécurité Delaney ESOL 80% ({ceil_str})</strong> afin d'éliminer la sursaturation locale, le relargage et la nucléation de dendrites."
+                        else:
+                            solubility_desc += f", restant sous le seuil théorique de saturation Delaney ESOL ({ceil_str}) pour garantir une parfaite dissolution."
+                    elif cur_lang == "zh":
+                        solubility_desc = f"添加剂浓度探索区间为 [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
+                        if anchor.is_capped_by_solubility:
+                            solubility_desc += f"，受 <strong>Delaney ESOL 80% 溶解度安全上限 ({ceil_str})</strong> 刚性约束，彻底防止高离子强度下的局部过饱和、盐析效应与析出诱发枝晶。"
+                        else:
+                            solubility_desc += f"，远低于 Delaney ESOL 水相饱和溶解度阈值 ({ceil_str})，确保完全分子级均相溶解。"
+                    else:
+                        solubility_desc = f"Additive concentrations range across [<strong>{anchor.min_conc:.1f}</strong>, <strong>{anchor.max_conc:.1f} mM</strong>]"
+                        if anchor.is_capped_by_solubility:
+                            solubility_desc += f", capped by the <strong>Delaney ESOL 80% safety cap ({ceil_str})</strong> to prevent localized supersaturation, salting-out, and precipitate-nucleated dendrites."
+                        else:
+                            solubility_desc += f", safely below the Delaney ESOL aqueous saturation threshold ({ceil_str}) to ensure complete molecular dissolution."
+
+                # 3. Sampling Method Description (supports LHS, CCD, Sobol, Bayesian)
+                _method_l = (plan.method or "lhs").strip().lower()
+                _sampling_key_map = {
+                    "lhs": "doe_rationale_lhs_desc",
+                    "ccd": "doe_rationale_ccd_desc",
+                    "sobol": "doe_rationale_sobol_desc",
+                    "bayesian": "doe_rationale_bayesian_desc",
+                }
+                sampling_desc = escape_html(tr(_sampling_key_map.get(_method_l, "doe_rationale_lhs_desc")))
+
+                # 4. Salt Molarity Window Description
+                salt_min = plan.target_salt_molarity_range[0] if plan.target_salt_molarity_range else 1.0
+                salt_max = plan.target_salt_molarity_range[1] if plan.target_salt_molarity_range else 3.0
+                salt_base = plan.target_salt_default_molarity
+                if cur_lang == "fr":
+                    salt_desc = f"La molarité du sel varie entre [<strong>{salt_min:.1f} M</strong> et <strong>{salt_max:.1f} M</strong>] autour du niveau de référence ({salt_base:.1f} M) pour évaluer l'équilibre entre réduction de l'activité de l'eau libre et cinétique de désolvatation de l'additif."
+                elif cur_lang == "zh":
+                    salt_desc = f"主盐摩尔浓度在基准 ({salt_base:.1f} M) 周围的 [<strong>{salt_min:.1f} M</strong>, <strong>{salt_max:.1f} M</strong>] 窗口内变化，旨在评估自由水分子活度抑制程度与添加剂脱溶剂化动力学之间的协同竞争关系。"
+                else:
+                    salt_desc = f"Salt molarity spans [<strong>{salt_min:.1f} M</strong>, <strong>{salt_max:.1f} M</strong>] around baseline ({salt_base:.1f} M) to evaluate the interplay between free water activity suppression and additive desolvation kinetics."
+
+                safe_method_badge = escape_html(plan.method.upper())
+                st.markdown(
+                    f"""
+                    <div style="margin-top: 8px; padding: 10px 13px; background: rgba(128, 128, 128, 0.05); border: 1px solid rgba(128, 128, 128, 0.18); border-radius: 8px; font-size: 0.84rem; line-height: 1.5; color: inherit;">
+                        <div style="font-weight: 700; font-size: 0.88rem; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;">
+                            <span>💡 {escape_html(tr("sec_doe_rationale_title"))}</span>
+                            <span class="badge-tag badge-blue" style="font-size: 0.70rem; font-weight: 600; text-transform: uppercase;">{safe_method_badge} Design</span>
+                        </div>
+                        <div style="margin-bottom: 5px;">
+                            <strong>🎯 {escape_html(tr("doe_rationale_anchor_label"))}:</strong> {anchor_desc}
+                        </div>
+                        <div style="margin-bottom: 5px;">
+                            <strong>🛡️ {escape_html(tr("doe_rationale_solubility_label"))}:</strong> {solubility_desc}
+                        </div>
+                        <div style="margin-bottom: 5px;">
+                            <strong>📊 {escape_html(tr("doe_rationale_sampling_label"))} ({safe_method_badge}):</strong> {sampling_desc}
+                        </div>
+                        <div>
+                            <strong>⚡ {escape_html(tr("doe_rationale_salt_label"))}:</strong> {salt_desc}
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            # Wet-Lab Campaign Ledger & "Suggest Next Batch (BO)" Studio (Custom Mode, @st.fragment)
+            if not is_demo:
+                _render_tab3_wetlab_bo_studio()
+
+            # Unified OT-2 Dispensing Schedule, Rack Heatmap & Hardware Warnings (BOTH Demo & Custom Mode!)
+            _render_tab3_ot2_dispensing_section(
+                plan=plan,
+                schedule=schedule,
+                anchor=anchor,
+                selected_target_salt=selected_target_salt,
+                campaign_res=campaign_res,
+                campaign_matches_plan=campaign_matches_plan,
+                bo_ledger=bo_ledger_active,
+                bo_round_schedules=bo_round_schedules_active,
+            )
+
+            # Lazy Download Center (persistent_expander + .open — OT-2 & DoE unlocked in BOTH Demo & Custom Mode!)
+            exp_downloads = persistent_expander(
+                f"📥 {tr('sec_download_protocol_plan')}",
+                state_key="step2_downloads_exp",
+                default_expanded=False,
+            )
+            if exp_downloads.open:
+                with exp_downloads:
                     c_dl1, c_dl2 = st.columns(2)
                     with c_dl1:
                         st.markdown(f"**{tr('sec_export_protocol')}**")
@@ -4742,7 +6443,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_dispensing_schedule_xlsx(schedule),
                             file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_dispensing_xlsx",
                             help="Formatted Microsoft Excel workbook with well coordinates, liquid volumes, and robotic pipetting parameters.",
                         )
@@ -4751,7 +6452,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_dispensing_schedule_docx(schedule),
                             file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.docx",
                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_dispensing_docx",
                             help="Formal Microsoft Word protocol document editable for standard laboratory operation.",
                         )
@@ -4760,7 +6461,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_dispensing_schedule_txt(schedule),
                             file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.txt",
                             mime="text/plain",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_dispensing_txt",
                             help="Human-readable plain text protocol format editable in Notepad, Microsoft Word, or any text editor.",
                         )
@@ -4769,7 +6470,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_dispensing_schedule_json(schedule),
                             file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.json",
                             mime="application/json",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_dispensing_json",
                             help="Standard JSON file for automated OT-2 robot execution.",
                         )
@@ -4780,7 +6481,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_doe_plan_xlsx(plan),
                             file_name="Electrolyte_Formulation_DoE_Plan.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_doe_xlsx",
                             help="Formatted Microsoft Excel workbook with formulation matrix and concentration parameters.",
                         )
@@ -4789,7 +6490,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_doe_plan_docx(plan),
                             file_name="Electrolyte_Formulation_DoE_Plan.docx",
                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_doe_docx",
                             help="Formal Microsoft Word experimental design document with Delaney ESOL limits and scaling rationale.",
                         )
@@ -4798,7 +6499,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_generate_doe_plan_txt(plan),
                             file_name="Electrolyte_Formulation_DoE_Plan.txt",
                             mime="text/plain",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_doe_txt",
                             help="Human-readable plain text formulation table editable in Notepad, Microsoft Word, or any text editor.",
                         )
@@ -4807,48 +6508,7 @@ if tab_step2 is not None and tab_step2.open:
                             data=cached_doe_plan_json(plan),
                             file_name="Electrolyte_Formulation_DoE_Plan.json",
                             mime="application/json",
-                            use_container_width=True,
-                            key="step2_btn_dl_doe_json",
-                            help="Standard JSON file for optimization algorithms and pipeline reproduction.",
-                        )
-                else:
-                    st.markdown(f"**{tr('sec_export_formulation')}**")
-                    c_dl_c1, c_dl_c2 = st.columns(2)
-                    with c_dl_c1:
-                        st.download_button(
-                            tr("btn_dl_doe_xlsx"),
-                            data=cached_generate_doe_plan_xlsx(plan),
-                            file_name="Electrolyte_Formulation_DoE_Plan.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
-                            key="step2_btn_dl_doe_xlsx",
-                            help="Formatted Microsoft Excel workbook with formulation matrix and concentration parameters.",
-                        )
-                        st.download_button(
-                            tr("btn_dl_doe_docx"),
-                            data=cached_generate_doe_plan_docx(plan),
-                            file_name="Electrolyte_Formulation_DoE_Plan.docx",
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            use_container_width=True,
-                            key="step2_btn_dl_doe_docx",
-                            help="Formal Microsoft Word experimental design document with Delaney ESOL limits and scaling rationale.",
-                        )
-                    with c_dl_c2:
-                        st.download_button(
-                            tr("btn_dl_doe_txt"),
-                            data=cached_generate_doe_plan_txt(plan),
-                            file_name="Electrolyte_Formulation_DoE_Plan.txt",
-                            mime="text/plain",
-                            use_container_width=True,
-                            key="step2_btn_dl_doe_txt",
-                            help="Human-readable plain text formulation table editable in Notepad, Microsoft Word, or any text editor.",
-                        )
-                        st.download_button(
-                            tr("btn_dl_doe"),
-                            data=cached_doe_plan_json(plan),
-                            file_name="Electrolyte_Formulation_DoE_Plan.json",
-                            mime="application/json",
-                            use_container_width=True,
+                            width="stretch",
                             key="step2_btn_dl_doe_json",
                             help="Standard JSON file for optimization algorithms and pipeline reproduction.",
                         )
