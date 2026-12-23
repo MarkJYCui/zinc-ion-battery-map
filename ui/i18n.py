@@ -75,24 +75,87 @@ def format_fg_label(fg_key: str, lang: str = "en") -> str:
     return FG_DISPLAY_MAP.get(fg_key, fg_key.replace("_", " ").title())
 
 
+_PROVENANCE_SPEC = {
+    "uploaded": ("provenance_uploaded", "badge-teal", "📤"),
+    "batch_pdf": ("provenance_batch_pdf", "badge-amber", "📑"),
+    "online_mined": ("provenance_online_mined", "badge-purple", "🌐"),
+    "curated": ("provenance_curated", "badge-blue", "📚"),
+}
+
+_EXPLICIT_PROVENANCE_ALIASES = {
+    "uploaded": "uploaded",
+    "upload": "uploaded",
+    "user_uploaded": "uploaded",
+    "user_upload": "uploaded",
+    "file_upload": "uploaded",
+    "batch_pdf": "batch_pdf",
+    "pdf": "batch_pdf",
+    "pdf_upload": "batch_pdf",
+    "batch_pdf_ingestion": "batch_pdf",
+    "online_mined": "online_mined",
+    "online": "online_mined",
+    "openalex": "online_mined",
+    "semantic_scholar": "online_mined",
+    "europe_pmc": "online_mined",
+    "literature_mined": "online_mined",
+    "literature_online": "online_mined",
+    "verified_oa_sample": "online_mined",
+    "curated": "curated",
+    "curated_library": "curated",
+    "curated_pool": "curated",
+    "pubchem_analogue": "curated",
+    "similarity": "curated",
+}
+
+
 def get_candidate_provenance(cand: Any, lang: str = "en") -> Tuple[str, str, str, str]:
     """
-    Determine candidate provenance origin:
-    - User Uploaded ('upload')
+    Determine candidate provenance origin, preferring an explicit provenance field
+    (`provenance` / `data_origin`) over tightened fallback heuristics:
+    - User Uploaded ('uploaded')
     - Batch Ingested PDF ('batch_pdf')
     - Online Mined Paper ('online_mined')
     - Curated Library ('curated')
     Returns: (provenance_key, badge_label, badge_class, icon)
     """
-    metric = (getattr(cand, "similarity_metric", "") or "").lower()
-    rat = (getattr(cand, "rationale", "") or "").lower()
+    def _build(key: str) -> Tuple[str, str, str, str]:
+        loc_key, badge_cls, icon = _PROVENANCE_SPEC[key]
+        return key, get_text(loc_key, lang=lang), badge_cls, icon
 
-    if "user uploaded" in metric or "upload" in metric or "user uploaded" in rat or "uploaded additive" in rat:
-        return "uploaded", get_text("provenance_uploaded", lang=lang), "badge-teal", "📤"
-    elif "batch" in metric or "batch literature pdf" in rat or "batch pdf" in rat or "batch pdf ingestion" in metric:
-        return "batch_pdf", get_text("provenance_batch_pdf", lang=lang), "badge-amber", "📑"
-    elif "literature paper" in rat or "direct literature extraction" in metric or "online" in metric:
-        return "online_mined", get_text("provenance_online_mined", lang=lang), "badge-purple", "🌐"
+    # 1. Prefer explicit provenance / data_origin attribute or dict field
+    raw_explicit = None
+    if isinstance(cand, dict):
+        raw_explicit = cand.get("provenance") or cand.get("data_origin")
     else:
-        return "curated", get_text("provenance_curated", lang=lang), "badge-blue", "📚"
+        raw_explicit = getattr(cand, "provenance", None) or getattr(cand, "data_origin", None)
+
+    if raw_explicit:
+        norm = str(raw_explicit).strip().lower().replace("-", "_").replace(" ", "_")
+        if norm in _EXPLICIT_PROVENANCE_ALIASES:
+            return _build(_EXPLICIT_PROVENANCE_ALIASES[norm])
+
+    # 2. Tightened fallback heuristics (check specific batch-PDF tags before generic upload)
+    metric = (
+        (cand.get("similarity_metric", "") if isinstance(cand, dict) else getattr(cand, "similarity_metric", ""))
+        or ""
+    ).lower()
+    rat = (
+        (cand.get("rationale", "") if isinstance(cand, dict) else getattr(cand, "rationale", ""))
+        or ""
+    ).lower()
+
+    if "batch pdf" in metric or "batch literature pdf" in rat or "batch pdf" in rat:
+        return _build("batch_pdf")
+    if "user uploaded" in metric or "file upload" in metric or "user uploaded additive" in rat or "uploaded additive" in rat:
+        return _build("uploaded")
+    if (
+        "direct literature extraction" in metric
+        or "online literature" in metric
+        or "semantic scholar" in metric
+        or "openalex" in metric
+        or "extracted from literature paper" in rat
+        or "literature paper:" in rat
+    ):
+        return _build("online_mined")
+    return _build("curated")
 

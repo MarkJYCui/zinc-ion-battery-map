@@ -3,6 +3,15 @@ UI Package for the ZIB Materials Acceleration Platform (MAP) Streamlit Dashboard
 """
 
 from ui.styles import CUSTOM_CSS, inject_global_styles
+from ui.helpers import (
+    DEFAULT_DOE_SAMPLES,
+    RACK_DEFAULT_VOLUME_UL,
+    RACK_MAX_WELLS,
+    escape_html,
+    validate_doi,
+    build_safe_doi_url,
+    persistent_expander,
+)
 from ui.i18n import (
     tr,
     format_failure_mode,
@@ -32,6 +41,13 @@ from ui.components import (
 __all__ = [
     "CUSTOM_CSS",
     "inject_global_styles",
+    "DEFAULT_DOE_SAMPLES",
+    "RACK_DEFAULT_VOLUME_UL",
+    "RACK_MAX_WELLS",
+    "escape_html",
+    "validate_doi",
+    "build_safe_doi_url",
+    "persistent_expander",
     "tr",
     "format_failure_mode",
     "SALT_DISPLAY_MAPS",

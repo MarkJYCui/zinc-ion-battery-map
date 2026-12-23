@@ -1,0 +1,55 @@
+# Autonomous ZIB Materials Acceleration Platform (MAP)
+# Streamlit 1.68 Dual Light / Dark Theme Configuration
+# Native theme tokens replace legacy JS polling and blanket CSS overrides.
+
+[theme]
+base = "light"
+font = "sans-serif"
+codeFont = "monospace"
+baseRadius = "8px"
+buttonRadius = "8px"
+showSidebarBorder = true
+paddingTop = "1.5rem"
+paddingBottom = "2rem"
+
+[theme.light]
+primaryColor = "#007A6E"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F8"
+textColor = "#111827"
+borderColor = "#D0D7DE"
+linkColor = "#0369A1"
+codeBackgroundColor = "#F1F5F9"
+codeTextColor = "#0F172A"
+chartCategoricalColors = ["#007A6E", "#0369A1", "#D97706", "#7C3AED", "#DC2626", "#059669", "#475569"]
+
+[theme.light.sidebar]
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#EEF2F6"
+textColor = "#111827"
+borderColor = "#D0D7DE"
+primaryColor = "#007A6E"
+linkColor = "#0369A1"
+codeBackgroundColor = "#E2E8F0"
+codeTextColor = "#0F172A"
+
+[theme.dark]
+primaryColor = "#0F766E"
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#161B22"
+textColor = "#F3F4F6"
+borderColor = "#30363D"
+linkColor = "#38BDF8"
+codeBackgroundColor = "#1F2937"
+codeTextColor = "#F8FAFC"
+chartCategoricalColors = ["#2DD4BF", "#38BDF8", "#FBBF24", "#A78BFA", "#F87171", "#34D399", "#94A3B8"]
+
+[theme.dark.sidebar]
+backgroundColor = "#11161F"
+secondaryBackgroundColor = "#1B222E"
+textColor = "#F3F4F6"
+borderColor = "#30363D"
+primaryColor = "#0F766E"
+linkColor = "#38BDF8"
+codeBackgroundColor = "#1F2937"
+codeTextColor = "#F8FAFC"

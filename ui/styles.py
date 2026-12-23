@@ -50,9 +50,9 @@ CUSTOM_CSS = """
         opacity: 1 !important;
     }
 
-    /* Light Mode High-Contrast Enforcement: eliminate grey text */
-    [data-theme="light"] p,
-    [data-theme="light"] span:not(.badge-tag):not([style*="color"]),
+    /* Light Mode High-Contrast Enforcement: eliminate grey text while preserving primary buttons & semantic badges/banners */
+    [data-theme="light"] p:not(button[kind="primary"] p):not(button[data-testid="stBaseButton-primary"] p):not(.badge-tag):not([style*="color"]),
+    [data-theme="light"] span:not(.badge-tag):not(.banner-metric):not(.hero-stat-val-teal):not(.hero-stat-val-blue):not(.hero-stat-val-green):not(.hero-stat-val-amber):not([style*="color"]):not(button[kind="primary"] span):not(button[data-testid="stBaseButton-primary"] span),
     [data-theme="light"] label,
     [data-theme="light"] li,
     [data-theme="light"] small,
@@ -64,8 +64,8 @@ CUSTOM_CSS = """
     [data-theme="light"] [data-testid="stMetricValue"] *,
     [data-theme="light"] label[data-testid="stWidgetLabel"],
     [data-theme="light"] label[data-testid="stWidgetLabel"] *,
-    [data-theme="light"] [data-testid="stMarkdownContainer"] p,
-    [data-theme="light"] [data-testid="stMarkdownContainer"] span:not(.badge-tag):not([style*="color"]),
+    [data-theme="light"] :not(button[kind="primary"]):not(button[data-testid="stBaseButton-primary"]):not([data-testid="stAlert"]) > [data-testid="stMarkdownContainer"] p:not(.badge-tag):not([style*="color"]),
+    [data-theme="light"] :not(button[kind="primary"]):not(button[data-testid="stBaseButton-primary"]):not([data-testid="stAlert"]) > [data-testid="stMarkdownContainer"] span:not(.badge-tag):not(.banner-metric):not([style*="color"]),
     [data-theme="light"] [data-testid="stExpander"] summary,
     [data-theme="light"] [data-testid="stExpander"] summary *,
     [data-theme="light"] [data-testid="stFileUploaderDropzoneInstructions"] *,
@@ -108,10 +108,10 @@ CUSTOM_CSS = """
     }
 
     @media (prefers-color-scheme: light) {
-        [data-theme="light"].stApp p,
-        [data-theme="light"] .stApp p,
-        [data-theme="light"].stApp span:not(.badge-tag):not([style*="color"]),
-        [data-theme="light"] .stApp span:not(.badge-tag):not([style*="color"]),
+        [data-theme="light"].stApp p:not(button[kind="primary"] p):not(button[data-testid="stBaseButton-primary"] p):not(.badge-tag):not([style*="color"]),
+        [data-theme="light"] .stApp p:not(button[kind="primary"] p):not(button[data-testid="stBaseButton-primary"] p):not(.badge-tag):not([style*="color"]),
+        [data-theme="light"].stApp span:not(.badge-tag):not(.banner-metric):not([style*="color"]):not(button[kind="primary"] span):not(button[data-testid="stBaseButton-primary"] span),
+        [data-theme="light"] .stApp span:not(.badge-tag):not(.banner-metric):not([style*="color"]):not(button[kind="primary"] span):not(button[data-testid="stBaseButton-primary"] span),
         [data-theme="light"].stApp label,
         [data-theme="light"] .stApp label,
         [data-theme="light"].stApp li,
@@ -126,8 +126,8 @@ CUSTOM_CSS = """
         [data-theme="light"] .stApp [data-testid="stMetricValue"] *,
         [data-theme="light"] .stApp label[data-testid="stWidgetLabel"],
         [data-theme="light"] .stApp label[data-testid="stWidgetLabel"] *,
-        [data-theme="light"] .stApp [data-testid="stMarkdownContainer"] p,
-        [data-theme="light"] .stApp [data-testid="stMarkdownContainer"] span:not(.badge-tag):not([style*="color"]),
+        [data-theme="light"] .stApp :not(button[kind="primary"]):not(button[data-testid="stBaseButton-primary"]):not([data-testid="stAlert"]) > [data-testid="stMarkdownContainer"] p:not(.badge-tag):not([style*="color"]),
+        [data-theme="light"] .stApp :not(button[kind="primary"]):not(button[data-testid="stBaseButton-primary"]):not([data-testid="stAlert"]) > [data-testid="stMarkdownContainer"] span:not(.badge-tag):not(.banner-metric):not([style*="color"]),
         [data-theme="light"] .stApp [data-testid="stExpander"] summary,
         [data-theme="light"] .stApp [data-testid="stExpander"] summary *,
         [data-theme="light"] .stApp [data-testid="stFileUploaderDropzoneInstructions"] *,
@@ -153,6 +153,23 @@ CUSTOM_CSS = """
             color: #000000 !important;
             opacity: 1 !important;
         }
+    }
+
+    /* Preserve crisp white label text on primary buttons across Light & Dark themes */
+    .stApp button[kind="primary"],
+    .stApp button[kind="primary"] [data-testid="stMarkdownContainer"] p,
+    .stApp button[kind="primary"] *,
+    .stApp button[data-testid="stBaseButton-primary"],
+    .stApp button[data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"] p,
+    .stApp button[data-testid="stBaseButton-primary"] *,
+    [data-theme="light"] button[kind="primary"],
+    [data-theme="light"] button[kind="primary"] [data-testid="stMarkdownContainer"] p,
+    [data-theme="light"] button[kind="primary"] *,
+    [data-theme="light"] button[data-testid="stBaseButton-primary"],
+    [data-theme="light"] button[data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"] p,
+    [data-theme="light"] button[data-testid="stBaseButton-primary"] * {
+        color: #ffffff !important;
+        opacity: 1 !important;
     }
 
     /* Dark Mode High-Contrast Enforcement: ensure crisp white text on macOS & desktop */
@@ -649,22 +666,6 @@ CUSTOM_CSS = """
         color: inherit !important;
     }
 
-    /* Hidden reactive tab-sync trigger buttons for Step 2 Two-Tier Card Deck */
-    .st-key-btn_sync_tier1_active_tab,
-    .st-key-btn_sync_tier2_active_tab,
-    div[data-testid="stElementContainer"]:has(.st-key-btn_sync_tier1_active_tab),
-    div[data-testid="stElementContainer"]:has(.st-key-btn_sync_tier2_active_tab) {
-        position: absolute !important;
-        width: 0 !important;
-        height: 0 !important;
-        min-height: 0 !important;
-        overflow: hidden !important;
-        opacity: 0 !important;
-        pointer-events: none !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        border: none !important;
-    }
     .tech-icon-grid {
         display: grid;
         grid-template-columns: repeat(2, 1fr);
@@ -877,12 +878,8 @@ CUSTOM_CSS = """
         margin-top: 0 !important;
     }
 
-    /* Step 3: Benchmark & template dataset action alignment */
-    .st-key-btn_load_benchmark_step3 button,
-    .st-key-btn_load_sample_step3_demo button,
-    .st-key-step3_btn_dl_mpt_template button,
-    .st-key-step3_btn_dl_landt_csv_template button,
-    .st-key-step3_btn_dl_arbin_xlsx_template button {
+    /* Step 3: Benchmark action alignment */
+    .st-key-btn_load_benchmark_step3 button {
         height: 42px !important;
         min-height: 42px !important;
     }
@@ -1062,162 +1059,5 @@ CUSTOM_CSS = """
 def inject_global_styles() -> None:
     """Inject global CSS styles into the active Streamlit page."""
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    st.components.v1.html(
-        """
-        <script>
-        (function() {
-            try {
-                const parentDoc = window.parent.document;
-                const parentWin = window.parent;
-                let probeCanvasCtx = null;
-
-                function parseColorToRgb(cssColor) {
-                    if (!cssColor) return null;
-                    const s = String(cssColor).trim().toLowerCase();
-                    if (!s || s === 'transparent' || s === 'rgba(0, 0, 0, 0)' || s === 'rgba(0,0,0,0)') {
-                        return null;
-                    }
-                    // Standard rgb(...) / rgba(...)
-                    const rgbaMatch = s.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/);
-                    if (rgbaMatch) {
-                        const a = rgbaMatch[4] !== undefined ? parseFloat(rgbaMatch[4]) : 1.0;
-                        if (a === 0) return null;
-                        return [
-                            Math.round(parseFloat(rgbaMatch[1])),
-                            Math.round(parseFloat(rgbaMatch[2])),
-                            Math.round(parseFloat(rgbaMatch[3]))
-                        ];
-                    }
-                    // macOS Safari / Chrome Wide-Gamut CSS Color 4: color(srgb r g b [/ a]) or color(display-p3 r g b [/ a])
-                    const colorFnMatch = s.match(/color\\(\\s*[a-z0-9-]+\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\s*\\)/);
-                    if (colorFnMatch) {
-                        const a = colorFnMatch[4] !== undefined ? parseFloat(colorFnMatch[4]) : 1.0;
-                        if (a === 0) return null;
-                        return [
-                            Math.round(parseFloat(colorFnMatch[1]) * 255),
-                            Math.round(parseFloat(colorFnMatch[2]) * 255),
-                            Math.round(parseFloat(colorFnMatch[3]) * 255)
-                        ];
-                    }
-                    // Fallback: normalize any CSS color format via 1x1 canvas
-                    try {
-                        if (!probeCanvasCtx) {
-                            const c = parentDoc.createElement('canvas');
-                            c.width = 1;
-                            c.height = 1;
-                            probeCanvasCtx = c.getContext('2d', { willReadFrequently: true });
-                        }
-                        if (probeCanvasCtx) {
-                            probeCanvasCtx.clearRect(0, 0, 1, 1);
-                            probeCanvasCtx.fillStyle = s;
-                            probeCanvasCtx.fillRect(0, 0, 1, 1);
-                            const d = probeCanvasCtx.getImageData(0, 0, 1, 1).data;
-                            if (d[3] === 0) return null;
-                            return [d[0], d[1], d[2]];
-                        }
-                    } catch (err) {}
-                    return null;
-                }
-
-                function computeLuminance(rgb) {
-                    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-                }
-
-                function syncThemeAttribute() {
-                    const appEl = parentDoc.querySelector('.stApp');
-                    if (!appEl) return;
-                    const candidates = [
-                        appEl,
-                        parentDoc.querySelector('[data-testid="stAppViewContainer"]'),
-                        parentDoc.querySelector('[data-testid="stHeader"]'),
-                        parentDoc.querySelector('[data-testid="stSidebar"]'),
-                        parentDoc.body,
-                        parentDoc.documentElement
-                    ];
-                    let isDark = null;
-                    for (let i = 0; i < candidates.length; i++) {
-                        const el = candidates[i];
-                        if (!el) continue;
-                        const bg = parentWin.getComputedStyle(el).backgroundColor || '';
-                        const rgb = parseColorToRgb(bg);
-                        if (rgb) {
-                            isDark = computeLuminance(rgb) < 128;
-                            break;
-                        }
-                    }
-                    if (isDark === null) {
-                        const txtRgb = parseColorToRgb(parentWin.getComputedStyle(appEl).color || '');
-                        if (txtRgb) {
-                            isDark = computeLuminance(txtRgb) > 160;
-                        } else if (parentWin.matchMedia) {
-                            isDark = parentWin.matchMedia('(prefers-color-scheme: dark)').matches;
-                        } else {
-                            isDark = false;
-                        }
-                    }
-                    const themeVal = isDark ? 'dark' : 'light';
-                    const targets = [
-                        appEl,
-                        parentDoc.documentElement,
-                        parentDoc.body,
-                        parentDoc.querySelector('[data-testid="stAppViewContainer"]')
-                    ];
-                    for (let j = 0; j < targets.length; j++) {
-                        const t = targets[j];
-                        if (t && t.getAttribute('data-theme') !== themeVal) {
-                            t.setAttribute('data-theme', themeVal);
-                        }
-                    }
-                }
-
-                function refreshVisiblePlotlyCharts() {
-                    try {
-                        const plots = parentDoc.querySelectorAll('.js-plotly-plot');
-                        for (let i = 0; i < plots.length; i++) {
-                            const gd = plots[i];
-                            if (gd && gd.offsetWidth > 50 && parentWin.Plotly) {
-                                try {
-                                    parentWin.Plotly.Plots.resize(gd);
-                                    parentWin.Plotly.relayout(gd, { autosize: true });
-                                } catch (err) {}
-                            }
-                        }
-                    } catch (e) {}
-                }
-
-                syncThemeAttribute();
-                const appEl = parentDoc.querySelector('.stApp');
-                if (appEl && !parentWin.__mapThemeObserverAttached) {
-                    parentWin.__mapThemeObserverAttached = true;
-                    const obs = new MutationObserver(syncThemeAttribute);
-                    obs.observe(appEl, { attributes: true, attributeFilter: ['class', 'style'] });
-                    obs.observe(parentDoc.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
-                    if (parentDoc.body) {
-                        obs.observe(parentDoc.body, { attributes: true, attributeFilter: ['class', 'style'] });
-                    }
-                    parentWin.setInterval(syncThemeAttribute, 400);
-                    parentDoc.addEventListener('click', function(ev) {
-                        const tabBtn = ev.target && ev.target.closest ? ev.target.closest('button[role="tab"], button[data-baseweb="tab"]') : null;
-                        if (tabBtn) {
-                            try {
-                                const openPopoverBtns = parentDoc.querySelectorAll('[data-testid="stPopoverButton"][aria-expanded="true"], [data-testid="stPopover"] button[aria-expanded="true"]');
-                                openPopoverBtns.forEach(function(btn) {
-                                    if (btn !== tabBtn) {
-                                        btn.click();
-                                    }
-                                });
-                            } catch (popErr) {}
-                            setTimeout(refreshVisiblePlotlyCharts, 60);
-                            setTimeout(refreshVisiblePlotlyCharts, 220);
-                        }
-                    }, true);
-                }
-            } catch(e) {}
-        })();
-        </script>
-        """,
-        height=0,
-        width=0,
-    )
 
 

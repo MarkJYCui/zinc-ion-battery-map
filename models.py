@@ -423,6 +423,10 @@ class CandidateMolecule(BaseModel):
         default=None,
         description="Physical hypothesis regarding interfacial adsorption and solubility",
     )
+    provenance: Optional[str] = Field(
+        default=None,
+        description="Explicit candidate provenance ('uploaded', 'batch_pdf', 'online_mined', 'curated')",
+    )
 
 
 class ExtractionResult(BaseModel):
