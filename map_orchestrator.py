@@ -2252,6 +2252,8 @@ class MAPOrchestrator:
                 "acquisition_function": bo_diag.acquisition_function,
                 "is_cold_start": bo_diag.is_cold_start,
                 "solve_time_ms": bo_diag.solve_time_ms,
+                "gp_lengthscales": dict(bo_diag.gp_lengthscales),
+                "best_viable_score": bo_diag.best_viable_score,
                 "pareto_hypervolume": bo_diag.pareto_hypervolume,
                 "progress_fraction": (next_round + 0.35) / eff_total_rounds,
                 "message": (

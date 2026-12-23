@@ -11,8 +11,11 @@ Core Technologies: RDKit, SciPy / scikit-learn BO, Opentrons OT-2, Plotly, Strea
 import os
 import sys
 import re
+import io
+import math
 import json
 import time
+import hashlib
 import logging
 import tempfile
 from pathlib import Path
@@ -71,20 +74,26 @@ from optimization.concentration_anchor import (
     ConcentrationAnchorEngine,
     CANONICAL_ELECTROLYTE_PROFILES,
     ELECTROLYTE_SCALING_RULES,
+    resolve_concentration_to_mM,
 )
 from optimization.doe_engine import DoEEngine
+from optimization.bo_engine import (
+    BayesianOptimizationEngine,
+    infer_objectives_from_observations,
+)
 from optimization.dispenser import RoboticDispenserEngine
 from discovery.similarity import (
     CURATED_ZIB_ADDITIVES,
     RDKitSimilarityEngine,
     SUPPORTED_SALTS,
     calculate_delaney_esol,
+    compute_mol_descriptors,
     is_esol_applicable,
     detect_functional_groups,
     assess_electrolyte_compatibility,
     generate_chemoinformatic_rationale,
 )
-from discovery.search import SemanticScholarClient, clean_scientific_text, OFFLINE_SAMPLE_PAPERS
+from discovery.search import SemanticScholarClient, clean_scientific_text
 from discovery.extractor import PaperExtractor
 from discovery.literature_engine import LiteratureDiscoveryEngine
 from discovery.additive_importer import (
@@ -96,7 +105,11 @@ from discovery.additive_importer import (
 from discovery.pubchem_client import is_valid_smiles, canonicalize_smiles
 from analysis.analyzer_cli import run_analysis
 from analysis.processing.math_engine import MathEngine
-from analysis.visualization.plot_engine import ElectrochemicalPlotEngine
+from analysis.visualization import (
+    ElectrochemicalPlotEngine,
+    create_bo_surface_figure,
+    create_bo_convergence_figure,
+)
 from analysis.parsers.template_generators import (
     generate_template_biologic_mpt,
     generate_template_landt_csv,
@@ -559,6 +572,564 @@ def _on_sidebar_parent_electrolyte_change() -> None:
     )
 
 
+# -----------------------------------------------------------------------------
+# Shared Tab 1 / Tab 2 Helpers: Formatting, Hashing, Gemini Settings, BO Studio
+# -----------------------------------------------------------------------------
+_SAMPLE_EXTRACTION_JSON_PATH = Path(__file__).resolve().parent / "samples" / "test_extraction.json"
+_SAMPLE_PDF_PATH = Path(__file__).resolve().parent / "samples" / "sample_zib_paper.pdf"
+_DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def _fmt_metric(val: Any, fmt: str = ".1f", suffix: str = "") -> str:
+    """Safely format an optional finite numeric metric, returning 'N/A' for None/NaN/inf."""
+    if val is None or isinstance(val, bool):
+        return "N/A"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "N/A"
+    if not math.isfinite(num):
+        return "N/A"
+    return f"{num:{fmt}}{suffix}"
+
+
+def _format_lengthscales(ls_map: Optional[Dict[str, List[float]]]) -> str:
+    """Format GP ARD lengthscale dictionary concisely for status logs & KPI cards."""
+    if not ls_map:
+        return "Cold-start (Sobol)"
+    parts: List[str] = []
+    short_names = {
+        "active_lifespan_hours": "Lifespan",
+        "mean_overpotential_mv": "Overpot",
+        "average_ce_percent": "CE",
+        "mean_nucleation_overpotential_mv": "Nuc η",
+        "capacity_retention_percent": "Retention",
+        "average_energy_efficiency_percent": "EE",
+    }
+    for obj_key, vals in ls_map.items():
+        if not vals:
+            continue
+        lbl = short_names.get(obj_key, obj_key.replace("_", " ").title())
+        vec_str = ", ".join(
+            f"{float(v):.2f}" for v in vals if v is not None and math.isfinite(float(v))
+        )
+        if vec_str:
+            parts.append(f"{lbl} [{vec_str}]")
+    return " | ".join(parts) if parts else "Cold-start (Sobol)"
+
+
+def _hash_mined_records(records: List[Dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 signature of mined literature or batch PDF records."""
+    h = hashlib.sha256()
+    for rec in records or []:
+        paper = rec.get("paper")
+        p_id = (
+            getattr(paper, "paper_id", None)
+            or (paper.get("paper_id") if isinstance(paper, dict) else None)
+            or ""
+        )
+        p_doi = (
+            getattr(paper, "doi", None)
+            or (paper.get("doi") if isinstance(paper, dict) else None)
+            or ""
+        )
+        p_title = (
+            getattr(paper, "title", None)
+            or (paper.get("title") if isinstance(paper, dict) else None)
+            or ""
+        )
+        fname = rec.get("filename") or ""
+        rec_adds = rec.get("additives") or ([rec["additive"]] if rec.get("additive") is not None else [])
+        add_sigs = []
+        for a in rec_adds:
+            if a is None:
+                continue
+            oc = getattr(a, "optimal_concentration", None)
+            bc = getattr(a, "battery_context", None)
+            add_sigs.append(
+                (
+                    getattr(a, "name", "") or "",
+                    getattr(a, "smiles", "") or "",
+                    getattr(oc, "value", None) if oc else None,
+                    getattr(oc, "unit", None) if oc else None,
+                    getattr(bc, "baseline_electrolyte", None) if bc else None,
+                    getattr(a, "extraction_method", None),
+                )
+            )
+        sugg = rec.get("suggested_analogue")
+        sugg_sig = getattr(sugg, "name", "") if sugg is not None else ""
+        h.update(
+            json.dumps(
+                [str(p_id), str(p_doi), str(p_title), str(fname), add_sigs, str(sugg_sig)],
+                default=str,
+            ).encode("utf-8")
+        )
+    return h.hexdigest()
+
+
+def _get_active_gemini_api_key() -> Optional[str]:
+    """Return the active Gemini API key, honoring explicit session-level Clear Key."""
+    user_key = (st.session_state.get("gemini_api_key") or "").strip()
+    if user_key:
+        return user_key
+    if st.session_state.get("gemini_key_cleared", False):
+        return None
+    env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    return env_key or None
+
+
+def _get_gemini_model_options_map() -> Dict[str, str]:
+    """Return localized display label -> verified Gemini API endpoint model ID map (A3-04)."""
+    return {
+        tr("gemini_model_35_flash_lite"): "gemini-3.5-flash-lite",
+        tr("gemini_model_31_flash_lite"): "gemini-3.1-flash-lite",
+        tr("gemini_model_38_flash"): "gemini-3.8-flash",
+        tr("gemini_model_31_pro"): "gemini-3.1-pro-preview",
+        tr("gemini_model_4_argon"): "gemini-4-argon",
+        tr("gemini_model_custom_option"): "custom",
+    }
+
+
+def _on_gemini_model_select_change(sel_key: str, custom_key: str) -> None:
+    """Sync canonical gemini_selected_model when the model preset dropdown changes."""
+    options_map = _get_gemini_model_options_map()
+    chosen_lbl = st.session_state.get(sel_key)
+    chosen_id = options_map.get(chosen_lbl, _DEFAULT_GEMINI_MODEL)
+    if chosen_id == "custom":
+        cust_val = (st.session_state.get(custom_key) or "").strip()
+        if cust_val:
+            st.session_state["gemini_selected_model"] = cust_val
+        st.session_state["_gemini_custom_mode_active"] = True
+    else:
+        st.session_state["gemini_selected_model"] = chosen_id
+        st.session_state["_gemini_custom_mode_active"] = False
+
+
+def _on_gemini_custom_model_change(custom_key: str) -> None:
+    """Sync canonical gemini_selected_model when the custom Gemini model ID text input changes."""
+    cust_val = (st.session_state.get(custom_key) or "").strip()
+    if cust_val:
+        st.session_state["gemini_selected_model"] = cust_val
+        st.session_state["_gemini_custom_mode_active"] = True
+
+
+def _render_gemini_settings_popover(scope: str) -> None:
+    """
+    Shared Gemini API key & model settings popover for Tab 2 Online Search and Batch PDF
+    (eliminates 85-line duplication, escapes HTML, validates key format before saving,
+    and respects Clear Key vs GEMINI_API_KEY environment fallback).
+    """
+    ss = st.session_state
+    active_key = _get_active_gemini_api_key()
+    has_gemini = bool(active_key)
+
+    # Normalize legacy bare 'gemini-3.1-pro' -> verified endpoint 'gemini-3.1-pro-preview'
+    if ss.get("gemini_selected_model") == "gemini-3.1-pro":
+        ss["gemini_selected_model"] = "gemini-3.1-pro-preview"
+
+    options_map = _get_gemini_model_options_map()
+    id_to_label = {v: k for k, v in options_map.items()}
+    display_options = list(options_map.keys())
+    cur_model = str(ss.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+
+    gemini_key_ver = int(ss.get("gemini_key_version", 0))
+    gemini_pop_ver = int(ss.get("gemini_popover_version", 0))
+
+    popover_label = (
+        f"🔑 {tr('gemini_api_key_label')} (✅ {tr('gemini_badge_active')})"
+        if has_gemini
+        else f"🔑 {tr('gemini_api_key_label')}"
+    )
+    pop_key = f"{scope}_gemini_popover_{gemini_pop_ver}" if gemini_pop_ver > 0 else f"{scope}_gemini_popover"
+    k_key = f"{scope}_gemini_api_key_input_{gemini_key_ver}" if gemini_key_ver > 0 else f"{scope}_gemini_api_key_input"
+    model_sel_key = f"{scope}_gemini_model_select_{gemini_key_ver}"
+    custom_model_key = f"{scope}_gemini_custom_model_input_{gemini_key_ver}"
+    save_btn_key = "btn_save_online_gemini_key" if scope == "online_search" else "btn_save_batch_gemini_key"
+    clear_btn_key = "btn_clear_online_gemini_key" if scope == "online_search" else "btn_clear_batch_gemini_key"
+    err_state_key = f"_gemini_key_validation_error_{scope}"
+
+    # Seed widget state before instantiation (no conflicting value=/index= arguments)
+    if k_key not in ss:
+        ss[k_key] = ss.get("gemini_api_key", "")
+
+    expected_lbl = (
+        tr("gemini_model_custom_option")
+        if ss.get("_gemini_custom_mode_active")
+        else id_to_label.get(cur_model, tr("gemini_model_custom_option"))
+    )
+    if ss.get(model_sel_key) not in display_options or (
+        options_map.get(ss.get(model_sel_key)) != "custom"
+        and options_map.get(ss.get(model_sel_key)) != cur_model
+    ):
+        ss[model_sel_key] = expected_lbl
+
+    if custom_model_key not in ss:
+        ss[custom_model_key] = cur_model if cur_model not in options_map.values() else ""
+
+    with st.popover(popover_label, width="stretch", key=pop_key, help=tr("gemini_popover_button_help")):
+        if has_gemini:
+            safe_model = escape_html(cur_model)
+            st.markdown(
+                f'<div style="font-size: 0.88rem; font-weight: 600; padding: 8px 12px; '
+                f'background: rgba(46, 204, 113, 0.15); border-left: 4px solid #2ecc71; '
+                f'border-radius: 4px; margin-bottom: 8px; color: inherit;">'
+                f'{tr("gemini_popover_active_banner", model=safe_model)}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<div style="font-size: 0.84rem; padding: 6px 10px; '
+                f'background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; '
+                f'border-radius: 4px; margin-bottom: 8px; color: inherit;">'
+                f'{tr("gemini_popover_offline_banner")}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        st.caption(tr("gemini_api_key_help"))
+        st.markdown(
+            f'<a href="https://aistudio.google.com/" target="_blank" rel="noopener noreferrer" '
+            f'style="font-size: 0.84rem; text-decoration: none; color: #1e88e5; display: inline-block; margin-bottom: 8px;">'
+            f'🔗 {escape_html(tr("get_free_gemini_key_link"))} ↗</a>',
+            unsafe_allow_html=True,
+        )
+
+        entered_key = st.text_input(
+            tr("gemini_api_key_label"),
+            type="password",
+            key=k_key,
+            label_visibility="collapsed",
+        )
+
+        chosen_label = st.selectbox(
+            tr("gemini_model_select_label"),
+            options=display_options,
+            key=model_sel_key,
+            on_change=_on_gemini_model_select_change,
+            args=(model_sel_key, custom_model_key),
+        )
+        chosen_opt_id = options_map.get(chosen_label, _DEFAULT_GEMINI_MODEL)
+
+        if chosen_opt_id == "custom":
+            st.text_input(
+                tr("gemini_model_custom_label"),
+                placeholder=tr("gemini_model_custom_placeholder"),
+                key=custom_model_key,
+                on_change=_on_gemini_custom_model_change,
+                args=(custom_model_key,),
+            )
+
+        val_err = ss.get(err_state_key)
+        if val_err:
+            st.warning(val_err)
+
+        st.markdown(tr("gemini_quota_card_html"), unsafe_allow_html=True)
+        st.caption(f"🔒 {tr('gemini_security_notice')}")
+
+        col_k_save, col_k_clear = st.columns(2)
+        with col_k_save:
+            if st.button(f"💾 {tr('btn_save_key')}", key=save_btn_key, width="stretch"):
+                stripped_k = (entered_key or "").strip()
+                if stripped_k:
+                    if not (stripped_k.startswith("AIzaSy") and len(stripped_k) >= 30):
+                        # Keep popover open, display visible validation warning, and DO NOT save invalid key
+                        ss[err_state_key] = tr("invalid_gemini_key_format_error")
+                        st.warning(tr("invalid_gemini_key_format_error"))
+                    else:
+                        ss.pop(err_state_key, None)
+                        ss["gemini_api_key"] = stripped_k
+                        ss["gemini_key_cleared"] = False
+                        ss["gemini_popover_version"] = gemini_pop_ver + 1
+                        st.toast(tr("key_saved_toast"), icon="🔑")
+                        st.rerun()
+                else:
+                    ss.pop(err_state_key, None)
+                    ss["gemini_api_key"] = ""
+                    ss["gemini_key_cleared"] = True
+                    ss["gemini_popover_version"] = gemini_pop_ver + 1
+                    st.rerun()
+        with col_k_clear:
+            if st.button(f"🗑️ {tr('btn_clear_key')}", key=clear_btn_key, width="stretch"):
+                ss.pop(err_state_key, None)
+                ss["gemini_api_key"] = ""
+                ss["gemini_key_cleared"] = True
+                ss["gemini_key_version"] = gemini_key_ver + 1
+                ss["gemini_popover_version"] = gemini_pop_ver + 1
+                st.toast(tr("key_cleared_toast"), icon="🗑️")
+                st.rerun()
+
+
+def _run_demo_campaign_in_tempdir(
+    *,
+    is_demo: bool,
+    additive_name: Optional[str],
+    published_conc_mM: float,
+    smiles: Optional[str],
+    parent_electrolyte: str,
+    target_salt: str,
+    doe_method: str,
+    num_doe_samples: int,
+    closed_loop_iterations: int,
+    bo_batch_size: int,
+    rack_format: str,
+    total_volume_uL: float,
+    seed: int,
+    al_strategy: str,
+    enforce_stock_balance: bool,
+    enforce_min_pipette: bool,
+    progress_callback: Optional[Any] = None,
+) -> CampaignResult:
+    """
+    Execute Demo Mode MAPOrchestrator strictly inside a per-session TemporaryDirectory
+    (zero writes to shared ./campaign_results/demo_campaign or ./reports/).
+    """
+    extraction_src = (
+        str(_SAMPLE_EXTRACTION_JSON_PATH)
+        if (is_demo and _SAMPLE_EXTRACTION_JSON_PATH.exists())
+        else None
+    )
+    with tempfile.TemporaryDirectory(prefix="zib_map_demo_") as tmp_dir:
+        orchestrator = MAPOrchestrator(output_dir=tmp_dir)
+        if int(closed_loop_iterations) >= 2:
+            result = orchestrator.run_closed_loop_campaign(
+                from_extraction=extraction_src,
+                additive_name=additive_name or None,
+                published_conc_mM=float(published_conc_mM),
+                smiles=smiles or None,
+                parent_electrolyte=parent_electrolyte,
+                target_salt=target_salt,
+                doe_method=doe_method,
+                initial_samples=int(num_doe_samples),
+                max_iterations=int(closed_loop_iterations),
+                samples_per_iteration=int(bo_batch_size),
+                rack_format=rack_format,
+                total_volume_uL=float(total_volume_uL),
+                use_benchmark=True,
+                seed=int(seed),
+                al_strategy=al_strategy,
+                no_html=True,
+                enforce_stock_balance=bool(enforce_stock_balance),
+                enforce_min_pipette=bool(enforce_min_pipette),
+                progress_callback=progress_callback,
+            )
+        else:
+            result = orchestrator.run_full_campaign(
+                from_extraction=extraction_src,
+                additive_name=additive_name or None,
+                published_conc_mM=float(published_conc_mM),
+                smiles=smiles or None,
+                parent_electrolyte=parent_electrolyte,
+                target_salt=target_salt,
+                doe_method=doe_method,
+                num_samples=int(num_doe_samples),
+                rack_format=rack_format,
+                total_volume_uL=float(total_volume_uL),
+                use_benchmark=True,
+                seed=int(seed),
+                no_html=True,
+                enforce_stock_balance=bool(enforce_stock_balance),
+                enforce_min_pipette=bool(enforce_min_pipette),
+                progress_callback=progress_callback,
+            )
+    result.output_dir = "in-memory (session)"
+    return result
+
+
+@st.cache_data(hash_funcs=EXPORT_HASH_FUNCS, max_entries=8, ttl="30m")
+def _cached_compute_bo_surface(
+    campaign: CampaignResult,
+    strategy: str = "balanced",
+    grid_size: int = 36,
+) -> Dict[str, Any]:
+    """Fit ARD Matérn-5/2 GPs on campaign observations and cache the 2D surrogate surface grid."""
+    obs_list = (
+        list(campaign.observations)
+        if campaign.observations
+        else [OptimizationObservation.from_cell_result(c) for c in campaign.cell_results]
+    )
+    constraints = campaign.constraints
+    if constraints is None and campaign.formulation_plan is not None:
+        base_plan = (
+            campaign.formulation_plans[0]
+            if campaign.formulation_plans
+            else campaign.formulation_plan
+        )
+        salt_rng = base_plan.target_salt_molarity_range or [0.5, 3.0]
+        sched = campaign.dispensing_schedule
+        constraints = FormulationConstraints.from_anchor(
+            anchor=base_plan.anchor,
+            salt_range=(float(salt_rng[0]), float(salt_rng[1])),
+            additive_stock_conc_mM=sched.additive_stock_conc_mM if sched else None,
+            salt_stock_conc_M=sched.salt_stock_conc_M if sched else None,
+            total_volume_uL=sched.total_volume_per_vial_uL if sched else 2000.0,
+            enforce_stock_balance=bool(sched and sched.additive_stock_conc_mM),
+            enforce_min_pipette=bool(sched and sched.additive_stock_conc_mM),
+        )
+
+    evaluated = [o for o in obs_list if o.status != "pending_cycling"]
+    viable = [o for o in evaluated if o.is_viable]
+    censored = [o for o in evaluated if o.is_censored]
+    failed = [o for o in evaluated if not o.is_viable]
+
+    surface_data: Optional[Dict[str, Any]] = None
+    gp_lengthscales: Dict[str, List[float]] = {}
+    pareto_hv: Optional[float] = None
+
+    if constraints is not None:
+        objectives = infer_objectives_from_observations(viable or evaluated)
+        seed = int((campaign.metadata or {}).get("oracle_seed", 42))
+        bo_eng = BayesianOptimizationEngine(
+            constraints=constraints,
+            objectives=objectives,
+            n_restarts_optimizer=0,
+        )
+        bo_eng.tell(obs_list, seed=seed)
+        surface_data = bo_eng.predict_surface(grid_size=grid_size, strategy=strategy)
+        pareto_hv = bo_eng._compute_physical_pareto_hypervolume()
+        for spec_name, fgp in bo_eng._fitted_gps.items():
+            try:
+                from optimization.bo_engine import _extract_kernel_lengthscales
+                gp_lengthscales[spec_name] = _extract_kernel_lengthscales(fgp.gp.kernel_)
+            except Exception:
+                pass
+
+    # Prefer latest stored round hypervolume/lengthscales when available
+    if pareto_hv is None and campaign.history:
+        for h_entry in reversed(campaign.history):
+            hv_v = h_entry.get("pareto_hypervolume") if isinstance(h_entry, dict) else None
+            if hv_v is not None and math.isfinite(float(hv_v)):
+                pareto_hv = float(hv_v)
+                break
+
+    return {
+        "surface_data": surface_data,
+        "constraints": constraints,
+        "observations": obs_list,
+        "gp_lengthscales": gp_lengthscales,
+        "pareto_hypervolume": pareto_hv,
+        "n_total": len(evaluated),
+        "n_viable": len(viable),
+        "n_censored": len(censored),
+        "n_failed": len(failed),
+    }
+
+
+@st.fragment
+def _render_tab1_bo_diagnostics_studio() -> None:
+    """
+    Isolated @st.fragment BO Diagnostics Studio: switching the 5 GP surrogate layers
+    reruns only this panel without triggering a full-page rerun.
+    """
+    campaign: Optional[CampaignResult] = st.session_state.get("campaign_result")
+    if campaign is None:
+        return
+
+    strategy_code = str(st.session_state.get("al_strategy_code", "balanced") or "balanced")
+
+    st.markdown(
+        f'<div class="section-title">{escape_html(tr("tab1_bo_diagnostics_title"))}</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(tr("tab1_bo_diagnostics_desc"))
+
+    try:
+        bo_bundle = _cached_compute_bo_surface(campaign, strategy=strategy_code, grid_size=36)
+    except Exception as diag_exc:
+        st.error(f"Unable to compute Bayesian Optimization surrogate surface: {diag_exc}")
+        return
+
+    # Pull latest round BO diagnostics metadata (candidates & recorded ARD lengthscales)
+    latest_diag: Optional[Dict[str, Any]] = None
+    for p_hist in reversed(campaign.formulation_plans or [campaign.formulation_plan]):
+        if p_hist and isinstance(p_hist.metadata, dict) and isinstance(p_hist.metadata.get("bo_diagnostics"), dict):
+            latest_diag = p_hist.metadata["bo_diagnostics"]
+            break
+
+    ls_map = (
+        bo_bundle.get("gp_lengthscales")
+        or (latest_diag.get("gp_lengthscales") if latest_diag else None)
+        or {}
+    )
+    hv_val = bo_bundle.get("pareto_hypervolume")
+    if hv_val is None and latest_diag is not None:
+        hv_val = latest_diag.get("pareto_hypervolume")
+
+    col_m1, col_m2, col_m3 = st.columns(3)
+    with col_m1:
+        st.metric(
+            tr("bo_viable_count_label"),
+            f"{bo_bundle['n_viable']} / {bo_bundle['n_total']}",
+            delta=f"{bo_bundle['n_censored']} right-censored" if bo_bundle["n_censored"] > 0 else None,
+        )
+    with col_m2:
+        st.metric(
+            tr("bo_hypervolume_label"),
+            _fmt_metric(hv_val, ".1f"),
+        )
+    with col_m3:
+        st.metric(
+            tr("bo_lengthscales_label"),
+            _format_lengthscales(ls_map),
+        )
+
+    layer_options = [
+        "acquisition",
+        "lifespan_mu",
+        "lifespan_sigma",
+        "overpotential_mu",
+        "p_viable",
+    ]
+    layer_labels = {
+        "acquisition": tr("bo_layer_acquisition"),
+        "lifespan_mu": tr("bo_layer_lifespan_mu"),
+        "lifespan_sigma": tr("bo_layer_lifespan_sigma"),
+        "overpotential_mu": tr("bo_layer_overpotential_mu"),
+        "p_viable": tr("bo_layer_p_viable"),
+    }
+    selected_layer = st.segmented_control(
+        tr("bo_surface_layer_label"),
+        options=layer_options,
+        default="acquisition",
+        required=True,
+        format_func=lambda k: layer_labels.get(k, k),
+        key="tab1_bo_surface_layer",
+    )
+    active_layer = selected_layer if selected_layer in layer_options else "acquisition"
+
+    latest_candidates = latest_diag.get("candidates") if latest_diag else None
+    col_surf, col_conv = st.columns([1.15, 1.0])
+    with col_surf:
+        fig_surface = create_bo_surface_figure(
+            surface_data=bo_bundle.get("surface_data"),
+            observations=bo_bundle.get("observations"),
+            next_batch=latest_candidates,
+            constraints=bo_bundle.get("constraints"),
+            layer=active_layer,
+            title=f"{layer_labels.get(active_layer, active_layer)} — {campaign.formulation_plan.additive_name}",
+            height=460,
+        )
+        st.plotly_chart(
+            fig_surface,
+            width="stretch",
+            alt=(
+                f"2D Gaussian Process {layer_labels.get(active_layer, active_layer)} contour over "
+                f"additive concentration and {campaign.target_salt} salt molarity with feasible polytope and observations"
+            ),
+        )
+    with col_conv:
+        fig_conv = create_bo_convergence_figure(
+            observations=bo_bundle.get("observations"),
+            history=campaign.history,
+            title=tr("bo_convergence_title"),
+            height=460,
+        )
+        st.plotly_chart(
+            fig_conv,
+            width="stretch",
+            alt="Cumulative Pareto hypervolume and best viable merit score across closed-loop BO rounds",
+        )
+
+
 init_session_state()
 
 
@@ -991,13 +1562,22 @@ if is_demo and tab_run is not None and tab_run.open:
                     tr("btn_run_campaign"),
                     key="btn_tab1_run_campaign",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                 )
             with col_info:
-                round_info = f"Closed-Loop: {closed_loop_iterations} Rounds ({num_doe_samples} in Batch 1 + {adaptive_samples_per_round} in follow-up rounds)" if closed_loop_iterations >= 2 else f"Single Pass: {num_doe_samples} points"
+                round_info = (
+                    f"Closed-Loop: {closed_loop_iterations} Rounds ({num_doe_samples} in Batch 1 + {bo_batch_size} in follow-up rounds)"
+                    if closed_loop_iterations >= 2
+                    else f"Single Pass: {num_doe_samples} points"
+                )
+                safe_add_setup = escape_html(selected_additive_name)
+                safe_parent_setup = escape_html(format_chem_formula(parent_electrolyte_input))
+                safe_target_setup = escape_html(format_chem_formula(selected_target_salt))
+                safe_doe_setup = escape_html(doe_method.upper())
+                safe_round_setup = escape_html(round_info)
                 st.markdown(
                     f'<div class="tab1-experiment-setup-info" style="font-size: 1.0rem; line-height: 1.35; display: flex; align-items: center; min-height: 44px; margin: 0; padding: 0; color: inherit;">'
-                    f'<span><strong>Experiment Setup:</strong> {selected_additive_name} ({published_conc_input} mM in {format_chem_formula(parent_electrolyte_input)}) ➔ Transferred to <strong>{format_chem_formula(selected_target_salt)}</strong> using {doe_method.upper()} | {round_info}.</span>'
+                    f'<span><strong>Experiment Setup:</strong> {safe_add_setup} ({published_conc_input:g} mM in {safe_parent_setup}) ➔ Transferred to <strong>{safe_target_setup}</strong> using {safe_doe_setup} | {safe_round_setup}.</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
@@ -1006,84 +1586,88 @@ if is_demo and tab_run is not None and tab_run.open:
 
         if run_campaign_btn:
             with status_container:
-                st.markdown('<div class="metric-card">', unsafe_allow_html=True)
-                st.markdown(f"#### **{tr('tracker_title')}**")
-                progress_bar = st.progress(0.0)
-                status_text = st.empty()
+                campaign_res: Optional[CampaignResult] = None
+                with st.status(tr("bo_status_running"), expanded=True) as status_box:
+                    progress_bar = status_box.progress(0.02, text=tr("bo_status_running"))
 
-                orchestrator = MAPOrchestrator(output_dir="./campaign_results/demo_campaign")
+                    def _on_bo_progress(round_idx: int, total_rounds: int, event: Dict[str, Any]) -> None:
+                        frac = float(event.get("progress_fraction", 0.05) or 0.05)
+                        frac = min(max(frac, 0.01), 0.99)
+                        phase = str(event.get("phase") or "")
+                        stage = str(event.get("stage") or "")
+                        msg = str(event.get("message") or f"Round {round_idx}/{total_rounds}...")
+                        progress_bar.progress(frac, text=msg)
 
-                if closed_loop_iterations >= 2:
-                    # Step 1: Round 0 Discovery
-                    status_text.markdown("🔄 **[Round 0 - Step 1/3] Discovery & Solubility Check:** Ingesting literature baseline & calculating Delaney ESOL 80% saturation safety cap...")
-                    progress_bar.progress(0.15)
+                        if phase == "discovery" and stage == "start":
+                            status_box.write(f"📚 {msg}")
+                        elif phase == "formulation" and stage == "start":
+                            status_box.write(f"🧪 {msg}")
+                        elif phase == "bo_propose" and stage == "complete":
+                            ls_txt = _format_lengthscales(event.get("gp_lengthscales"))
+                            hv_txt = _fmt_metric(event.get("pareto_hypervolume"), ".1f")
+                            best_txt = _fmt_metric(event.get("best_viable_score"), ".2f")
+                            acq_txt = str(event.get("acquisition_function") or event.get("al_strategy") or "BO")
+                            status_box.write(
+                                f"🧠 **Round {round_idx} BO Surrogate ({acq_txt}):** "
+                                f"{tr('bo_lengthscales_label')}: `{ls_txt}` • "
+                                f"Best Viable Score: `{best_txt}` • "
+                                f"{tr('bo_hypervolume_label')}: `{hv_txt}`"
+                            )
+                        elif phase == "round_complete":
+                            best_txt = _fmt_metric(event.get("best_score"), ".2f")
+                            hv_txt = _fmt_metric(event.get("pareto_hypervolume"), ".1f")
+                            n_v = event.get("n_viable", 0)
+                            n_t = event.get("n_total", 0)
+                            n_p = event.get("n_pareto", 0)
+                            status_box.write(
+                                f"✅ **Round {round_idx} Complete:** {n_v}/{n_t} viable ({n_p} Pareto-optimal) • "
+                                f"Best Score: `{best_txt}` • {tr('bo_hypervolume_label')}: `{hv_txt}`"
+                            )
 
-                    # Step 2: Round 0 Formulation
-                    status_text.markdown(f"🔄 **[Round 0 - Step 2/3] Formulation Matrix:** Scaling concentration to {format_chem_formula(selected_target_salt)}, generating {num_doe_samples} initial formulations (Vials A1–A{num_doe_samples})...")
-                    progress_bar.progress(0.35)
+                    try:
+                        campaign_res = _run_demo_campaign_in_tempdir(
+                            is_demo=is_demo,
+                            additive_name=selected_additive_name or None,
+                            published_conc_mM=published_conc_input,
+                            smiles=selected_smiles or None,
+                            parent_electrolyte=parent_electrolyte_input,
+                            target_salt=selected_target_salt,
+                            doe_method=doe_method,
+                            num_doe_samples=num_doe_samples,
+                            closed_loop_iterations=closed_loop_iterations,
+                            bo_batch_size=bo_batch_size,
+                            rack_format=rack_format,
+                            total_volume_uL=total_vol_ul,
+                            seed=bo_oracle_seed,
+                            al_strategy=al_strategy_code,
+                            enforce_stock_balance=bo_enforce_stock_balance,
+                            enforce_min_pipette=bo_enforce_min_pipette,
+                            progress_callback=_on_bo_progress,
+                        )
+                        st.session_state.campaign_result = campaign_res
+                        st.session_state["demo_formulation_plan"] = campaign_res.formulation_plan
+                        st.session_state["demo_dispensing_schedule"] = campaign_res.dispensing_schedule
+                        st.session_state["extracted_formulation_plan"] = campaign_res.formulation_plan
+                        st.session_state["extracted_dispensing_schedule"] = campaign_res.dispensing_schedule
+                        progress_bar.progress(1.0, text=tr("bo_status_complete"))
+                        status_box.update(
+                            label=f"✅ {tr('bo_status_complete')}",
+                            state="complete",
+                            expanded=False,
+                        )
+                    except Exception as camp_exc:
+                        logger.exception("Demo closed-loop BO campaign failed")
+                        status_box.update(
+                            label="❌ Autonomous BO Campaign Failed",
+                            state="error",
+                            expanded=True,
+                        )
+                        st.error(
+                            f"Closed-loop Bayesian Optimization failed: {camp_exc}. "
+                            "Adjust sidebar concentration, salt, or hardware constraint settings and retry."
+                        )
 
-                    # Step 3: Round 0 Evaluation
-                    status_text.markdown("🔄 **[Round 0 - Step 3/3] Battery Cycling Evaluation:** Cycling Round 0 cells & evaluating two-stage performance metrics (stable cycling vs short-circuit)...")
-                    progress_bar.progress(0.55)
-
-                    # Step 4: Round 1 Response Surface & Active Learning
-                    start_w = num_doe_samples + 1
-                    end_w = num_doe_samples + adaptive_samples_per_round
-                    status_text.markdown(f"🔄 **[Round 1 - Active Learning] Surface Modeling:** Modeling performance gradients ({al_strategy}), allocating follow-up Vials A{start_w}–A{end_w} with continuous rack coordinates...")
-                    progress_bar.progress(0.75)
-
-                    # Step 5: Round 1 Adaptive Evaluation
-                    status_text.markdown("🔄 **[Round 1 - Step 3/3] Follow-up Cycling:** Evaluating Round 1 candidates & identifying top-performing formulations (Pareto frontier)...")
-                    progress_bar.progress(0.90)
-
-                    campaign_res = orchestrator.run_closed_loop_campaign(
-                        from_extraction="samples/test_extraction.json" if is_demo else None,
-                        additive_name=selected_additive_name or None,
-                        published_conc_mM=published_conc_input,
-                        smiles=selected_smiles or None,
-                        parent_electrolyte=parent_electrolyte_input,
-                        target_salt=selected_target_salt,
-                        doe_method=doe_method,
-                        initial_samples=num_doe_samples,
-                        max_iterations=closed_loop_iterations,
-                        samples_per_iteration=adaptive_samples_per_round,
-                        rack_format=rack_format,
-                        total_volume_uL=total_vol_ul,
-                        use_benchmark=True,
-                        seed=42,
-                        al_strategy=al_strategy_code,
-                    )
-                else:
-                    status_text.markdown("🔄 **[Step 1/3] Discovery & Solubility Check:** Ingesting literature baseline & calculating Delaney ESOL 80% saturation safety cap...")
-                    progress_bar.progress(0.25)
-
-                    status_text.markdown(f"🔄 **[Step 2/3] Formulation Matrix:** Scaling concentration to {format_chem_formula(selected_target_salt)}, computing {num_doe_samples}-point {doe_method.upper()} matrix & Opentrons OT-2 layout...")
-                    progress_bar.progress(0.60)
-
-                    status_text.markdown("🔄 **[Step 3/3] Battery Cycling Evaluation:** Ingesting cycling runs, computing two-stage performance metrics & Pareto frontier...")
-                    progress_bar.progress(0.85)
-
-                    campaign_res = orchestrator.run_full_campaign(
-                        from_extraction="samples/test_extraction.json" if is_demo else None,
-                        additive_name=selected_additive_name or None,
-                        published_conc_mM=published_conc_input,
-                        smiles=selected_smiles or None,
-                        parent_electrolyte=parent_electrolyte_input,
-                        target_salt=selected_target_salt,
-                        doe_method=doe_method,
-                        num_samples=num_doe_samples,
-                        rack_format=rack_format,
-                        total_volume_uL=total_vol_ul,
-                        use_benchmark=True,
-                        seed=42,
-                    )
-
-                st.session_state.campaign_result = campaign_res
-                progress_bar.progress(1.0)
-                status_text.markdown(tr("opt_completed"))
-                st.markdown('</div>', unsafe_allow_html=True)
-
-                if is_demo and campaign_res:
+                if is_demo and campaign_res is not None:
                     st.session_state["last_demo_campaign_modal_shown"] = True
                     st.session_state["show_formulation_reminder_modal"] = False
 
@@ -1095,163 +1679,260 @@ if is_demo and tab_run is not None and tab_run.open:
                         if best_cell:
                             symm_rep = best_cell.analysis_report.symmetric_cell if best_cell.analysis_report else None
                             act_m = (symm_rep.active_cycling_metrics or {}) if symm_rep else {}
-                            life_h = act_m.get("active_lifespan_hours", symm_rep.total_lifespan_hours if symm_rep else 120.0)
-                            overpot_mv = act_m.get("mean_overpotential_mv", symm_rep.mean_overpotential_mv if symm_rep else 28.0)
-                            if best_cell.analysis_report and best_cell.analysis_report.asymmetric_cell:
-                                ce_val = best_cell.analysis_report.asymmetric_cell.average_ce_percent
-                            elif best_cell.analysis_report and best_cell.analysis_report.full_cell:
-                                ce_val = best_cell.analysis_report.full_cell.average_coulombic_efficiency_percent
-                            else:
-                                ce_val = min(99.9, max(96.0, 98.5 + (life_h / 120.0) * 1.1 - (overpot_mv - 28.0) * 0.03))
+                            life_h = (
+                                act_m["active_lifespan_hours"]
+                                if "active_lifespan_hours" in act_m
+                                else (symm_rep.total_lifespan_hours if symm_rep else None)
+                            )
+                            overpot_mv = (
+                                act_m["mean_overpotential_mv"]
+                                if "mean_overpotential_mv" in act_m
+                                else (symm_rep.mean_overpotential_mv if symm_rep else None)
+                            )
+                            pareto_lbl = (
+                                tr("frontier_top")
+                                if getattr(best_cell, "is_pareto_optimal", False)
+                                else tr("frontier_dominated")
+                            )
                             st.markdown(f"#### {tr('demo_campaign_modal_winner_header')}")
                             st.success(
                                 tr(
-                                    "demo_campaign_modal_winner_summary",
+                                    "demo_campaign_modal_winner_summary_bo",
                                     sample_id=best_cell.sample_id,
                                     vial_id=best_cell.vial_id,
-                                    additive_mM=best_cell.additive_conc_mM,
+                                    additive_mM=float(best_cell.additive_conc_mM or 0.0),
                                     additive_name=campaign_res.formulation_plan.additive_name,
-                                    salt_M=best_cell.salt_conc_M,
+                                    salt_M=float(best_cell.salt_conc_M or 0.0),
                                     target_salt=format_chem_formula(campaign_res.target_salt),
-                                    ce_pct=ce_val,
-                                    lifespan_h=life_h,
-                                    overpot_mV=overpot_mv,
+                                    lifespan_str=_fmt_metric(life_h, ".1f", " h"),
+                                    overpot_str=_fmt_metric(overpot_mv, ".1f", " mV"),
+                                    score_str=_fmt_metric(best_cell.performance_score, ".2f"),
+                                    pareto_status=pareto_lbl,
                                 )
                             )
+                        else:
+                            st.warning("No viable non-shorted formulation achieved measurable stable cycling in this run.")
                         st.info(tr("demo_campaign_modal_sidebar_tip"))
                         if st.button(
                             tr("demo_campaign_modal_close_btn"),
                             key="btn_close_demo_campaign_modal",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                         ):
                             st.rerun()
 
                     _show_demo_campaign_modal()
 
-        # If campaign has run (or load default pre-run)
+        # If campaign has run (or load default pre-run inside isolated temp dir)
         campaign: Optional[CampaignResult] = st.session_state.campaign_result
 
         if campaign is None:
-            st.markdown(f'<div class="callout-box">{tr("campaign_callout")}</div>', unsafe_allow_html=True)
-            with st.spinner("Pre-loading closed-loop active learning baseline..."):
-                orch = MAPOrchestrator(output_dir="./campaign_results/demo_campaign")
-                if closed_loop_iterations >= 2:
-                    campaign = orch.run_closed_loop_campaign(
-                        from_extraction="samples/test_extraction.json",
+            st.markdown(
+                f'<div class="callout-box">{tr("campaign_callout")}</div>',
+                unsafe_allow_html=True,
+            )
+            with st.spinner("Pre-loading closed-loop Bayesian Optimization baseline..."):
+                try:
+                    campaign = _run_demo_campaign_in_tempdir(
+                        is_demo=True,
                         additive_name=selected_additive_name or None,
                         published_conc_mM=published_conc_input,
                         smiles=selected_smiles or None,
                         parent_electrolyte=parent_electrolyte_input,
                         target_salt=selected_target_salt,
                         doe_method=doe_method,
-                        initial_samples=num_doe_samples,
-                        max_iterations=closed_loop_iterations,
-                        samples_per_iteration=adaptive_samples_per_round,
+                        num_doe_samples=num_doe_samples,
+                        closed_loop_iterations=closed_loop_iterations,
+                        bo_batch_size=bo_batch_size,
                         rack_format=rack_format,
                         total_volume_uL=total_vol_ul,
-                        use_benchmark=True,
-                        seed=42,
+                        seed=bo_oracle_seed,
                         al_strategy=al_strategy_code,
+                        enforce_stock_balance=bo_enforce_stock_balance,
+                        enforce_min_pipette=bo_enforce_min_pipette,
                     )
-                else:
-                    campaign = orch.run_full_campaign(
-                        from_extraction="samples/test_extraction.json",
-                        additive_name=selected_additive_name or None,
-                        published_conc_mM=published_conc_input,
-                        smiles=selected_smiles or None,
-                        parent_electrolyte=parent_electrolyte_input,
-                        target_salt=selected_target_salt,
-                        doe_method=doe_method,
-                        num_samples=num_doe_samples,
-                        rack_format=rack_format,
-                        total_volume_uL=total_vol_ul,
-                        use_benchmark=True,
-                        seed=42,
+                    st.session_state.campaign_result = campaign
+                    st.session_state["demo_formulation_plan"] = campaign.formulation_plan
+                    st.session_state["demo_dispensing_schedule"] = campaign.dispensing_schedule
+                    if st.session_state.get("extracted_formulation_plan") is None:
+                        st.session_state["extracted_formulation_plan"] = campaign.formulation_plan
+                        st.session_state["extracted_dispensing_schedule"] = campaign.dispensing_schedule
+                except Exception as preload_exc:
+                    logger.exception("Demo baseline campaign preload failed")
+                    st.error(
+                        f"Unable to pre-load closed-loop BO baseline: {preload_exc}. "
+                        "Click 'Run Autonomous Optimization Experiment' after adjusting parameters."
                     )
-                st.session_state.campaign_result = campaign
+                    campaign = None
 
         if campaign:
             best: Optional[FormulatedCellResult] = campaign.best_candidate
 
-            st.markdown(f'<div class="section-title">{tr("top_formulation_title")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title">{escape_html(tr("top_formulation_title"))}</div>',
+                unsafe_allow_html=True,
+            )
 
             if best and best.analysis_report and best.analysis_report.symmetric_cell:
                 symm = best.analysis_report.symmetric_cell
                 active_m = symm.active_cycling_metrics or {}
                 total_m = symm.total_test_summary or {}
 
-                active_life = active_m.get("active_lifespan_hours", symm.total_lifespan_hours)
-                active_overpot = active_m.get("mean_overpotential_mv", symm.mean_overpotential_mv)
-                active_cyc = active_m.get("active_cycles", symm.total_cycles)
-                fail_mode = format_failure_mode(total_m.get("failure_mode", symm.failure_mode))
-                best_round = getattr(best, "iteration_round", 0)
+                active_life = (
+                    active_m["active_lifespan_hours"]
+                    if "active_lifespan_hours" in active_m
+                    else symm.total_lifespan_hours
+                )
+                active_overpot = (
+                    active_m["mean_overpotential_mv"]
+                    if "mean_overpotential_mv" in active_m
+                    else symm.mean_overpotential_mv
+                )
+                active_cyc = (
+                    active_m["active_cycles"]
+                    if "active_cycles" in active_m
+                    else symm.total_cycles
+                )
+                raw_fail_mode = (
+                    total_m["failure_mode"]
+                    if ("failure_mode" in total_m and total_m["failure_mode"] is not None)
+                    else symm.failure_mode
+                )
+                fail_mode = format_failure_mode(raw_fail_mode)
+                best_round = int(getattr(best, "iteration_round", 0) or 0)
+                is_best_pareto = bool(getattr(best, "is_pareto_optimal", False))
 
-                st.markdown(f"""
+                pareto_subtitle_html = (
+                    f'⭐ <strong>{escape_html(tr("frontier_top"))}</strong>'
+                    if is_best_pareto
+                    else f'<strong>{escape_html(tr("frontier_dominated"))}</strong>'
+                )
+
+                safe_sid = escape_html(best.sample_id)
+                safe_vid = escape_html(best.vial_id)
+                safe_add_name = escape_html(campaign.formulation_plan.additive_name)
+                safe_target_salt = escape_html(format_chem_formula(campaign.target_salt))
+                safe_fail_mode = escape_html(fail_mode)
+                score_disp = _fmt_metric(best.performance_score, ".2f")
+                add_conc_disp = _fmt_metric(best.additive_conc_mM, ".1f", " mM")
+                salt_conc_disp = _fmt_metric(best.salt_conc_M, ".2f", " M")
+                life_disp = _fmt_metric(active_life, ".1f", " h")
+                overpot_disp = _fmt_metric(active_overpot, ".1f", " mV")
+                cyc_disp = (
+                    str(int(active_cyc))
+                    if (active_cyc is not None and not isinstance(active_cyc, bool))
+                    else "N/A"
+                )
+
+                st.markdown(
+                    f"""
                 <div class="metric-card-hero">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
                         <div>
-                            <h3 class="hero-card-title">Sample {best.sample_id} ({best.vial_id}) — {tr('top_performer')}</h3>
+                            <h3 class="hero-card-title">Sample {safe_sid} ({safe_vid}) — {escape_html(tr('top_performer'))}</h3>
                             <div class="hero-card-subtitle">
-                                Discovered in <strong>Round {best_round}</strong> • ⭐ <strong>Best Balanced Formulation (Optimal Lifespan & Efficiency)</strong> • Evaluated during stable cycling (before failure)
+                                Discovered in <strong>Round {best_round}</strong> • {pareto_subtitle_html} • Evaluated during stable cycling (before failure)
                             </div>
                         </div>
-                        <span class="badge-tag badge-gold" style="font-size: 1.0rem; padding: 8px 16px;">{tr('overall_score')}: {best.performance_score:.2f}</span>
+                        <span class="badge-tag badge-gold" style="font-size: 1.0rem; padding: 8px 16px;">{escape_html(tr('overall_score'))}: {score_disp}</span>
                     </div>
                     <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;">
                         <div>
-                            <div class="hero-stat-label">{tr('optimal_additive_conc')}</div>
-                            <div class="hero-stat-val-teal">{best.additive_conc_mM:.1f} mM</div>
-                            <div class="hero-stat-sub">{campaign.formulation_plan.additive_name}</div>
+                            <div class="hero-stat-label">{escape_html(tr('optimal_additive_conc'))}</div>
+                            <div class="hero-stat-val-teal">{add_conc_disp}</div>
+                            <div class="hero-stat-sub">{safe_add_name}</div>
                         </div>
                         <div>
-                            <div class="hero-stat-label">{tr('optimal_salt_conc')}</div>
-                            <div class="hero-stat-val-blue">{best.salt_conc_M:.2f} M</div>
-                            <div class="hero-stat-sub">{format_chem_formula(campaign.target_salt)}</div>
+                            <div class="hero-stat-label">{escape_html(tr('optimal_salt_conc'))}</div>
+                            <div class="hero-stat-val-blue">{salt_conc_disp}</div>
+                            <div class="hero-stat-sub">{safe_target_salt}</div>
                         </div>
                         <div>
-                            <div class="hero-stat-label">{tr('stable_cycling_lifespan')}</div>
-                            <div class="hero-stat-val-green">{active_life:.1f} h</div>
-                            <div class="hero-stat-sub">{active_cyc} cycles (Failure: {fail_mode})</div>
+                            <div class="hero-stat-label">{escape_html(tr('stable_cycling_lifespan'))}</div>
+                            <div class="hero-stat-val-green">{life_disp}</div>
+                            <div class="hero-stat-sub">{cyc_disp} cycles (Failure: {safe_fail_mode})</div>
                         </div>
                         <div>
-                            <div class="hero-stat-label">{tr('mean_overpotential')}</div>
-                            <div class="hero-stat-val-amber">{active_overpot:.1f} mV</div>
-                            <div class="hero-stat-sub">{tr('polarization_note')}</div>
+                            <div class="hero-stat-label">{escape_html(tr('mean_overpotential'))}</div>
+                            <div class="hero-stat-val-amber">{overpot_disp}</div>
+                            <div class="hero-stat-sub">{escape_html(tr('polarization_note'))}</div>
                         </div>
                     </div>
                 </div>
-                """, unsafe_allow_html=True)
+                """,
+                    unsafe_allow_html=True,
+                )
+            elif best is not None:
+                st.info(
+                    f"Top Candidate: **{best.sample_id}** ({best.vial_id}) — "
+                    f"{_fmt_metric(best.additive_conc_mM, '.1f', ' mM')} {campaign.formulation_plan.additive_name} / "
+                    f"{_fmt_metric(best.salt_conc_M, '.2f', ' M')} {format_chem_formula(campaign.target_salt)} "
+                    f"(Score: {_fmt_metric(best.performance_score, '.2f')})"
+                )
+            else:
+                st.warning(
+                    "No viable winning candidate was identified in this run (all tested cells experienced early failure or lacked finite metrics)."
+                )
 
             # Candidates Performance Matrix & Pareto Visualizer
-            st.markdown(f'<div class="section-title">{tr("evaluated_formulations_title")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title">{escape_html(tr("evaluated_formulations_title"))}</div>',
+                unsafe_allow_html=True,
+            )
 
             cell_rows = []
             for cell in campaign.cell_results:
                 rep = cell.analysis_report
                 symm = rep.symmetric_cell if rep else None
-                act = symm.active_cycling_metrics if symm else {}
-                tot = symm.total_test_summary if symm else {}
-                is_pareto = getattr(cell, "is_pareto_optimal", False)
-                rnd = getattr(cell, "iteration_round", 0)
+                act = (symm.active_cycling_metrics or {}) if symm else {}
+                tot = (symm.total_test_summary or {}) if symm else {}
+                is_pareto = bool(getattr(cell, "is_pareto_optimal", False))
+                rnd = int(getattr(cell, "iteration_round", 0) or 0)
+
+                raw_life = (
+                    act["active_lifespan_hours"]
+                    if "active_lifespan_hours" in act
+                    else (symm.total_lifespan_hours if symm else None)
+                )
+                raw_overpot = (
+                    act["mean_overpotential_mv"]
+                    if "mean_overpotential_mv" in act
+                    else (symm.mean_overpotential_mv if symm else None)
+                )
+                raw_fm = (
+                    tot["failure_mode"]
+                    if ("failure_mode" in tot and tot["failure_mode"] is not None)
+                    else (symm.failure_mode if symm else "unknown")
+                )
+                score_val = (
+                    float(cell.performance_score)
+                    if (cell.performance_score is not None and math.isfinite(float(cell.performance_score)))
+                    else None
+                )
                 cell_rows.append({
                     "Sample ID": cell.sample_id,
                     "Vial": cell.vial_id,
                     "Optimization Round": f"Round {rnd}",
                     "Frontier Status": tr("frontier_top") if is_pareto else tr("frontier_dominated"),
-                    "Additive Conc (mM)": cell.additive_conc_mM,
-                    "Salt Conc (M)": cell.salt_conc_M,
-                    "Stable Lifespan (h)": act.get("active_lifespan_hours", symm.total_lifespan_hours if symm else 0.0),
-                    "Mean Overpot (mV)": act.get("mean_overpotential_mv", symm.mean_overpotential_mv if symm else 0.0),
-                    "Failure Mode": format_failure_mode(tot.get("failure_mode", symm.failure_mode if symm else "unknown")),
-                    "Performance Score": cell.performance_score or 0.0,
+                    "Additive Conc (mM)": float(cell.additive_conc_mM) if cell.additive_conc_mM is not None else None,
+                    "Salt Conc (M)": float(cell.salt_conc_M) if cell.salt_conc_M is not None else None,
+                    "Stable Lifespan (h)": float(raw_life) if (raw_life is not None and math.isfinite(float(raw_life))) else None,
+                    "Mean Overpot (mV)": float(raw_overpot) if (raw_overpot is not None and math.isfinite(float(raw_overpot))) else None,
+                    "Failure Mode": format_failure_mode(raw_fm),
+                    "Performance Score": score_val,
                     "Status": cell.status,
                 })
             df_cells = pd.DataFrame(cell_rows)
 
             col_tbl, col_chart = st.columns([1.5, 1.5])
             with col_tbl:
-                max_score = float(df_cells["Performance Score"].max()) if not df_cells.empty and df_cells["Performance Score"].max() > 0 else 100.0
+                if not df_cells.empty:
+                    finite_scores = pd.to_numeric(df_cells["Performance Score"], errors="coerce").dropna()
+                    finite_scores = finite_scores[np.isfinite(finite_scores)]
+                    max_score = float(finite_scores.max()) if (not finite_scores.empty and float(finite_scores.max()) > 0.0) else 100.0
+                else:
+                    max_score = 100.0
+
                 st.dataframe(
                     df_cells,
                     column_config={
@@ -1264,83 +1945,108 @@ if is_demo and tab_run is not None and tab_run.open:
                         ),
                         "Stable Lifespan (h)": st.column_config.NumberColumn("Stable Lifespan (h)", format="%.1f h"),
                         "Mean Overpot (mV)": st.column_config.NumberColumn("Mean Overpot (mV)", format="%.1f mV"),
-                        "Frontier Status": st.column_config.TextColumn("Frontier Status", help="Top-performing formulations balancing lifespan and overpotential"),
+                        "Frontier Status": st.column_config.TextColumn(
+                            "Frontier Status",
+                            help="Top-performing formulations balancing lifespan and overpotential",
+                        ),
                     },
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                     height=340,
+                    alt="Evaluated electrolyte formulations with active lifespan, overpotential, failure mode, and Pareto status",
                 )
 
             with col_chart:
-                # Interactive 2D Scatter / Bubble Plot showing the Top Performing Formulations (Pareto Frontier)
                 fig_pareto = go.Figure()
-
                 round_colors = {"Round 0": "#1f77b4", "Round 1": "#2ca02c", "Round 2": "#ff7f0e", "Round 3": "#9467bd"}
-                for r_name in df_cells["Optimization Round"].unique():
-                    sub_df = df_cells[df_cells["Optimization Round"] == r_name]
-                    fig_pareto.add_trace(go.Scatter(
-                        x=sub_df["Stable Lifespan (h)"],
-                        y=sub_df["Mean Overpot (mV)"],
-                        mode="markers+text",
-                        name=r_name,
-                        text=sub_df["Sample ID"],
-                        textposition="top center",
-                        marker=dict(
-                            size=np.clip(sub_df["Performance Score"] / max_score * 22 + 10, 10, 32),
-                            color=round_colors.get(r_name, "#17becf"),
-                            opacity=0.85,
-                            line=dict(width=1.5, color="#2b2d42"),
-                        ),
-                        customdata=np.stack((
-                            sub_df["Sample ID"],
-                            sub_df["Vial"],
-                            sub_df["Additive Conc (mM)"],
-                            sub_df["Salt Conc (M)"],
-                            sub_df["Performance Score"],
-                            sub_df["Frontier Status"],
-                            sub_df["Failure Mode"],
-                        ), axis=-1),
-                        hovertemplate=(
-                            "<b>Sample %{customdata[0]} (%{customdata[1]})</b><br>"
-                            "Round: " + r_name + "<br>"
-                            "Status: %{customdata[5]}<br>"
-                            "Stable Lifespan: %{x:.1f} h<br>"
-                            "Mean Overpotential: %{y:.1f} mV<br>"
-                            "Performance Score: %{customdata[4]:.2f}<br>"
-                            "Additive Conc: %{customdata[2]:.1f} mM<br>"
-                            "Salt Conc: %{customdata[3]:.2f} M<br>"
-                            "Failure Mode: %{customdata[6]}<extra></extra>"
-                        ),
-                    ))
 
-                # Overlay Pareto Frontier envelope
-                pareto_sub = df_cells[df_cells["Frontier Status"] == tr("frontier_top")].sort_values(by="Stable Lifespan (h)")
-                if not pareto_sub.empty:
-                    fig_pareto.add_trace(go.Scatter(
-                        x=pareto_sub["Stable Lifespan (h)"],
-                        y=pareto_sub["Mean Overpot (mV)"],
-                        mode="lines+markers",
-                        name=tr("frontier_top"),
-                        line=dict(color="#f59f00", width=2.5, dash="dot"),
-                        marker=dict(symbol="star", size=14, color="#f59f00", line=dict(width=1.5, color="#b25e00")),
-                        hoverinfo="skip",
-                    ))
+                if not df_cells.empty:
+                    df_plot = df_cells.copy()
+                    df_plot["_x_num"] = pd.to_numeric(df_plot["Stable Lifespan (h)"], errors="coerce")
+                    df_plot["_y_num"] = pd.to_numeric(df_plot["Mean Overpot (mV)"], errors="coerce")
+                    df_plot["_s_num"] = pd.to_numeric(df_plot["Performance Score"], errors="coerce").fillna(0.0)
+                    df_valid = df_plot[
+                        np.isfinite(df_plot["_x_num"]) & np.isfinite(df_plot["_y_num"])
+                    ]
+                else:
+                    df_valid = pd.DataFrame()
 
-                y_min_val = float(df_cells["Mean Overpot (mV)"].min()) if not df_cells.empty else 0.0
-                y_max_val = float(df_cells["Mean Overpot (mV)"].max()) if not df_cells.empty else 100.0
-                y_span = max(10.0, y_max_val - y_min_val)
-                y_range_pareto = [max(0.0, y_min_val - 0.12 * y_span), y_max_val + 0.18 * y_span]
+                if not df_valid.empty:
+                    for r_name in df_valid["Optimization Round"].unique():
+                        sub_df = df_valid[df_valid["Optimization Round"] == r_name]
+                        marker_sizes = np.clip(sub_df["_s_num"] / max_score * 22.0 + 10.0, 10.0, 32.0)
+                        fig_pareto.add_trace(go.Scatter(
+                            x=sub_df["_x_num"],
+                            y=sub_df["_y_num"],
+                            mode="markers+text",
+                            name=str(r_name),
+                            text=sub_df["Sample ID"],
+                            textposition="top center",
+                            marker=dict(
+                                size=marker_sizes,
+                                color=round_colors.get(str(r_name), "#17becf"),
+                                opacity=0.85,
+                                line=dict(width=1.5, color="#2b2d42"),
+                            ),
+                            customdata=np.stack((
+                                sub_df["Sample ID"].astype(str),
+                                sub_df["Vial"].astype(str),
+                                sub_df["Additive Conc (mM)"].apply(lambda v: _fmt_metric(v, ".1f")),
+                                sub_df["Salt Conc (M)"].apply(lambda v: _fmt_metric(v, ".2f")),
+                                sub_df["Performance Score"].apply(lambda v: _fmt_metric(v, ".2f")),
+                                sub_df["Frontier Status"].astype(str),
+                                sub_df["Failure Mode"].astype(str),
+                            ), axis=-1),
+                            hovertemplate=(
+                                "<b>Sample %{customdata[0]} (%{customdata[1]})</b><br>"
+                                f"Round: {escape_html(r_name)}<br>"
+                                "Status: %{customdata[5]}<br>"
+                                "Stable Lifespan: %{x:.1f} h<br>"
+                                "Mean Overpotential: %{y:.1f} mV<br>"
+                                "Performance Score: %{customdata[4]}<br>"
+                                "Additive Conc: %{customdata[2]} mM<br>"
+                                "Salt Conc: %{customdata[3]} M<br>"
+                                "Failure Mode: %{customdata[6]}<extra></extra>"
+                            ),
+                        ))
+
+                    pareto_sub = df_valid[df_valid["Frontier Status"] == tr("frontier_top")].sort_values(by="_x_num")
+                    if not pareto_sub.empty:
+                        fig_pareto.add_trace(go.Scatter(
+                            x=pareto_sub["_x_num"],
+                            y=pareto_sub["_y_num"],
+                            mode="lines+markers",
+                            name=tr("frontier_top"),
+                            line=dict(color="#f59f00", width=2.5, dash="dot"),
+                            marker=dict(symbol="star", size=14, color="#f59f00", line=dict(width=1.5, color="#b25e00")),
+                            hoverinfo="skip",
+                        ))
+
+                    y_min_val = float(df_valid["_y_num"].min())
+                    y_max_val = float(df_valid["_y_num"].max())
+                    y_span = max(10.0, y_max_val - y_min_val)
+                    y_range_pareto = [max(0.0, y_min_val - 0.12 * y_span), y_max_val + 0.18 * y_span]
+                else:
+                    y_range_pareto = [0.0, 100.0]
+                    fig_pareto.add_annotation(
+                        text="No viable cells with finite active overpotential yet.",
+                        xref="paper",
+                        yref="paper",
+                        x=0.5,
+                        y=0.5,
+                        showarrow=False,
+                        font=dict(size=13),
+                    )
 
                 fig_pareto.update_layout(
                     title=dict(
-                        text=f"<b>{tr('pareto_chart_title')}</b>",
+                        text=f"<b>{escape_html(tr('pareto_chart_title'))}</b>",
                         x=0.5,
                         xanchor="center",
                         font=dict(size=14),
                     ),
                     xaxis=dict(title=dict(text=tr("pareto_x_axis"), standoff=10), automargin=True),
                     yaxis=dict(title=tr("pareto_y_axis"), range=y_range_pareto, automargin=True),
-                    template="plotly_white",
                     legend=dict(
                         orientation="h",
                         yanchor="top",
@@ -1350,8 +2056,17 @@ if is_demo and tab_run is not None and tab_run.open:
                     ),
                     height=465,
                     margin=dict(l=55, r=30, t=55, b=95),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
                 )
-                st.plotly_chart(fig_pareto, use_container_width=True)
+                st.plotly_chart(
+                    fig_pareto,
+                    width="stretch",
+                    alt="Pareto frontier scatter of stable cycling lifespan versus mean overpotential across optimization rounds",
+                )
+
+            # Isolated @st.fragment BO Diagnostics Studio (2D GP Surface + Convergence/Hypervolume)
+            _render_tab1_bo_diagnostics_studio()
 
 
 # =============================================================================
@@ -1362,225 +2077,91 @@ if tab_step1 is not None and tab_step1.open:
         st.markdown(f"### **{tr('tab2_title' if is_demo else 'tab2_title_custom')}**")
         st.markdown(tr("tab2_desc"))
 
+        # Surface any persistent non-molar unit conversion warning from applying an additive
+        if st.session_state.get("unit_conversion_warning"):
+            st.warning(st.session_state["unit_conversion_warning"])
+
         # Literature Input Sub-Tabs: Online Academic Search & Batch Multi-PDF Ingestion
         lit_input_tabs = st.tabs([
             f"🌐 {tr('subtab_online_search')}",
             f"📄 {tr('subtab_batch_pdf')}",
         ])
 
-        if st.session_state.pop("_close_gemini_popover", False):
-            st.components.v1.html(
-                """
-                <script>
-                (function() {
-                    try {
-                        const parentDoc = window.parent.document;
-                        const openBtns = parentDoc.querySelectorAll('[data-testid="stPopoverButton"][aria-expanded="true"], [data-testid="stPopover"] button[aria-expanded="true"]');
-                        openBtns.forEach(function(btn) { btn.click(); });
-                        const escEvent = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
-                        parentDoc.dispatchEvent(escEvent);
-                        if (parentDoc.body) parentDoc.body.dispatchEvent(escEvent);
-                    } catch(e) {}
-                })();
-                </script>
-                """,
-                height=0,
-                width=0,
-            )
-
-        gemini_key_ver = st.session_state.get("gemini_key_version", 0)
-        gemini_model_options_map = {
-            tr("gemini_model_35_flash_lite"): "gemini-3.5-flash-lite",
-            tr("gemini_model_31_flash_lite"): "gemini-3.1-flash-lite",
-            tr("gemini_model_38_flash"): "gemini-3.8-flash",
-            tr("gemini_model_31_pro"): "gemini-3.1-pro",
-            tr("gemini_model_4_argon"): "gemini-4-argon",
-            tr("gemini_model_custom_option"): "custom",
-        }
-        model_id_to_label = {v: k for k, v in gemini_model_options_map.items()}
-        display_model_options = list(gemini_model_options_map.keys())
-
-        online_model_sel_key = f"online_search_gemini_model_select_{gemini_key_ver}"
-        batch_model_sel_key = f"batch_pdf_gemini_model_select_{gemini_key_ver}"
-        online_custom_model_key = f"online_search_gemini_custom_model_input_{gemini_key_ver}"
-        batch_custom_model_key = f"batch_pdf_gemini_custom_model_input_{gemini_key_ver}"
-
-        # Synchronize model selection across subtabs BEFORE widgets are instantiated
-        cur_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-        last_synced = st.session_state.get("_last_synced_gemini_model")
-        last_synced_lang = st.session_state.get("_last_synced_gemini_lang")
-
-        if last_synced != cur_model or last_synced_lang != cur_lang:
-            sync_lbl = model_id_to_label.get(cur_model, tr("gemini_model_custom_option"))
-            st.session_state[online_model_sel_key] = sync_lbl
-            st.session_state[batch_model_sel_key] = sync_lbl
-            st.session_state["_prev_online_model_lbl"] = sync_lbl
-            st.session_state["_prev_batch_model_lbl"] = sync_lbl
-            st.session_state["_last_synced_gemini_model"] = cur_model
-            st.session_state["_last_synced_gemini_lang"] = cur_lang
-        else:
-            cur_expected_lbl = model_id_to_label.get(cur_model, tr("gemini_model_custom_option"))
-            online_lbl = st.session_state.get(online_model_sel_key)
-            batch_lbl = st.session_state.get(batch_model_sel_key)
-            prev_online = st.session_state.get("_prev_online_model_lbl", cur_expected_lbl)
-            prev_batch = st.session_state.get("_prev_batch_model_lbl", cur_expected_lbl)
-
-            if online_lbl and online_lbl != prev_online and online_lbl in gemini_model_options_map:
-                new_id = gemini_model_options_map[online_lbl]
-                st.session_state[batch_model_sel_key] = online_lbl
-                st.session_state["_prev_online_model_lbl"] = online_lbl
-                st.session_state["_prev_batch_model_lbl"] = online_lbl
-                if new_id != "custom":
-                    st.session_state["gemini_selected_model"] = new_id
-                    st.session_state["_last_synced_gemini_model"] = new_id
-                else:
-                    cust_val = st.session_state.get(online_custom_model_key, "").strip()
-                    if cust_val:
-                        st.session_state["gemini_selected_model"] = cust_val
-                        st.session_state["_last_synced_gemini_model"] = cust_val
-            elif batch_lbl and batch_lbl != prev_batch and batch_lbl in gemini_model_options_map:
-                new_id = gemini_model_options_map[batch_lbl]
-                st.session_state[online_model_sel_key] = batch_lbl
-                st.session_state["_prev_online_model_lbl"] = batch_lbl
-                st.session_state["_prev_batch_model_lbl"] = batch_lbl
-                if new_id != "custom":
-                    st.session_state["gemini_selected_model"] = new_id
-                    st.session_state["_last_synced_gemini_model"] = new_id
-                else:
-                    cust_val = st.session_state.get(batch_custom_model_key, "").strip()
-                    if cust_val:
-                        st.session_state["gemini_selected_model"] = cust_val
-                        st.session_state["_last_synced_gemini_model"] = cust_val
-
-            online_custom = st.session_state.get(online_custom_model_key, "").strip()
-            batch_custom = st.session_state.get(batch_custom_model_key, "").strip()
-            prev_custom = st.session_state.get("_prev_custom_model_val", "")
-            if online_custom and online_custom != prev_custom:
-                st.session_state["gemini_selected_model"] = online_custom
-                st.session_state[batch_custom_model_key] = online_custom
-                st.session_state["_prev_custom_model_val"] = online_custom
-                st.session_state["_last_synced_gemini_model"] = online_custom
-            elif batch_custom and batch_custom != prev_custom:
-                st.session_state["gemini_selected_model"] = batch_custom
-                st.session_state[online_custom_model_key] = batch_custom
-                st.session_state["_prev_custom_model_val"] = batch_custom
-                st.session_state["_last_synced_gemini_model"] = batch_custom
-
-        active_m = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-        active_lbl = model_id_to_label.get(active_m, tr("gemini_model_custom_option"))
-        if online_model_sel_key not in st.session_state:
-            st.session_state[online_model_sel_key] = active_lbl
-            st.session_state["_prev_online_model_lbl"] = active_lbl
-        if batch_model_sel_key not in st.session_state:
-            st.session_state[batch_model_sel_key] = active_lbl
-            st.session_state["_prev_batch_model_lbl"] = active_lbl
-        st.session_state["_last_synced_gemini_model"] = active_m
-
         with lit_input_tabs[0]:
             # -------------------------------------------------------------------------
             # 1. Google Scholar-Style Academic Literature Search (Titles & Abstracts)
             # -------------------------------------------------------------------------
-            st.markdown(f'<div class="section-title">📚 {tr("sec_literature_search_title")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title">📚 {escape_html(tr("sec_literature_search_title"))}</div>',
+                unsafe_allow_html=True,
+            )
             st.caption(tr("sec_literature_search_desc"))
             st.info(tr("online_search_opt_notice"))
 
-            cur_active_gemini_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-            has_online_gemini = bool(st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))
+            cur_active_gemini_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+            has_online_gemini = bool(_get_active_gemini_api_key())
             if has_online_gemini:
                 st.markdown(
-                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; background: rgba(46, 204, 113, 0.12); border-left: 4px solid #2ecc71; border-radius: 4px; margin-bottom: 8px;">'
-                    f'{tr("engine_status_gemini_active", model=cur_active_gemini_model)}'
+                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; '
+                    f'background: rgba(46, 204, 113, 0.12); border-left: 4px solid #2ecc71; '
+                    f'border-radius: 4px; margin-bottom: 8px;">'
+                    f'{tr("engine_status_gemini_active", model=escape_html(cur_active_gemini_model))}'
                     f'</div>',
-                    unsafe_allow_html=True
+                    unsafe_allow_html=True,
                 )
             else:
                 st.markdown(
-                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; border-radius: 4px; margin-bottom: 8px;">'
+                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; '
+                    f'background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; '
+                    f'border-radius: 4px; margin-bottom: 8px;">'
                     f'{tr("engine_status_offline_heuristic")}'
                     f'</div>',
-                    unsafe_allow_html=True
+                    unsafe_allow_html=True,
                 )
 
-            # Search Bar, Sort, Depth Limit & Gemini Key Controls
-            def _trigger_lit_search():
-                # In automated test runners (pytest / AppTest), .input().run() simulates typing + Enter
-                if "pytest" in sys.modules or "streamlit.testing.v1" in sys.modules:
-                    st.session_state["trigger_literature_search"] = True
-
-            # Client-side listener to ensure pressing Enter inside the search input triggers the search button,
-            # while blurring/tabbing or clicking other dropdowns (e.g. Number of Literature, Sort By) does NOT trigger search.
-            st.components.v1.html(
-                """
-                <script>
-                (function() {
-                    const parentDoc = window.parent.document;
-                    function attachSearchEnter() {
-                        const input = parentDoc.querySelector('.st-key-lit_search_query_input input');
-                        if (input && !input.dataset.searchEnterBound) {
-                            input.dataset.searchEnterBound = "true";
-                            input.addEventListener('keydown', function(e) {
-                                if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    const btn = parentDoc.querySelector('.st-key-lit_search_submit_btn button');
-                                    if (btn) {
-                                        btn.click();
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    attachSearchEnter();
-                    if (!window.parent._litSearchObserverAttached) {
-                        window.parent._litSearchObserverAttached = true;
-                        const observer = new MutationObserver(attachSearchEnter);
-                        observer.observe(parentDoc.body, { childList: true, subtree: true });
-                    }
-                })();
-                </script>
-                """,
-                height=0,
-                width=0,
-            )
-
-            # Step 1 Online Literature Search Action Bar (Two-Row Responsive Layout):
             # Row 1A: Keywords Field Label and Append Checkbox
+            if "lit_search_append_checkbox" not in st.session_state:
+                st.session_state["lit_search_append_checkbox"] = bool(
+                    st.session_state.get("lit_search_append_mode", False)
+                )
             with st.container(key="lit_search_label_row"):
                 col_lbl_kw, col_lbl_append, _ = st.columns(
                     [0.65, 3.15, 1.15], vertical_alignment="center"
                 )
                 with col_lbl_kw:
                     st.markdown(
-                        f"<div class='lit-search-label'>{tr('search_literature_label')}</div>",
+                        f"<div class='lit-search-label'>{escape_html(tr('search_literature_label'))}</div>",
                         unsafe_allow_html=True,
                     )
                 with col_lbl_append:
                     append_mode_active = st.checkbox(
                         tr("append_to_dataset_label"),
-                        value=st.session_state.get("lit_search_append_mode", False),
                         key="lit_search_append_checkbox",
                         help=tr("append_to_dataset_help"),
                     )
                     st.session_state["lit_search_append_mode"] = append_mode_active
 
-            # Row 1B: Wide Search Input Box & Primary Search Literature Button
-            col_search_box, col_btn = st.columns([3.80, 1.15], vertical_alignment="center")
-            with col_search_box:
-                default_q = st.session_state.get("literature_search_query", "")
-                search_query_input = st.text_input(
-                    tr("search_literature_label"),
-                    value=default_q,
-                    placeholder=tr("search_literature_placeholder"),
-                    key="lit_search_query_input",
-                    on_change=_trigger_lit_search,
-                    label_visibility="collapsed",
+            # Row 1B: Native st.form for Enter-to-Search (retires MutationObserver JS & pytest-only branch)
+            if "lit_search_query_input" not in st.session_state:
+                st.session_state["lit_search_query_input"] = str(
+                    st.session_state.get("literature_search_query", "")
                 )
-            with col_btn:
-                search_clicked = st.button(
-                    f"🔍 {tr('btn_search_literature')}",
-                    type="primary",
-                    use_container_width=True,
-                    key="lit_search_submit_btn",
-                )
+            with st.form("lit_search_form", border=False):
+                col_search_box, col_btn = st.columns([3.80, 1.15], vertical_alignment="center")
+                with col_search_box:
+                    search_query_input = st.text_input(
+                        tr("search_literature_label"),
+                        placeholder=tr("search_literature_placeholder"),
+                        key="lit_search_query_input",
+                        label_visibility="collapsed",
+                    )
+                with col_btn:
+                    search_clicked = st.form_submit_button(
+                        f"🔍 {tr('btn_search_literature')}",
+                        type="primary",
+                        width="stretch",
+                        key="lit_search_submit_btn",
+                    )
 
             # Row 2A: Search Parameter Labels (Sort By & Number of Literature)
             with st.container(key="lit_search_options_label_row"):
@@ -1589,16 +2170,16 @@ if tab_step1 is not None and tab_step1.open:
                 )
                 with col_lbl_sort:
                     st.markdown(
-                        f"<div class='lit-search-label'>{tr('search_sort_label')}</div>",
+                        f"<div class='lit-search-label'>{escape_html(tr('search_sort_label'))}</div>",
                         unsafe_allow_html=True,
                     )
                 with col_lbl_limit:
                     st.markdown(
-                        f"<div class='lit-search-label'>{tr('search_limit_label')}</div>",
+                        f"<div class='lit-search-label'>{escape_html(tr('search_limit_label'))}</div>",
                         unsafe_allow_html=True,
                     )
 
-            # Row 2B: Sort By Dropdown, Number of Literature Dropdown, and Gemini API Key Popover
+            # Row 2B: Sort By Dropdown, Number of Literature Dropdown, and Shared Gemini Settings Popover
             col_sort, col_limit, col_gemini = st.columns([1.0, 1.15, 1.55], vertical_alignment="center")
             with col_sort:
                 sort_opts = ["relevance", "date", "citations"]
@@ -1607,11 +2188,12 @@ if tab_step1 is not None and tab_step1.open:
                     "date": tr("sort_date"),
                     "citations": tr("sort_citations"),
                 }
+                if st.session_state.get("lit_search_sort_select") not in sort_opts:
+                    st.session_state["lit_search_sort_select"] = "relevance"
                 search_sort = st.selectbox(
                     tr("search_sort_label"),
                     options=sort_opts,
                     format_func=lambda s: sort_lbls.get(s, s),
-                    index=0,
                     key="lit_search_sort_select",
                     label_visibility="collapsed",
                 )
@@ -1623,99 +2205,17 @@ if tab_step1 is not None and tab_step1.open:
                     100: tr("depth_tier_100"),
                     150: tr("depth_tier_150"),
                 }
+                if st.session_state.get("lit_search_limit_select") not in search_depth_options:
+                    st.session_state["lit_search_limit_select"] = 25
                 search_limit = st.selectbox(
                     tr("search_limit_label"),
                     options=search_depth_options,
                     format_func=lambda d: depth_labels.get(d, f"{d} Papers") if isinstance(d, int) else d,
-                    index=0,  # 25 Papers (⚡ Fast) — Default
                     key="lit_search_limit_select",
                     label_visibility="collapsed",
                 )
             with col_gemini:
-                has_online_gemini = bool(st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))
-                popover_label = f"🔑 {tr('gemini_api_key_label')} (✅ {tr('gemini_badge_active')})" if has_online_gemini else f"🔑 {tr('gemini_api_key_label')}"
-                gemini_pop_ver = st.session_state.get("gemini_popover_version", 0)
-                online_pop_key = f"online_search_gemini_popover_{gemini_pop_ver}" if gemini_pop_ver > 0 else "online_search_gemini_popover"
-                with st.popover(popover_label, use_container_width=True, key=online_pop_key, help=tr("gemini_popover_button_help")):
-                    if has_online_gemini:
-                        active_pop_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                        st.markdown(
-                            f'<div style="font-size: 0.88rem; font-weight: 600; padding: 8px 12px; background: rgba(46, 204, 113, 0.15); border-left: 4px solid #2ecc71; border-radius: 4px; margin-bottom: 8px; color: inherit;">'
-                            f'{tr("gemini_popover_active_banner", model=active_pop_model)}'
-                            f'</div>',
-                            unsafe_allow_html=True
-                        )
-                    else:
-                        st.markdown(
-                            f'<div style="font-size: 0.84rem; padding: 6px 10px; background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; border-radius: 4px; margin-bottom: 8px; color: inherit;">'
-                            f'{tr("gemini_popover_offline_banner")}'
-                            f'</div>',
-                            unsafe_allow_html=True
-                        )
-                    st.caption(tr("gemini_api_key_help"))
-                    st.markdown(f'<a href="https://aistudio.google.com/" target="_blank" style="font-size: 0.84rem; text-decoration: none; color: #1e88e5; display: inline-block; margin-bottom: 8px;">🔗 {tr("get_free_gemini_key_link")} ↗</a>', unsafe_allow_html=True)
-                    gemini_key_ver = st.session_state.get("gemini_key_version", 0)
-                    online_k_key = f"online_search_gemini_api_key_input_{gemini_key_ver}" if gemini_key_ver > 0 else "online_search_gemini_api_key_input"
-                    online_k_val = st.text_input(
-                        tr("gemini_api_key_label"),
-                        value=st.session_state.get("gemini_api_key", ""),
-                        type="password",
-                        key=online_k_key,
-                        label_visibility="collapsed"
-                    )
-                    if online_k_val and online_k_val.strip() and online_k_val.strip() != st.session_state.get("gemini_api_key", ""):
-                        st.session_state["gemini_api_key"] = online_k_val.strip()
-
-                    # Gemini Model Selection Dropdown
-                    cur_sel_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                    cur_label = model_id_to_label.get(cur_sel_model, tr("gemini_model_custom_option"))
-                    sel_idx = display_model_options.index(cur_label) if cur_label in display_model_options else 0
-                    online_model_sel_key = f"online_search_gemini_model_select_{gemini_key_ver}"
-
-                    chosen_label = st.selectbox(
-                        tr("gemini_model_select_label"),
-                        options=display_model_options,
-                        index=0 if online_model_sel_key in st.session_state else sel_idx,
-                        key=online_model_sel_key,
-                    )
-                    chosen_opt_id = gemini_model_options_map.get(chosen_label, "gemini-3.5-flash-lite")
-
-                    if chosen_opt_id == "custom":
-                        online_custom_model_key = f"online_search_gemini_custom_model_input_{gemini_key_ver}"
-                        custom_model_input = st.text_input(
-                            tr("gemini_model_custom_label"),
-                            value=cur_sel_model if cur_sel_model not in gemini_model_options_map.values() else "",
-                            placeholder=tr("gemini_model_custom_placeholder"),
-                            key=online_custom_model_key,
-                        ).strip()
-                        if custom_model_input:
-                            st.session_state["gemini_selected_model"] = custom_model_input
-                            st.session_state["_last_synced_gemini_model"] = custom_model_input
-
-                    st.markdown(tr("gemini_quota_card_html"), unsafe_allow_html=True)
-                    st.caption(f"🔒 {tr('gemini_security_notice')}")
-                    col_k_save, col_k_clear = st.columns(2)
-                    with col_k_save:
-                        if st.button(f"💾 {tr('btn_save_key')}", key="btn_save_online_gemini_key", use_container_width=True):
-                            if online_k_val and online_k_val.strip():
-                                stripped_k = online_k_val.strip()
-                                if not (stripped_k.startswith("AIzaSy") and len(stripped_k) >= 30):
-                                    st.warning(tr("invalid_gemini_key_format_error"))
-                                st.session_state["gemini_api_key"] = stripped_k
-                                st.toast(tr("key_saved_toast"), icon="🔑")
-                            else:
-                                st.session_state["gemini_api_key"] = ""
-                            st.session_state["gemini_popover_version"] = gemini_pop_ver + 1
-                            st.session_state["_close_gemini_popover"] = True
-                            st.rerun()
-                    with col_k_clear:
-                        if st.button(f"🗑️ {tr('btn_clear_key')}", key="btn_clear_online_gemini_key", use_container_width=True):
-                            st.session_state["gemini_api_key"] = ""
-                            st.session_state["gemini_key_version"] = gemini_key_ver + 1
-                            st.session_state["gemini_popover_version"] = gemini_pop_ver + 1
-                            st.session_state["_close_gemini_popover"] = True
-                            st.toast(tr("key_cleared_toast"), icon="🗑️")
-                            st.rerun()
+                _render_gemini_settings_popover("online_search")
 
             if search_limit in [100, 150]:
                 st.info(tr("deep_consensus_notice"))
@@ -1727,13 +2227,17 @@ if tab_step1 is not None and tab_step1.open:
                     st.session_state["trigger_literature_search"] = True
                     st.session_state["lit_search_current_page"] = 1
 
-                st.markdown(f'<div style="font-size: 0.88rem; font-weight: 600; margin: 8px 0 4px 0; color: inherit;">💡 {tr("quick_search_chips_label")}</div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div style="font-size: 0.88rem; font-weight: 600; margin: 8px 0 4px 0; color: inherit;">'
+                    f'💡 {escape_html(tr("quick_search_chips_label"))}</div>',
+                    unsafe_allow_html=True,
+                )
                 col_c1, col_c2, col_c3, col_c4, col_c5 = st.columns(5)
                 with col_c1:
                     st.button(
                         tr("chip_trehalose"),
                         key="btn_chip_trehalose",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_apply_quick_search_chip,
                         args=("trehalose zinc ion battery electrolyte additive",),
                     )
@@ -1741,7 +2245,7 @@ if tab_step1 is not None and tab_step1.open:
                     st.button(
                         tr("chip_teabr"),
                         key="btn_chip_teabr",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_apply_quick_search_chip,
                         args=("tetraethylammonium bromide zinc ion battery electrolyte additive",),
                     )
@@ -1749,7 +2253,7 @@ if tab_step1 is not None and tab_step1.open:
                     st.button(
                         tr("chip_sorbitol"),
                         key="btn_chip_sorbitol",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_apply_quick_search_chip,
                         args=("D-sorbitol zinc ion battery electrolyte additive",),
                     )
@@ -1757,7 +2261,7 @@ if tab_step1 is not None and tab_step1.open:
                     st.button(
                         tr("chip_thiourea"),
                         key="btn_chip_thiourea",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_apply_quick_search_chip,
                         args=("thiourea zinc ion battery electrolyte additive",),
                     )
@@ -1765,7 +2269,7 @@ if tab_step1 is not None and tab_step1.open:
                     st.button(
                         tr("chip_glucose"),
                         key="btn_chip_glucose",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_apply_quick_search_chip,
                         args=("glucose zinc ion battery electrolyte additive",),
                     )
@@ -1776,6 +2280,8 @@ if tab_step1 is not None and tab_step1.open:
             if search_triggered:
                 st.session_state.pop("last_extracted_notice", None)
                 st.session_state.pop("bridged_additive_name", None)
+                st.session_state.pop("literature_last_search_warning", None)
+                st.session_state.pop("literature_last_extraction_warning", None)
                 st.session_state["show_formulation_reminder_modal"] = False
 
                 if is_fetch_next:
@@ -1806,176 +2312,219 @@ if tab_step1 is not None and tab_step1.open:
                 existing_records = list(st.session_state.get("literature_mined_records", [])) if is_appending else []
 
                 if q_text:
-                    active_gemini_key = st.session_state.get("gemini_api_key") or (online_k_val.strip() if 'online_k_val' in locals() and online_k_val else None) or os.environ.get("GEMINI_API_KEY")
-                    client = SemanticScholarClient()
+                    active_gemini_key = _get_active_gemini_api_key()
+                    active_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
                     with st.status(tr("mining_status_in_progress"), expanded=True) as status_box:
-                        col_stat_info, col_stat_stop = status_box.columns([3.2, 1.2], vertical_alignment="center")
-                        with col_stat_info:
-                            offset_label = f" (Offset: {query_offset})" if query_offset > 0 else ""
-                            st.write(f"🔍 **{tr('mining_start_query')}:** `{q_text}` ({search_limit} {tr('search_limit_papers_label')}{offset_label})")
-                        with col_stat_stop:
-                            stop_mining_btn = st.button(
-                                f"⏹️ {tr('btn_stop_mining')}",
-                                key="btn_stop_literature_mining",
-                                use_container_width=True,
-                                help=tr("btn_stop_mining_help")
-                            )
-                            if stop_mining_btn:
-                                st.session_state["literature_mining_stopped_by_user"] = True
-
+                        offset_label = f" (Offset: {query_offset})" if query_offset > 0 else ""
+                        status_box.write(
+                            f"🔍 **{tr('mining_start_query')}:** `{q_text}` ({search_limit} {tr('search_limit_papers_label')}{offset_label})"
+                        )
                         lit_progress_bar = status_box.progress(0.05, text=f"📥 {tr('mining_stage_retrieval')}")
 
                         def _stream_milestone(batch_idx: int, total_batches: int, batch_papers: List[PaperMetadata], accum: List[PaperMetadata]):
                             p_start = (batch_idx - 1) * 25 + 1
                             p_end = p_start + len(batch_papers) - 1
                             pct = min(0.20, 0.05 + 0.15 * (len(accum) / max(search_limit, 1)))
-                            lit_progress_bar.progress(pct, text=f"📥 {tr('batch_progress_msg', batch=batch_idx, total=total_batches, start=p_start, end=p_end)} ({len(accum)}/{search_limit})")
-                            status_box.write(f"📥 **{tr('batch_progress_msg', batch=batch_idx, total=total_batches, start=p_start, end=p_end)}** ({len(accum)}/{search_limit})")
+                            lit_progress_bar.progress(
+                                pct,
+                                text=f"📥 {tr('batch_progress_msg', batch=batch_idx, total=total_batches, start=p_start, end=p_end)} ({len(accum)}/{search_limit})",
+                            )
+                            status_box.write(
+                                f"📥 **{tr('batch_progress_msg', batch=batch_idx, total=total_batches, start=p_start, end=p_end)}** ({len(accum)}/{search_limit})"
+                            )
 
-                        # Deduplicate against existing accumulated papers by DOI and normalized title
-                        seen_dois = {getattr(p, "doi", "").lower().strip() for p in existing_papers if getattr(p, "doi", None)}
-                        seen_titles = {re.sub(r'[^a-zA-Z0-9]', '', (getattr(p, "title", "") or "").lower()) for p in existing_papers}
+                        try:
+                            client = SemanticScholarClient()
+                            seen_dois = {
+                                (getattr(p, "doi", "") or "").lower().strip()
+                                for p in existing_papers
+                                if getattr(p, "doi", None)
+                            }
+                            seen_titles = {
+                                re.sub(r'[^a-zA-Z0-9]', '', (getattr(p, "title", "") or "").lower())
+                                for p in existing_papers
+                            }
 
-                        status_box.write(f"📥 **{tr('mining_stage_retrieval')}**...")
-                        found = client.search_papers(
-                            query=q_text,
-                            limit=search_limit,
-                            offset=query_offset,
-                            sort=search_sort,
-                            batch_size=25,
-                            pause_seconds=0.3,
-                            batch_callback=_stream_milestone,
-                            exclude_dois=seen_dois,
-                            exclude_titles=seen_titles,
-                        )
-                        lit_progress_bar.progress(0.20, text=f"🤖 {tr('mining_stage_extraction')}")
+                            status_box.write(f"📥 **{tr('mining_stage_retrieval')}**...")
+                            found = client.search_papers(
+                                query=q_text,
+                                limit=search_limit,
+                                offset=query_offset,
+                                sort=search_sort,
+                                batch_size=25,
+                                pause_seconds=0.3,
+                                batch_callback=_stream_milestone,
+                                exclude_dois=seen_dois,
+                                exclude_titles=seen_titles,
+                            )
+                            search_warn = getattr(client, "last_search_warning", None)
+                            st.session_state["literature_last_search_warning"] = search_warn
+                            st.session_state["literature_last_search_status"] = getattr(client, "last_search_status", None)
+                            if search_warn:
+                                status_box.write(f"⚠️ {search_warn}")
 
-                        papers_to_extract = []
-                        for p in found:
-                            doi_k = (getattr(p, "doi", "") or "").lower().strip()
-                            title_k = re.sub(r'[^a-zA-Z0-9]', '', (getattr(p, "title", "") or "").lower())
-                            if doi_k and doi_k in seen_dois:
-                                continue
-                            if title_k and title_k in seen_titles:
-                                continue
-                            papers_to_extract.append(p)
-                            if doi_k:
-                                seen_dois.add(doi_k)
-                            if title_k:
-                                seen_titles.add(title_k)
+                            lit_progress_bar.progress(0.20, text=f"🤖 {tr('mining_stage_extraction')}")
 
-                        active_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                        extractor = PaperExtractor(api_key=active_gemini_key, model_name=active_model)
+                            papers_to_extract = []
+                            for p in found:
+                                doi_k = (getattr(p, "doi", "") or "").lower().strip()
+                                title_k = re.sub(r'[^a-zA-Z0-9]', '', (getattr(p, "title", "") or "").lower())
+                                if doi_k and doi_k in seen_dois:
+                                    continue
+                                if title_k and title_k in seen_titles:
+                                    continue
+                                papers_to_extract.append(p)
+                                if doi_k:
+                                    seen_dois.add(doi_k)
+                                if title_k:
+                                    seen_titles.add(title_k)
 
-                        def _stream_extract(b_idx: int, total_b: int, b_papers: List[Any], accum_res: List[Any]):
-                            p_start = (b_idx - 1) * 5 + 1
-                            p_end = min(len(papers_to_extract), p_start + len(b_papers) - 1)
-                            st.session_state["literature_mined_partial"] = list(accum_res)
-                            st.session_state["literature_found_partial"] = papers_to_extract[:len(accum_res)]
-                            tot_ext = max(len(papers_to_extract), 1)
-                            pct = min(0.68, 0.20 + 0.48 * (len(accum_res) / tot_ext))
+                            extractor = PaperExtractor(api_key=active_gemini_key, model_name=active_model)
+
+                            def _stream_extract(b_idx: int, total_b: int, b_papers: List[Any], accum_res: List[Any]):
+                                p_start = (b_idx - 1) * 5 + 1
+                                p_end = min(len(papers_to_extract), p_start + len(b_papers) - 1)
+                                tot_ext = max(len(papers_to_extract), 1)
+                                pct = min(0.68, 0.20 + 0.48 * (len(accum_res) / tot_ext))
+                                if active_gemini_key:
+                                    b_msg = f"🤖 {tr('mining_status_gemini_batch', batch=b_idx, total=total_b, start=p_start, end=p_end)} ({len(accum_res)}/{len(papers_to_extract)})"
+                                else:
+                                    b_msg = f"⚙️ {tr('mining_status_extracting')} (Papers {p_start}–{p_end} / {len(papers_to_extract)})..."
+                                lit_progress_bar.progress(pct, text=b_msg)
+                                status_box.write(b_msg)
+
                             if active_gemini_key:
-                                b_msg = f"🤖 {tr('mining_status_gemini_batch', batch=b_idx, total=total_b, start=p_start, end=p_end)} ({len(accum_res)}/{len(papers_to_extract)})"
+                                status_box.write(f"🤖 **{tr('mining_stage_extraction')}**...")
                             else:
-                                b_msg = f"⚙️ {tr('mining_status_extracting')} (Papers {p_start}–{p_end} / {len(papers_to_extract)})..."
-                            lit_progress_bar.progress(pct, text=b_msg)
-                            status_box.write(b_msg)
+                                status_box.write(f"⚙️ **{tr('mining_status_extracting')}**...")
 
-                        if active_gemini_key:
-                            status_box.write(f"🤖 **{tr('mining_stage_extraction')}**...")
-                        else:
-                            status_box.write(f"⚙️ **{tr('mining_status_extracting')}**...")
+                            mined_records = extractor.extract_batch_from_papers(
+                                papers=papers_to_extract,
+                                batch_size=5,
+                                batch_callback=_stream_extract,
+                            )
 
-                        def _check_user_stop():
-                            return bool(st.session_state.get("literature_mining_stopped_by_user", False))
+                            if active_gemini_key and getattr(extractor, "last_batch_error", None):
+                                clean_err = str(extractor.last_batch_error)[:160]
+                                ext_warn_msg = tr("gemini_api_error_warning", error=clean_err)
+                                st.session_state["literature_last_extraction_warning"] = ext_warn_msg
+                                status_box.write(ext_warn_msg)
 
-                        mined_records = extractor.extract_batch_from_papers(
-                            papers=papers_to_extract,
-                            batch_size=5,
-                            batch_callback=_stream_extract,
-                            stop_check=_check_user_stop
-                        )
+                            combined_records = list(existing_records) + mined_records
+                            combined_found = list(existing_papers) + papers_to_extract[:len(mined_records)]
 
-                        if active_gemini_key and getattr(extractor, "last_batch_error", None):
-                            clean_err = str(extractor.last_batch_error)[:120]
-                            status_box.write(tr("gemini_api_error_warning", error=clean_err))
+                            # Collect ALL co-additives across multi-additive papers (rec.get("additives"))
+                            all_unique_additives = []
+                            seen_cond_keys = set()
+                            additive_to_paper_title: Dict[str, str] = {}
+                            for rec in combined_records:
+                                rec_paper = rec.get("paper")
+                                rec_title = (
+                                    getattr(rec_paper, "title", None)
+                                    or (rec_paper.get("title") if isinstance(rec_paper, dict) else None)
+                                    or "Mined Literature Paper"
+                                )
+                                rec_adds = rec.get("additives")
+                                if not rec_adds:
+                                    prim = rec.get("additive")
+                                    rec_adds = [prim] if prim is not None else []
+                                for add_obj in rec_adds:
+                                    if add_obj is None or not getattr(add_obj, "name", None):
+                                        continue
+                                    oc = getattr(add_obj, "optimal_concentration", None)
+                                    bc = getattr(add_obj, "battery_context", None)
+                                    ck = normalize_condition_key(
+                                        add_obj.name,
+                                        getattr(oc, "value", None) if oc else None,
+                                        getattr(bc, "baseline_electrolyte", None) if bc else None,
+                                        unit=getattr(oc, "unit", None) if oc else None,
+                                    )
+                                    if ck not in seen_cond_keys:
+                                        seen_cond_keys.add(ck)
+                                        all_unique_additives.append(add_obj)
+                                    additive_to_paper_title.setdefault(add_obj.name.lower().strip(), str(rec_title))
 
-                        was_stopped = bool(st.session_state.pop("literature_mining_stopped_by_user", False))
+                            if combined_records:
+                                lit_progress_bar.progress(
+                                    0.72,
+                                    text=f"🧪 {tr('mining_stage_pubchem')} ({len(all_unique_additives)} {tr('unique_additives_label')})...",
+                                )
+                                status_box.write(
+                                    f"🧪 **{tr('mining_stage_pubchem')}** ({len(all_unique_additives)} {tr('unique_additives_label')})..."
+                                )
+                                lit_engine = LiteratureDiscoveryEngine(
+                                    gemini_api_key=active_gemini_key,
+                                    llm_model=active_model,
+                                )
 
-                        # Combine with existing records if appending
-                        combined_records = list(existing_records) + mined_records
-                        combined_found = list(existing_papers) + (papers_to_extract[:len(mined_records)])
+                                lit_progress_bar.progress(0.85, text=f"🧠 {tr('mining_stage_consensus')}...")
+                                status_box.write(f"🧠 **{tr('mining_stage_consensus')}**...")
+                                t1_cands, t2_cands = lit_engine.generate_two_tier_candidates(
+                                    all_unique_additives, use_pubchem=True
+                                )
+                                for tc in t1_cands:
+                                    tc.similarity_metric = "Direct Literature Extraction"
+                                    tc.provenance = "online_mined"
+                                    matched_title = additive_to_paper_title.get(
+                                        tc.name.lower().strip(), "Mined Literature Paper"
+                                    )
+                                    tc.source_paper_title = tc.source_paper_title or matched_title
+                                    tc.rationale = f"Extracted from literature paper: {matched_title}"
+                                for tc2 in t2_cands:
+                                    tc2.provenance = tc2.provenance or "curated"
+                                _merge_candidates_into_session(
+                                    t1_cands, t2_cands, prompt_on_conflict=not is_fetch_next
+                                )
 
-                        # Extract unique additives across all records
-                        all_unique_additives = []
-                        seen_additive_names = set()
-                        for rec in combined_records:
-                            prim = rec.get("additive")
-                            if prim and getattr(prim, "name", None):
-                                nm_low = prim.name.lower().strip()
-                                if nm_low not in seen_additive_names:
-                                    seen_additive_names.add(nm_low)
-                                    all_unique_additives.append(prim)
+                                lit_progress_bar.progress(0.92, text=f"📊 {tr('mining_stage_finalizing')}...")
+                                status_box.write(f"📊 **{tr('mining_stage_finalizing')}**...")
+                                st.session_state["extracted_additives"] = all_unique_additives
+                                st.session_state["literature_search_results"] = combined_found
+                                st.session_state["literature_mined_records"] = combined_records
+                                st.session_state["last_executed_lit_query"] = q_text
+                                st.session_state["lit_search_offset"] = query_offset + max(search_limit, len(found))
+                                st.session_state["paper_search_offset"] = st.session_state["lit_search_offset"]
 
-                        if combined_records:
-                            # Stage 3: PubChem & RDKit Descriptors
-                            lit_progress_bar.progress(0.72, text=f"🧪 {tr('mining_stage_pubchem')} ({len(all_unique_additives)} {tr('unique_additives_label')})...")
-                            status_box.write(f"🧪 **{tr('mining_stage_pubchem')}** ({len(all_unique_additives)} {tr('unique_additives_label')})...")
-                            lit_engine = LiteratureDiscoveryEngine(gemini_api_key=active_gemini_key, llm_model=active_model)
+                                # Cache CSV/XLSX downloads keyed by content hash (not len!)
+                                rec_hash = _hash_mined_records(combined_records)
+                                st.session_state["cached_mined_lit_csv"] = generate_mined_literature_csv(combined_records)
+                                st.session_state["cached_mined_lit_xlsx"] = generate_mined_literature_xlsx(combined_records)
+                                st.session_state["cached_mined_lit_hash"] = rec_hash
 
-                            # Stage 4: Consensus & AI Analogue Generation
-                            lit_progress_bar.progress(0.85, text=f"🧠 {tr('mining_stage_consensus')}...")
-                            status_box.write(f"🧠 **{tr('mining_stage_consensus')}**...")
-                            t1_cands, t2_cands = lit_engine.generate_two_tier_candidates(all_unique_additives, use_pubchem=True)
-                            for tc in t1_cands:
-                                tc.similarity_metric = "Direct Literature Extraction"
-                                matched_title = next((getattr(r.get("paper"), "title", None) or (r.get("paper", {}).get("title") if isinstance(r.get("paper"), dict) else "Mined Literature Paper") for r in combined_records if r.get("additive") and getattr(r["additive"], "name", "").lower() == tc.name.lower()), "Mined Literature Paper")
-                                tc.rationale = f"Extracted from literature paper: {matched_title}"
-                            _merge_candidates_into_session(t1_cands, t2_cands, prompt_on_conflict=not is_fetch_next)
+                                lit_progress_bar.progress(1.0, text=tr("mining_reassuring_render_notice"))
 
-                            # Stage 5: Finalizing, Pre-compiling Dossiers & Rendering
-                            lit_progress_bar.progress(0.92, text=f"📊 {tr('mining_stage_finalizing')}...")
-                            status_box.write(f"📊 **{tr('mining_stage_finalizing')}**...")
-                            st.session_state["extracted_additives"] = all_unique_additives
-                            st.session_state["literature_search_results"] = combined_found
-                            st.session_state["literature_mined_records"] = combined_records
-                            st.session_state["last_executed_lit_query"] = q_text
-                            st.session_state["lit_search_offset"] = query_offset + max(search_limit, len(found))
-                            st.session_state["paper_search_offset"] = st.session_state["lit_search_offset"]
-
-                            # Pre-cache CSV and XLSX downloads inside the active status block so user sees progress
-                            cached_csv = generate_mined_literature_csv(combined_records)
-                            cached_xlsx = generate_mined_literature_xlsx(combined_records)
-                            st.session_state["cached_mined_lit_csv"] = cached_csv
-                            st.session_state["cached_mined_lit_xlsx"] = cached_xlsx
-                            st.session_state["cached_mined_lit_len"] = len(combined_records)
-
-                            lit_progress_bar.progress(1.0, text=tr("mining_reassuring_render_notice"))
-
-                            if was_stopped:
-                                status_box.update(label=tr("mining_stopped_by_user_notice", count=len(mined_records)), state="complete", expanded=True)
-                                st.warning(f"⏹️ {tr('mining_stopped_by_user_notice', count=len(mined_records))}")
-                            else:
                                 if is_fetch_next:
-                                    toast_msg = tr("mining_fetch_next_success", new_count=len(mined_records), total_papers=len(combined_found), total_additives=len(all_unique_additives))
+                                    toast_msg = tr(
+                                        "mining_fetch_next_success",
+                                        new_count=len(mined_records),
+                                        total_papers=len(combined_found),
+                                        total_additives=len(all_unique_additives),
+                                    )
                                     st.toast(toast_msg, icon="📚")
                                 else:
                                     if len(all_unique_additives) >= 1:
                                         first_add = all_unique_additives[0]
                                         opt_c = getattr(first_add, "optimal_concentration", None)
                                         if opt_c and getattr(opt_c, "value", None) is not None:
-                                            _conv_toast_c, _ = convert_concentration_to_mM(
-                                                opt_c.value,
-                                                getattr(opt_c, "unit", None),
+                                            _c_mM, _raw_v, _raw_u, _is_molar, _u_warn = resolve_concentration_to_mM(
+                                                value=opt_c.value,
+                                                unit=getattr(opt_c, "unit", None),
+                                                smiles=getattr(first_add, "smiles", None),
                                                 raw_text=getattr(opt_c, "raw_text", None),
+                                                fallback_conc_mM=10.0,
                                             )
-                                            ext_conc = float(_conv_toast_c) if _conv_toast_c is not None else float(opt_c.value)
-                                            toast_conc = f"{ext_conc:.1f} mM"
+                                            if _is_molar:
+                                                toast_conc = f"{_c_mM:.1f} mM"
+                                            else:
+                                                toast_conc = f"{_raw_v:g} {_raw_u}"
                                         else:
-                                            ext_conc = 10.0
-                                            toast_conc = f"{ext_conc:.1f} mM (default)"
+                                            toast_conc = "10.0 mM (default)"
                                         bc = getattr(first_add, "battery_context", None)
-                                        ext_salt = (bc.baseline_electrolyte if (bc and getattr(bc, "baseline_electrolyte", None)) else "2 M ZnSO₄")
+                                        ext_salt = (
+                                            bc.baseline_electrolyte
+                                            if (bc and getattr(bc, "baseline_electrolyte", None))
+                                            else "Unspecified / Not reported"
+                                        )
                                         st.session_state["last_extracted_notice"] = tr(
                                             "extraction_success_toast",
                                             name=first_add.name,
@@ -1984,58 +2533,41 @@ if tab_step1 is not None and tab_step1.open:
                                         )
                                         if not is_formulation_reminder_hidden():
                                             st.session_state["show_formulation_reminder_modal"] = True
-                                status_box.update(label=f"✅ {tr('mining_status_complete', count=len(combined_records))} ({len(all_unique_additives)} {tr('unique_additives_label')})", state="complete", expanded=True)
-                        else:
-                            st.session_state["literature_search_results"] = []
-                            st.session_state["literature_mined_records"] = []
-                            if was_stopped:
-                                status_box.update(label=tr("mining_stopped_no_papers_notice"), state="error", expanded=True)
-                                st.warning(f"⏹️ {tr('mining_stopped_no_papers_notice')}")
+                                status_box.update(
+                                    label=f"✅ {tr('mining_status_complete', count=len(combined_records))} ({len(all_unique_additives)} {tr('unique_additives_label')})",
+                                    state="complete",
+                                    expanded=False,
+                                )
                             else:
-                                status_box.update(label=f"ℹ️ {tr('mining_stopped_no_papers_notice')}", state="complete", expanded=True)
+                                st.session_state["literature_search_results"] = []
+                                st.session_state["literature_mined_records"] = []
+                                status_box.update(
+                                    label=f"ℹ️ {tr('mining_stopped_no_papers_notice')}",
+                                    state="complete",
+                                    expanded=True,
+                                )
+                        except Exception as lit_exc:
+                            logger.exception("Online literature search & extraction failed")
+                            status_box.update(
+                                label="❌ Literature search / extraction failed",
+                                state="error",
+                                expanded=True,
+                            )
+                            st.error(
+                                f"Literature search or chemical extraction encountered an error: {lit_exc}. "
+                                "Please verify your network connection, API key, or search query and retry."
+                            )
                 else:
                     if not is_appending:
                         st.session_state["literature_search_results"] = []
                         st.session_state["literature_mined_records"] = []
                     st.warning(tr("search_query_empty_warning"))
 
-            # Check if previous execution was stopped by user via rerun
-            if st.session_state.pop("literature_mining_stopped_by_user", False):
-                partial_mined = st.session_state.get("literature_mined_partial", [])
-                partial_found = st.session_state.get("literature_found_partial", [])
-                if not partial_mined and "literature_search_results" in st.session_state and st.session_state["literature_search_results"]:
-                    off_ext = PaperExtractor(api_key=None)
-                    partial_found = st.session_state["literature_search_results"]
-                    partial_mined = off_ext.extract_batch_from_papers(partial_found)
-                    st.session_state["literature_mined_partial"] = partial_mined
-                    st.session_state["literature_found_partial"] = partial_found
-
-                if partial_mined:
-                    st.session_state["literature_search_results"] = partial_found
-                    st.session_state["literature_mined_records"] = partial_mined
-                    u_adds = []
-                    s_n = set()
-                    for r in partial_mined:
-                        pa = r.get("additive")
-                        if pa and getattr(pa, "name", None):
-                            nl = pa.name.lower().strip()
-                            if nl not in s_n:
-                                s_n.add(nl)
-                                u_adds.append(pa)
-                    eng = LiteratureDiscoveryEngine(
-                        gemini_api_key=st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"),
-                        llm_model=st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                    )
-                    t1_cands, t2_cands = eng.generate_two_tier_candidates(u_adds, use_pubchem=True)
-                    for tc in t1_cands:
-                        tc.similarity_metric = "Direct Literature Extraction"
-                        matched_title = next((getattr(r.get("paper"), "title", None) or (r.get("paper", {}).get("title") if isinstance(r.get("paper"), dict) else "Mined Literature Paper") for r in partial_mined if r.get("additive") and getattr(r["additive"], "name", "").lower() == tc.name.lower()), "Mined Literature Paper")
-                        tc.rationale = f"Extracted from literature paper: {matched_title}"
-                    _merge_candidates_into_session(t1_cands, t2_cands)
-                    st.session_state["extracted_additives"] = u_adds
-                    st.warning(f"⏹️ {tr('mining_stopped_by_user_notice', count=len(partial_mined))}")
-                else:
-                    st.warning(f"⏹️ {tr('mining_stopped_no_papers_notice')}")
+            # Surface live search API warnings & Gemini extraction fallback notices prominently
+            if st.session_state.get("literature_last_search_warning"):
+                st.warning(f"⚠️ {st.session_state['literature_last_search_warning']}")
+            if st.session_state.get("literature_last_extraction_warning"):
+                st.warning(st.session_state["literature_last_extraction_warning"])
 
             # Transient toast notification if an additive was just extracted & transferred
             if "last_extracted_notice" in st.session_state:
@@ -2045,21 +2577,13 @@ if tab_step1 is not None and tab_step1.open:
             discovered_papers: List[PaperMetadata] = st.session_state.get("literature_search_results", [])
             mined_records: List[Dict[str, Any]] = st.session_state.get("literature_mined_records", [])
 
-            if "literature_search_results" in st.session_state and not discovered_papers:
+            if "literature_search_results" in st.session_state and not discovered_papers and not mined_records:
                 query_val = st.session_state.get("literature_search_query", "").strip()
                 if query_val:
                     st.info(tr("no_papers_found_for_query", query=query_val))
 
-            # Ensure mined_records has complete parity with discovered_papers
-            if discovered_papers and len(mined_records) != len(discovered_papers):
-                active_gemini_key = st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")
-                active_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                extractor = PaperExtractor(api_key=active_gemini_key, model_name=active_model)
-                mined_records = extractor.extract_batch_from_papers(discovered_papers, batch_size=5)
-                st.session_state["literature_mined_records"] = mined_records
-
-            # UI Pagination (10 Cards per Page)
-            total_items = len(discovered_papers)
+            # UI Pagination (10 Cards per Page) — never auto-triggers blocking extraction on rerun
+            total_items = len(mined_records)
             if total_items > 0:
                 PAGE_SIZE = 10
                 total_pages = max(1, (total_items + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -2076,44 +2600,43 @@ if tab_step1 is not None and tab_step1.open:
 
                 st.markdown(
                     f'<div style="margin: 4px 0 12px 0; font-size: 0.88rem; color: inherit;">'
-                    f'ℹ️ {tr("results_count_found", count=total_items)}'
+                    f'ℹ️ {escape_html(tr("results_count_found", count=total_items))}'
                     f'</div>',
-                    unsafe_allow_html=True
+                    unsafe_allow_html=True,
                 )
 
                 # Dataset Action Bar: Download CSV, Download XLSX, Fetch Next, Reset Dataset
+                cur_records_hash = _hash_mined_records(mined_records)
+                cached_hash = st.session_state.get("cached_mined_lit_hash")
+                if cached_hash == cur_records_hash and "cached_mined_lit_csv" in st.session_state and "cached_mined_lit_xlsx" in st.session_state:
+                    csv_bytes = st.session_state["cached_mined_lit_csv"]
+                    xlsx_bytes = st.session_state["cached_mined_lit_xlsx"]
+                else:
+                    csv_bytes = generate_mined_literature_csv(mined_records)
+                    xlsx_bytes = generate_mined_literature_xlsx(mined_records)
+                    st.session_state["cached_mined_lit_csv"] = csv_bytes
+                    st.session_state["cached_mined_lit_xlsx"] = xlsx_bytes
+                    st.session_state["cached_mined_lit_hash"] = cur_records_hash
+
                 col_d1, col_d2, col_d3, col_d4 = st.columns([1.3, 1.3, 1.7, 0.9], vertical_alignment="center")
+                q_slug = re.sub(r'[^a-zA-Z0-9]+', '_', st.session_state.get("literature_search_query", "Literature")).strip('_') or "Literature"
                 with col_d1:
-                    cached_len = st.session_state.get("cached_mined_lit_len", -1)
-                    if cached_len == len(mined_records) and "cached_mined_lit_csv" in st.session_state:
-                        csv_bytes = st.session_state["cached_mined_lit_csv"]
-                    else:
-                        csv_bytes = generate_mined_literature_csv(mined_records)
-                        st.session_state["cached_mined_lit_csv"] = csv_bytes
-                        st.session_state["cached_mined_lit_len"] = len(mined_records)
-                    q_slug = re.sub(r'[^a-zA-Z0-9]+', '_', st.session_state.get("literature_search_query", "Literature")).strip('_') or "Literature"
                     st.download_button(
                         f"📥 {tr('btn_download_lit_csv')}",
                         data=csv_bytes,
                         file_name=f"MAP_Literature_{q_slug}_{total_items}Papers.csv",
                         mime="text/csv",
                         key="btn_dl_mined_lit_csv",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with col_d2:
-                    if cached_len == len(mined_records) and "cached_mined_lit_xlsx" in st.session_state:
-                        xlsx_bytes = st.session_state["cached_mined_lit_xlsx"]
-                    else:
-                        xlsx_bytes = generate_mined_literature_xlsx(mined_records)
-                        st.session_state["cached_mined_lit_xlsx"] = xlsx_bytes
-                        st.session_state["cached_mined_lit_len"] = len(mined_records)
                     st.download_button(
                         f"📊 {tr('btn_download_lit_xlsx')}",
                         data=xlsx_bytes,
                         file_name=f"MAP_Literature_{q_slug}_{total_items}Papers.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key="btn_dl_mined_lit_xlsx",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with col_d3:
                     fetch_cnt = search_limit if isinstance(search_limit, int) else 25
@@ -2121,16 +2644,24 @@ if tab_step1 is not None and tab_step1.open:
                         f"➕ {tr('btn_fetch_next_papers', count=fetch_cnt)}",
                         key="btn_fetch_next_papers_top",
                         help=tr("btn_fetch_next_help"),
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         st.session_state["trigger_literature_fetch_next"] = True
                         st.rerun()
                 with col_d4:
-                    if st.button(f"🗑️ {tr('btn_clear_lit_dataset')}", key="btn_clear_lit_dataset_action", help=tr("btn_clear_lit_dataset_help"), use_container_width=True):
+                    if st.button(
+                        f"🗑️ {tr('btn_clear_lit_dataset')}",
+                        key="btn_clear_lit_dataset_action",
+                        help=tr("btn_clear_lit_dataset_help"),
+                        width="stretch",
+                    ):
                         st.session_state["literature_search_results"] = []
                         st.session_state["literature_mined_records"] = []
                         st.session_state["lit_search_offset"] = 0
                         st.session_state["paper_search_offset"] = 0
+                        st.session_state.pop("literature_last_search_warning", None)
+                        st.session_state.pop("literature_last_extraction_warning", None)
+                        st.session_state.pop("cached_mined_lit_hash", None)
                         st.toast(tr("mining_dataset_reset_toast"), icon="🗑️")
                         st.rerun()
 
@@ -2139,118 +2670,238 @@ if tab_step1 is not None and tab_step1.open:
                 # Navigation Controls (Top)
                 col_prev, col_info, col_next = st.columns([1.2, 2.6, 1.2], vertical_alignment="center")
                 with col_prev:
-                    if st.button(f"◀ {tr('pagination_prev')}", key="lit_prev_page_top", disabled=(current_page <= 1), use_container_width=True):
+                    if st.button(
+                        f"◀ {tr('pagination_prev')}",
+                        key="lit_prev_page_top",
+                        disabled=(current_page <= 1),
+                        width="stretch",
+                    ):
                         st.session_state["lit_search_current_page"] = current_page - 1
                         st.rerun()
                 with col_info:
                     st.markdown(
                         f'<div style="text-align: center; font-weight: 600; font-size: 0.92rem; color: inherit; padding: 4px 0;">'
-                        f'{tr("pagination_page_info", page=current_page, total_pages=total_pages, start=start_idx + 1, end=end_idx, total_items=total_items)}'
+                        f'{escape_html(tr("pagination_page_info", page=current_page, total_pages=total_pages, start=start_idx + 1, end=end_idx, total_items=total_items))}'
                         f'</div>',
-                        unsafe_allow_html=True
+                        unsafe_allow_html=True,
                     )
                 with col_next:
-                    if st.button(f"{tr('pagination_next')} ▶", key="lit_next_page_top", disabled=(current_page >= total_pages), use_container_width=True):
+                    if st.button(
+                        f"{tr('pagination_next')} ▶",
+                        key="lit_next_page_top",
+                        disabled=(current_page >= total_pages),
+                        width="stretch",
+                    ):
                         st.session_state["lit_search_current_page"] = current_page + 1
                         st.rerun()
 
                 st.markdown('<div style="margin-bottom: 12px;"></div>', unsafe_allow_html=True)
 
-                # Render 10 Cards for Current Page
+                # Render 10 Cards for Current Page with strict HTML escaping, DOI validation, & persistent expanders
+                seen_page_exp_keys: set = set()
                 for idx in range(start_idx, end_idx):
                     item_rec = mined_records[idx]
                     paper = item_rec["paper"]
-                    ext_item = item_rec["additive"]
+                    paper_additives = item_rec.get("additives") or (
+                        [item_rec["additive"]] if item_rec.get("additive") is not None else []
+                    )
+                    ext_item = paper_additives[0] if paper_additives else None
 
                     authors_str = ", ".join(paper.authors) if paper.authors else "Unknown Authors"
                     venue_str = paper.venue or "Peer-Reviewed Academic Publication"
                     year_str = str(paper.year) if paper.year else "Recent"
                     is_oa = bool(paper.open_access_pdf_url)
                     doi_val = paper.doi or ""
+                    valid_doi = validate_doi(doi_val)
+                    safe_doi_url = build_safe_doi_url(doi_val)
                     citation_cnt = getattr(paper, "citation_count", None)
 
-                    # Detect Royal Society of Chemistry (RSC) papers (DOI prefix 10.1039 or RSC venue)
-                    is_rsc = (doi_val.lower().startswith("10.1039/") or 
-                              "royal society of chemistry" in venue_str.lower() or 
-                              "rsc" in venue_str.lower().split())
+                    is_rsc = (
+                        (valid_doi or "").lower().startswith("10.1039/")
+                        or "royal society of chemistry" in venue_str.lower()
+                        or "rsc" in venue_str.lower().split()
+                    )
 
-                    clean_title = clean_scientific_text(paper.title)
-                    clean_abstract = clean_scientific_text(paper.abstract) if paper.abstract else tr("no_abstract_available")
-                    is_rsc_partial = is_rsc and (not paper.abstract or len(clean_abstract) < 300)
+                    clean_title = clean_scientific_text(paper.title) or (paper.title or "Untitled Paper")
+                    clean_abstract = (
+                        clean_scientific_text(paper.abstract)
+                        if paper.abstract
+                        else tr("no_abstract_available")
+                    )
 
-                    oa_badge = f'<span class="badge-tag badge-green">{tr("badge_open_access")}</span>' if is_oa else f'<span class="badge-tag badge-amber">{tr("badge_subscription")}</span>'
-                    doi_badge = f'<a href="https://doi.org/{doi_val}" target="_blank" style="text-decoration: none;"><span class="badge-tag badge-teal">DOI: {doi_val} ↗</span></a>' if doi_val else ''
-                    cite_badge = f'<span class="badge-tag badge-blue">Cited by {citation_cnt}</span>' if citation_cnt is not None else ''
-                    rsc_badge = f'<span class="badge-tag badge-amber" title="{tr("rsc_abstract_notice")}">⚠️ {tr("badge_rsc_partial_abstract")}</span>' if (is_rsc and len(clean_abstract) < 300) else ''
+                    safe_title = escape_html(clean_title)
+                    safe_authors = escape_html(authors_str)
+                    safe_venue = escape_html(venue_str)
+                    safe_year = escape_html(year_str)
 
-                    badges_list = [b for b in [oa_badge, doi_badge, cite_badge, rsc_badge] if b]
-                    badges_html = " ".join(badges_list)
+                    oa_badge = (
+                        f'<span class="badge-tag badge-green">{escape_html(tr("badge_open_access"))}</span>'
+                        if is_oa
+                        else f'<span class="badge-tag badge-amber">{escape_html(tr("badge_subscription"))}</span>'
+                    )
+                    doi_badge = (
+                        f'<a href="{escape_html(safe_doi_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">'
+                        f'<span class="badge-tag badge-teal">DOI: {escape_html(valid_doi)} ↗</span></a>'
+                        if (valid_doi and safe_doi_url)
+                        else ''
+                    )
+                    cite_badge = (
+                        f'<span class="badge-tag badge-blue">Cited by {int(citation_cnt)}</span>'
+                        if citation_cnt is not None
+                        else ''
+                    )
+                    rsc_badge = (
+                        f'<span class="badge-tag badge-amber" title="{escape_html(tr("rsc_abstract_notice"))}">'
+                        f'⚠️ {escape_html(tr("badge_rsc_partial_abstract"))}</span>'
+                        if (is_rsc and len(clean_abstract) < 300)
+                        else ''
+                    )
+
+                    method_badge = ""
+                    if ext_item is not None:
+                        ext_method = (getattr(ext_item, "extraction_method", None) or "").strip().lower()
+                        if ext_method == "heuristic":
+                            method_badge = '<span class="badge-tag badge-amber">⚠️ Heuristic Fallback</span>'
+                        elif ext_method == "gemini":
+                            method_badge = '<span class="badge-tag badge-green">✨ Gemini AI</span>'
+
+                    badges_html = " ".join(b for b in [oa_badge, doi_badge, cite_badge, method_badge, rsc_badge] if b)
 
                     if ext_item is not None:
-                        ext_name = ext_item.name
+                        safe_ext_name_html = f"<strong>{escape_html(ext_item.name)}</strong>"
                         ext_smiles = ext_item.smiles
-                        has_valid_additive = True
-                        ext_formula = format_chem_formula(get_chemical_formula(ext_smiles, ext_name)) if (ext_smiles or ext_name) else ""
-                        ext_formula_display = f' <span style="font-family: monospace; font-size: 0.88rem; color: #1f77b4;">({ext_formula})</span>' if ext_formula else ""
+                        ext_formula = (
+                            format_chem_formula(get_chemical_formula(ext_smiles, ext_item.name))
+                            if (ext_smiles or ext_item.name)
+                            else ""
+                        )
+                        ext_formula_display = (
+                            f' <span style="font-family: monospace; font-size: 0.88rem; color: #1f77b4;">({escape_html(ext_formula)})</span>'
+                            if ext_formula
+                            else ""
+                        )
 
                         if ext_item.optimal_concentration and ext_item.optimal_concentration.raw_text:
-                            ext_conc_str = clean_scientific_text(ext_item.optimal_concentration.raw_text)
+                            ext_conc_html = escape_html(clean_scientific_text(ext_item.optimal_concentration.raw_text))
                         elif ext_item.optimal_concentration and ext_item.optimal_concentration.value is not None:
-                            ext_conc_str = f"{ext_item.optimal_concentration.value:g} {ext_item.optimal_concentration.unit or 'mM'}"
+                            ext_conc_html = escape_html(
+                                f"{ext_item.optimal_concentration.value:g} {ext_item.optimal_concentration.unit or 'mM'}"
+                            )
                         else:
-                            ext_conc_str = f'<span class="badge-tag badge-amber">⚠️ {tr("card_reported_conc_unspecified")}</span>'
+                            ext_conc_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("card_reported_conc_unspecified"))}</span>'
 
-                        raw_salt = ext_item.battery_context.baseline_electrolyte if (ext_item.battery_context and ext_item.battery_context.baseline_electrolyte) else "Unspecified / Not reported"
-                        is_unspecified_salt = (not raw_salt or "unspecified" in str(raw_salt).lower() or "not reported" in str(raw_salt).lower())
+                        raw_salt = (
+                            ext_item.battery_context.baseline_electrolyte
+                            if (ext_item.battery_context and ext_item.battery_context.baseline_electrolyte)
+                            else "Unspecified / Not reported"
+                        )
+                        is_unspecified_salt = (
+                            not raw_salt
+                            or "unspecified" in str(raw_salt).lower()
+                            or "not reported" in str(raw_salt).lower()
+                        )
                         if is_unspecified_salt:
-                            ext_salt_display = f'<span class="badge-tag badge-amber">⚠️ {tr("baseline_salt_unspecified")}</span>'
+                            ext_salt_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("baseline_salt_unspecified"))}</span>'
                         else:
-                            ext_salt_display = format_chem_formula(raw_salt)
-                        ext_mech_str = clean_scientific_text(", ".join(ext_item.primary_mechanisms) if ext_item.primary_mechanisms else ext_item.mechanism_summary)
+                            ext_salt_html = escape_html(format_chem_formula(raw_salt))
+
+                        ext_mech_raw = clean_scientific_text(
+                            ", ".join(ext_item.primary_mechanisms)
+                            if ext_item.primary_mechanisms
+                            else ext_item.mechanism_summary
+                        )
+                        ext_mech_html = escape_html(ext_mech_raw or tr("card_mechanism_none_or_unspecified"))
+
+                        # Render additional co-additives from multi-additive papers (rec.get("additives"))
+                        co_additives_html = ""
+                        if len(paper_additives) > 1:
+                            co_parts = []
+                            for co_a in paper_additives[1:]:
+                                co_oc = getattr(co_a, "optimal_concentration", None)
+                                co_c = ""
+                                if co_oc and getattr(co_oc, "raw_text", None):
+                                    co_c = f" ({clean_scientific_text(co_oc.raw_text)})"
+                                elif co_oc and getattr(co_oc, "value", None) is not None:
+                                    co_c = f" ({co_oc.value:g} {co_oc.unit or 'mM'})"
+                                co_parts.append(escape_html(f"{co_a.name}{co_c}"))
+                            co_additives_html = (
+                                '<div style="font-size: 0.84rem; color: inherit; margin-top: 3px;">'
+                                f'• <strong>Co-Additives ({len(paper_additives) - 1}):</strong> {", ".join(co_parts)}'
+                                '</div>'
+                            )
                     else:
-                        has_valid_additive = False
-                        ext_name = f'<span class="badge-tag badge-amber">⚠️ {tr("additive_unspecified_in_abstract")}</span>'
+                        safe_ext_name_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("additive_unspecified_in_abstract"))}</span>'
                         ext_formula_display = ""
-                        ext_conc_str = f'<span class="badge-tag badge-amber">⚠️ {tr("card_reported_conc_unspecified")}</span>'
-                        salt_m = re.search(r'(\d+(?:\.\d+)?\s*M)?\s*(ZnSO4|ZnSO₄|Zn\(OTf\)2|Zn\(OTf\)₂|Zn\(TFSI\)2|Zn\(TFSI\)₂|ZnCl2|ZnCl₂|Zn\(ClO4\)2|Zn\(ClO₄\)₂|Zn\(CH3COO\)2|Zn\(CH₃COO\)₂|Zn\(OAc\)2)', clean_abstract, re.IGNORECASE)
+                        ext_conc_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("card_reported_conc_unspecified"))}</span>'
+                        salt_m = re.search(
+                            r'(\d+(?:\.\d+)?\s*M)?\s*(ZnSO4|ZnSO₄|Zn\(OTf\)2|Zn\(OTf\)₂|Zn\(TFSI\)2|Zn\(TFSI\)₂|ZnCl2|ZnCl₂|Zn\(ClO4\)2|Zn\(ClO₄\)₂|Zn\(CH3COO\)2|Zn\(CH₃COO\)₂|Zn\(OAc\)2)',
+                            clean_abstract,
+                            re.IGNORECASE,
+                        )
                         if salt_m:
                             conc_prefix = salt_m.group(1) or ""
-                            ext_salt_display = format_chem_formula(f"{conc_prefix} {salt_m.group(2)}".strip())
+                            ext_salt_html = escape_html(format_chem_formula(f"{conc_prefix} {salt_m.group(2)}".strip()))
                         else:
-                            ext_salt_display = f'<span class="badge-tag badge-amber">⚠️ {tr("baseline_salt_unspecified")}</span>'
-                        ext_mech_str = tr("card_mechanism_none_or_unspecified")
+                            ext_salt_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("baseline_salt_unspecified"))}</span>'
+                        ext_mech_html = escape_html(tr("card_mechanism_none_or_unspecified"))
+                        co_additives_html = ""
 
                     card_html = (
                         f'<div class="literature-paper-card">'
-                        f'<div class="paper-card-title">{clean_title}</div>'
+                        f'<div class="paper-card-title">{safe_title}</div>'
                         f'<div class="paper-card-meta">'
-                        f'<strong>{authors_str}</strong> — <em>{venue_str}</em> ({year_str})'
+                        f'<strong>{safe_authors}</strong> — <em>{safe_venue}</em> ({safe_year})'
                         f'</div>'
                         f'<div style="margin-bottom: 8px;">{badges_html}</div>'
                         f'<div class="paper-analysis-box" style="margin-top: 6px; padding: 10px 14px;">'
                         f'<div style="font-size: 0.98rem; font-weight: 700; margin-bottom: 4px; color: inherit;">'
-                        f'🧪 {tr("card_extracted_additive_label")}: <strong>{ext_name}</strong>{ext_formula_display}'
+                        f'🧪 {escape_html(tr("card_extracted_additive_label"))}: {safe_ext_name_html}{ext_formula_display}'
                         f'</div>'
                         f'<div style="font-size: 0.86rem; color: inherit; margin-bottom: 3px;">'
-                        f'• <strong>{tr("card_reported_conc_label")}:</strong> {ext_conc_str} | <strong>{tr("card_baseline_salt_label")}:</strong> {ext_salt_display}'
+                        f'• <strong>{escape_html(tr("card_reported_conc_label"))}:</strong> {ext_conc_html} | '
+                        f'<strong>{escape_html(tr("card_baseline_salt_label"))}:</strong> {ext_salt_html}'
                         f'</div>'
                         f'<div style="font-size: 0.86rem; color: inherit;">'
-                        f'• <strong>{tr("card_mechanism_label")}:</strong> {ext_mech_str}'
+                        f'• <strong>{escape_html(tr("card_mechanism_label"))}:</strong> {ext_mech_html}'
                         f'</div>'
+                        f'{co_additives_html}'
                         f'</div>'
                         f'</div>'
                     )
                     st.markdown(card_html, unsafe_allow_html=True)
 
-                    with st.expander(f"📄 {tr('view_abstract_label')} — {clean_title[:65]}...", expanded=False):
-                        if is_rsc and len(clean_abstract) < 300:
+                    # Stable paper-ID keyed persistent_expander (survives language switches & reruns, A7-07)
+                    raw_pid = (
+                        str(getattr(paper, "paper_id", "") or "").strip()
+                        or (valid_doi or "")
+                        or hashlib.sha1((paper.title or f"paper_{idx}").encode("utf-8")).hexdigest()[:12]
+                    )
+                    stable_pid = re.sub(r"[^A-Za-z0-9_]+", "_", raw_pid).strip("_")[:48] or f"p_{idx}"
+                    abs_exp_key = f"lit_abs_exp_{stable_pid}"
+                    if abs_exp_key in seen_page_exp_keys:
+                        abs_exp_key = f"{abs_exp_key}_{idx}"
+                    seen_page_exp_keys.add(abs_exp_key)
+
+                    exp_abs = persistent_expander(
+                        f"📄 {tr('view_abstract_label')} — {clean_title[:65]}...",
+                        state_key=abs_exp_key,
+                        default_expanded=False,
+                    )
+                    if exp_abs.open:
+                        with exp_abs:
+                            if is_rsc and len(clean_abstract) < 300:
+                                st.markdown(
+                                    f'<div style="background-color: rgba(255, 193, 7, 0.12); border-left: 4px solid #ffc107; '
+                                    f'padding: 8px 12px; margin-bottom: 10px; border-radius: 4px; font-size: 0.86rem; color: inherit;">'
+                                    f'⚠️ <strong>{escape_html(tr("badge_rsc_partial_abstract"))}:</strong> {escape_html(tr("rsc_abstract_notice"))}'
+                                    f'</div>',
+                                    unsafe_allow_html=True,
+                                )
+                            safe_abstract_html = escape_html(clean_abstract).replace("\n", "<br>")
                             st.markdown(
-                                f'<div style="background-color: rgba(255, 193, 7, 0.12); border-left: 4px solid #ffc107; padding: 8px 12px; margin-bottom: 10px; border-radius: 4px; font-size: 0.86rem; color: inherit;">'
-                                f'⚠️ <strong>{tr("badge_rsc_partial_abstract")}:</strong> {tr("rsc_abstract_notice")}'
-                                f'</div>',
-                                unsafe_allow_html=True
+                                f'<div class="paper-abstract-box">{safe_abstract_html}</div>',
+                                unsafe_allow_html=True,
                             )
-                        st.markdown(f'<div class="paper-abstract-box">{clean_abstract}</div>', unsafe_allow_html=True)
 
                     st.markdown('<div style="margin-bottom: 12px;"></div>', unsafe_allow_html=True)
 
@@ -2259,18 +2910,28 @@ if tab_step1 is not None and tab_step1.open:
                     st.markdown('<div style="margin-top: 14px;"></div>', unsafe_allow_html=True)
                     col_prev_b, col_info_b, col_next_b = st.columns([1.2, 2.6, 1.2], vertical_alignment="center")
                     with col_prev_b:
-                        if st.button(f"◀ {tr('pagination_prev')}", key="lit_prev_page_bot", disabled=(current_page <= 1), use_container_width=True):
+                        if st.button(
+                            f"◀ {tr('pagination_prev')}",
+                            key="lit_prev_page_bot",
+                            disabled=(current_page <= 1),
+                            width="stretch",
+                        ):
                             st.session_state["lit_search_current_page"] = current_page - 1
                             st.rerun()
                     with col_info_b:
                         st.markdown(
                             f'<div style="text-align: center; font-weight: 600; font-size: 0.92rem; color: inherit; padding: 4px 0;">'
-                            f'{tr("pagination_page_info", page=current_page, total_pages=total_pages, start=start_idx + 1, end=end_idx, total_items=total_items)}'
+                            f'{escape_html(tr("pagination_page_info", page=current_page, total_pages=total_pages, start=start_idx + 1, end=end_idx, total_items=total_items))}'
                             f'</div>',
-                            unsafe_allow_html=True
+                            unsafe_allow_html=True,
                         )
                     with col_next_b:
-                        if st.button(f"{tr('pagination_next')} ▶", key="lit_next_page_bot", disabled=(current_page >= total_pages), use_container_width=True):
+                        if st.button(
+                            f"{tr('pagination_next')} ▶",
+                            key="lit_next_page_bot",
+                            disabled=(current_page >= total_pages),
+                            width="stretch",
+                        ):
                             st.session_state["lit_search_current_page"] = current_page + 1
                             st.rerun()
 
@@ -2282,16 +2943,24 @@ if tab_step1 is not None and tab_step1.open:
                         f"➕ {tr('btn_fetch_next_papers', count=fetch_cnt)}",
                         key="btn_fetch_next_papers_bot",
                         help=tr("btn_fetch_next_help"),
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         st.session_state["trigger_literature_fetch_next"] = True
                         st.rerun()
                 with col_bot_f2:
-                    if st.button(f"🗑️ {tr('btn_clear_lit_dataset')}", key="btn_clear_lit_dataset_bot", help=tr("btn_clear_lit_dataset_help"), use_container_width=True):
+                    if st.button(
+                        f"🗑️ {tr('btn_clear_lit_dataset')}",
+                        key="btn_clear_lit_dataset_bot",
+                        help=tr("btn_clear_lit_dataset_help"),
+                        width="stretch",
+                    ):
                         st.session_state["literature_search_results"] = []
                         st.session_state["literature_mined_records"] = []
                         st.session_state["lit_search_offset"] = 0
                         st.session_state["paper_search_offset"] = 0
+                        st.session_state.pop("literature_last_search_warning", None)
+                        st.session_state.pop("literature_last_extraction_warning", None)
+                        st.session_state.pop("cached_mined_lit_hash", None)
                         st.toast(tr("mining_dataset_reset_toast"), icon="🗑️")
                         st.rerun()
 
@@ -2299,25 +2968,32 @@ if tab_step1 is not None and tab_step1.open:
             # -------------------------------------------------------------------------
             # 2. Batch Multi-PDF Document Ingestion & Chemical Entity Extraction
             # -------------------------------------------------------------------------
-            st.markdown(f'<div class="section-title">📄 {tr("sec_batch_pdf_title")}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="section-title">📄 {escape_html(tr("sec_batch_pdf_title"))}</div>',
+                unsafe_allow_html=True,
+            )
             st.caption(tr("sec_batch_pdf_desc"))
             st.info(tr("batch_pdf_online_opt_notice"))
 
-            cur_active_gemini_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-            has_gemini_k = bool(st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))
+            cur_active_gemini_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+            has_gemini_k = bool(_get_active_gemini_api_key())
             if has_gemini_k:
                 st.markdown(
-                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; background: rgba(46, 204, 113, 0.12); border-left: 4px solid #2ecc71; border-radius: 4px; margin-bottom: 8px;">'
-                    f'{tr("engine_status_gemini_active", model=cur_active_gemini_model)}'
+                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; '
+                    f'background: rgba(46, 204, 113, 0.12); border-left: 4px solid #2ecc71; '
+                    f'border-radius: 4px; margin-bottom: 8px;">'
+                    f'{tr("engine_status_gemini_active", model=escape_html(cur_active_gemini_model))}'
                     f'</div>',
-                    unsafe_allow_html=True
+                    unsafe_allow_html=True,
                 )
             else:
                 st.markdown(
-                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; border-radius: 4px; margin-bottom: 8px;">'
+                    f'<div style="font-size: 0.88rem; font-weight: 600; padding: 6px 12px; '
+                    f'background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; '
+                    f'border-radius: 4px; margin-bottom: 8px;">'
                     f'{tr("engine_status_offline_heuristic")}'
                     f'</div>',
-                    unsafe_allow_html=True
+                    unsafe_allow_html=True,
                 )
 
             uploader_version = st.session_state.get("batch_pdf_uploader_version", 0)
@@ -2339,7 +3015,7 @@ if tab_step1 is not None and tab_step1.open:
                 load_sample_pdf_btn = st.button(
                     f"📑 {tr('btn_load_sample_pdf')}",
                     key="btn_load_sample_pdf",
-                    use_container_width=True,
+                    width="stretch",
                     help=tr("btn_load_sample_pdf_help"),
                 )
             else:
@@ -2351,104 +3027,22 @@ if tab_step1 is not None and tab_step1.open:
                     f"⚡ {tr('btn_process_batch_pdfs')}",
                     key="btn_process_batch_pdfs",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                 )
             with col_act2:
                 clear_pdfs_btn = st.button(
                     f"🗑️ {tr('btn_clear_uploaded_pdfs')}",
                     key="btn_clear_uploaded_pdfs",
-                    use_container_width=True,
+                    width="stretch",
                     help=tr("btn_clear_uploaded_pdfs_help"),
                 )
             with col_act3:
-                has_batch_gemini = bool(st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))
-                batch_popover_label = f"🔑 {tr('gemini_api_key_label')} (✅ {tr('gemini_badge_active')})" if has_batch_gemini else f"🔑 {tr('gemini_api_key_label')}"
-                gemini_pop_ver = st.session_state.get("gemini_popover_version", 0)
-                batch_pop_key = f"batch_pdf_gemini_popover_{gemini_pop_ver}" if gemini_pop_ver > 0 else "batch_pdf_gemini_popover"
-                with st.popover(batch_popover_label, use_container_width=True, key=batch_pop_key, help=tr("gemini_popover_button_help")):
-                    if has_batch_gemini:
-                        active_pop_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                        st.markdown(
-                            f'<div style="font-size: 0.88rem; font-weight: 600; padding: 8px 12px; background: rgba(46, 204, 113, 0.15); border-left: 4px solid #2ecc71; border-radius: 4px; margin-bottom: 8px; color: inherit;">'
-                            f'{tr("gemini_popover_active_banner", model=active_pop_model)}'
-                            f'</div>',
-                            unsafe_allow_html=True
-                        )
-                    else:
-                        st.markdown(
-                            f'<div style="font-size: 0.84rem; padding: 6px 10px; background: rgba(241, 196, 15, 0.12); border-left: 4px solid #f1c40f; border-radius: 4px; margin-bottom: 8px; color: inherit;">'
-                            f'{tr("gemini_popover_offline_banner")}'
-                            f'</div>',
-                            unsafe_allow_html=True
-                        )
-                    st.caption(tr("gemini_api_key_help"))
-                    st.markdown(f'<a href="https://aistudio.google.com/" target="_blank" style="font-size: 0.84rem; text-decoration: none; color: #1e88e5; display: inline-block; margin-bottom: 8px;">🔗 {tr("get_free_gemini_key_link")} ↗</a>', unsafe_allow_html=True)
-                    gemini_key_ver = st.session_state.get("gemini_key_version", 0)
-                    batch_k_key = f"batch_pdf_gemini_api_key_input_{gemini_key_ver}" if gemini_key_ver > 0 else "batch_pdf_gemini_api_key_input"
-                    batch_k_val = st.text_input(
-                        tr("gemini_api_key_label"),
-                        value=st.session_state.get("gemini_api_key", ""),
-                        type="password",
-                        key=batch_k_key,
-                        label_visibility="collapsed"
-                    )
-                    if batch_k_val and batch_k_val.strip() and batch_k_val.strip() != st.session_state.get("gemini_api_key", ""):
-                        st.session_state["gemini_api_key"] = batch_k_val.strip()
-
-                    # Gemini Model Selection Dropdown
-                    cur_sel_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                    cur_label = model_id_to_label.get(cur_sel_model, tr("gemini_model_custom_option"))
-                    sel_idx = display_model_options.index(cur_label) if cur_label in display_model_options else 0
-                    batch_model_sel_key = f"batch_pdf_gemini_model_select_{gemini_key_ver}"
-
-                    chosen_label = st.selectbox(
-                        tr("gemini_model_select_label"),
-                        options=display_model_options,
-                        index=0 if batch_model_sel_key in st.session_state else sel_idx,
-                        key=batch_model_sel_key,
-                    )
-                    chosen_opt_id = gemini_model_options_map.get(chosen_label, "gemini-3.5-flash-lite")
-
-                    if chosen_opt_id == "custom":
-                        batch_custom_model_key = f"batch_pdf_gemini_custom_model_input_{gemini_key_ver}"
-                        custom_model_input = st.text_input(
-                            tr("gemini_model_custom_label"),
-                            value=cur_sel_model if cur_sel_model not in gemini_model_options_map.values() else "",
-                            placeholder=tr("gemini_model_custom_placeholder"),
-                            key=batch_custom_model_key,
-                        ).strip()
-                        if custom_model_input:
-                            st.session_state["gemini_selected_model"] = custom_model_input
-                            st.session_state["_last_synced_gemini_model"] = custom_model_input
-
-                    st.markdown(tr("gemini_quota_card_html"), unsafe_allow_html=True)
-                    st.caption(f"🔒 {tr('gemini_security_notice')}")
-                    col_bk_save, col_bk_clear = st.columns(2)
-                    with col_bk_save:
-                        if st.button(f"💾 {tr('btn_save_key')}", key="btn_save_batch_gemini_key", use_container_width=True):
-                            if batch_k_val and batch_k_val.strip():
-                                stripped_bk = batch_k_val.strip()
-                                if not (stripped_bk.startswith("AIzaSy") and len(stripped_bk) >= 30):
-                                    st.warning(tr("invalid_gemini_key_format_error"))
-                                st.session_state["gemini_api_key"] = stripped_bk
-                                st.toast(tr("key_saved_toast"), icon="🔑")
-                            else:
-                                st.session_state["gemini_api_key"] = ""
-                            st.session_state["gemini_popover_version"] = gemini_pop_ver + 1
-                            st.session_state["_close_gemini_popover"] = True
-                            st.rerun()
-                    with col_bk_clear:
-                        if st.button(f"🗑️ {tr('btn_clear_key')}", key="btn_clear_batch_gemini_key", use_container_width=True):
-                            st.session_state["gemini_api_key"] = ""
-                            st.session_state["gemini_key_version"] = gemini_key_ver + 1
-                            st.session_state["gemini_popover_version"] = gemini_pop_ver + 1
-                            st.session_state["_close_gemini_popover"] = True
-                            st.toast(tr("key_cleared_toast"), icon="🗑️")
-                            st.rerun()
+                _render_gemini_settings_popover("batch_pdf")
 
             if clear_pdfs_btn:
                 st.session_state["batch_pdf_uploader_version"] = uploader_version + 1
                 st.session_state["batch_pdf_extractions"] = []
+                st.session_state.pop("cached_batch_pdf_hash", None)
                 if st.session_state.get("suggested_source") == "pdf_database":
                     st.session_state["mined_literature_additives"] = []
                     st.session_state["extracted_additives"] = []
@@ -2467,88 +3061,163 @@ if tab_step1 is not None and tab_step1.open:
                 st.session_state["show_formulation_reminder_modal"] = False
                 files_to_process = []
                 if load_sample_pdf_btn:
-                    sample_pdf_file = Path(__file__).resolve().parent / "samples" / "sample_zib_paper.pdf"
-                    if sample_pdf_file.exists():
-                        import io
-                        sample_bytes = sample_pdf_file.read_bytes()
+                    if _SAMPLE_PDF_PATH.exists():
+                        sample_bytes = _SAMPLE_PDF_PATH.read_bytes()
                         sample_stream = io.BytesIO(sample_bytes)
-                        sample_stream.name = "sample_zib_paper.pdf"
+                        sample_stream.name = _SAMPLE_PDF_PATH.name
                         files_to_process = [sample_stream]
+                    else:
+                        st.error(
+                            f"Benchmark sample PDF not found at `{_SAMPLE_PDF_PATH.name}`. "
+                            "Please upload a research paper PDF manually."
+                        )
                 elif uploaded_pdfs:
                     files_to_process = list(uploaded_pdfs)
 
                 if files_to_process:
                     progress_bar = st.progress(0.0)
                     status_text = st.empty()
-                    batch_results = []
-                    extracted_additives_list = []
-                    active_model = st.session_state.get("gemini_selected_model", "gemini-3.5-flash-lite")
-                    active_batch_gemini_key = st.session_state.get("gemini_api_key") or (batch_k_val.strip() if 'batch_k_val' in locals() and batch_k_val else None) or os.environ.get("GEMINI_API_KEY")
+                    batch_results: List[Dict[str, Any]] = []
+                    extracted_additives_list: List[Any] = []
+                    pdf_errors: List[str] = []
+                    active_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+                    active_batch_gemini_key = _get_active_gemini_api_key()
                     extractor = PaperExtractor(api_key=active_batch_gemini_key, model_name=active_model)
-                    lit_engine = LiteratureDiscoveryEngine(gemini_api_key=active_batch_gemini_key, llm_model=active_model)
+                    lit_engine = LiteratureDiscoveryEngine(
+                        gemini_api_key=active_batch_gemini_key,
+                        llm_model=active_model,
+                    )
 
+                    # Stage 1: Parse PDFs and extract additives (NO PubChem lookup inside loop -> deduplicated!)
                     for i, pdf_item in enumerate(files_to_process):
                         fname = getattr(pdf_item, "name", f"document_{i+1}.pdf")
-                        status_text.markdown(f"🔄 {tr('batch_pdf_progress_text', filename=fname, current=i+1, total=len(files_to_process))}")
+                        status_text.markdown(
+                            f"🔄 {tr('batch_pdf_progress_text', filename=fname, current=i+1, total=len(files_to_process))}"
+                        )
                         pct_step = 0.05 + 0.65 * (i / len(files_to_process))
-                        progress_bar.progress(pct_step, text=f"🔄 {tr('batch_pdf_progress_text', filename=fname, current=i+1, total=len(files_to_process))}")
+                        progress_bar.progress(
+                            pct_step,
+                            text=f"🔄 {tr('batch_pdf_progress_text', filename=fname, current=i+1, total=len(files_to_process))}",
+                        )
 
-                        raw_text = extractor.extract_text_from_pdf(pdf_item)
-                        additives, summary = extractor.extract_from_text(raw_text)
+                        try:
+                            raw_text = extractor.extract_text_from_pdf(pdf_item)
+                            additives, summary = extractor.extract_from_text(raw_text)
+                            if active_batch_gemini_key and getattr(extractor, "last_error", None):
+                                pdf_errors.append(f"{fname}: Gemini fallback ({str(extractor.last_error)[:120]})")
+                        except Exception as pdf_exc:
+                            logger.warning("Failed to parse/extract PDF '%s': %s", fname, pdf_exc)
+                            err_msg = f"Failed to parse '{fname}': {pdf_exc}"
+                            pdf_errors.append(err_msg)
+                            batch_results.append({
+                                "filename": fname,
+                                "additive": None,
+                                "suggested_analogue": None,
+                                "summary": err_msg,
+                                "parse_error": True,
+                            })
+                            progress_bar.progress(0.05 + 0.65 * ((i + 1) / len(files_to_process)))
+                            continue
 
                         if not additives:
                             batch_results.append({
                                 "filename": fname,
                                 "additive": None,
                                 "suggested_analogue": None,
-                                "summary": summary or tr("no_additive_identified_desc")
+                                "summary": summary or tr("no_additive_identified_desc"),
                             })
                         else:
                             for add in additives:
-                                analogues = lit_engine.recommend_candidates_for_additive(add, top_n=1)
-                                top_analogue = analogues[0] if analogues else None
                                 batch_results.append({
                                     "filename": fname,
                                     "additive": add,
-                                    "suggested_analogue": top_analogue,
-                                    "summary": summary
+                                    "suggested_analogue": None,
+                                    "summary": summary,
                                 })
                                 extracted_additives_list.append(add)
 
                         progress_bar.progress(0.05 + 0.65 * ((i + 1) / len(files_to_process)))
 
+                    # Stage 2: Single deduplicated PubChem + RDKit Two-Tier lookup across unique extracted additives
                     if extracted_additives_list:
                         progress_bar.progress(0.75, text=f"🧪 {tr('mining_stage_pubchem')}...")
                         u_pdf = []
-                        s_pdf = set()
+                        s_pdf_keys = set()
                         for a in extracted_additives_list:
                             if a and getattr(a, "name", None):
-                                nl = a.name.lower().strip()
-                                if nl not in s_pdf:
-                                    s_pdf.add(nl)
+                                oc = getattr(a, "optimal_concentration", None)
+                                bc = getattr(a, "battery_context", None)
+                                ck = normalize_condition_key(
+                                    a.name,
+                                    getattr(oc, "value", None) if oc else None,
+                                    getattr(bc, "baseline_electrolyte", None) if bc else None,
+                                    unit=getattr(oc, "unit", None) if oc else None,
+                                )
+                                if ck not in s_pdf_keys:
+                                    s_pdf_keys.add(ck)
                                     u_pdf.append(a)
                         progress_bar.progress(0.85, text=f"🧠 {tr('mining_stage_consensus')}...")
-                        t1_cands, t2_cands = lit_engine.generate_two_tier_candidates(u_pdf, use_pubchem=True)
-                        for tc in t1_cands:
-                            tc.similarity_metric = "Batch PDF Ingestion"
-                            matched_fname = next((item["filename"] for item in batch_results if item.get("additive") and item["additive"].name.lower() == tc.name.lower()), "Batch Ingested PDF")
-                            tc.rationale = f"Extracted from batch literature PDF: {matched_fname}"
-                        _merge_candidates_into_session(t1_cands, t2_cands)
-                        st.session_state["extracted_additives"] = u_pdf
-                        st.session_state["suggested_source"] = "pdf_database"
-                        if len(u_pdf) >= 1 and not is_formulation_reminder_hidden():
-                            st.session_state["show_formulation_reminder_modal"] = True
+                        try:
+                            t1_cands, t2_cands = lit_engine.generate_two_tier_candidates(u_pdf, use_pubchem=True)
+                            for tc in t1_cands:
+                                tc.similarity_metric = "Batch PDF Ingestion"
+                                tc.provenance = "batch_pdf"
+                                matched_fname = next(
+                                    (
+                                        item["filename"]
+                                        for item in batch_results
+                                        if item.get("additive") and item["additive"].name.lower() == tc.name.lower()
+                                    ),
+                                    "Batch Ingested PDF",
+                                )
+                                tc.rationale = f"Extracted from batch literature PDF: {matched_fname}"
+                            for tc2 in t2_cands:
+                                tc2.provenance = tc2.provenance or "curated"
+
+                            # Map top Tier-2 analogue back onto each Batch PDF row without repeating PubChem calls
+                            top_by_parent: Dict[str, CandidateMolecule] = {}
+                            for tc2 in t2_cands:
+                                p_nm = (getattr(tc2, "parent_scaffold_name", None) or "").lower().strip()
+                                if p_nm and p_nm not in top_by_parent:
+                                    top_by_parent[p_nm] = tc2
+                            fallback_sugg = t2_cands[0] if t2_cands else None
+                            for item in batch_results:
+                                add_obj = item.get("additive")
+                                if add_obj is not None:
+                                    item["suggested_analogue"] = top_by_parent.get(
+                                        add_obj.name.lower().strip(), fallback_sugg
+                                    )
+
+                            _merge_candidates_into_session(t1_cands, t2_cands)
+                            st.session_state["extracted_additives"] = u_pdf
+                            st.session_state["suggested_source"] = "pdf_database"
+                            if len(u_pdf) >= 1 and not is_formulation_reminder_hidden():
+                                st.session_state["show_formulation_reminder_modal"] = True
+                        except Exception as tier_exc:
+                            logger.exception("Batch PDF candidate generation failed")
+                            st.error(f"Candidate structure resolution failed: {tier_exc}")
                     else:
                         st.session_state["extracted_additives"] = []
                         st.session_state["suggested_source"] = "none"
 
-                    progress_bar.progress(1.0, text=tr("batch_pdf_success_notice", docs_count=len(files_to_process), additives_count=len(extracted_additives_list)))
+                    if pdf_errors:
+                        st.error("PDF processing warnings/errors:\n- " + "\n- ".join(pdf_errors))
+
+                    progress_bar.progress(
+                        1.0,
+                        text=tr("batch_pdf_success_notice", docs_count=len(files_to_process), additives_count=len(extracted_additives_list)),
+                    )
                     st.session_state["batch_pdf_extractions"] = batch_results
-                    status_text.markdown(f"✅ {tr('batch_pdf_success_notice', docs_count=len(files_to_process), additives_count=len(extracted_additives_list))}")
+                    status_text.markdown(
+                        f"✅ {tr('batch_pdf_success_notice', docs_count=len(files_to_process), additives_count=len(extracted_additives_list))}"
+                    )
 
             batch_saved = st.session_state.get("batch_pdf_extractions", [])
             if batch_saved:
-                st.markdown(f'<div class="section-title">{tr("batch_summary_title")}</div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="section-title">{escape_html(tr("batch_summary_title"))}</div>',
+                    unsafe_allow_html=True,
+                )
                 st.caption(tr("batch_summary_caption"))
 
                 # Interactive DataFrame summary table
@@ -2565,12 +3234,24 @@ if tab_step1 is not None and tab_step1.open:
                         else:
                             conc_str = tr("card_reported_conc_unspecified")
 
-                        raw_salt = add.battery_context.baseline_electrolyte if (add.battery_context and add.battery_context.baseline_electrolyte) else "Unspecified / Not reported"
-                        is_unspec_salt = (not raw_salt or "unspecified" in str(raw_salt).lower() or "not reported" in str(raw_salt).lower())
+                        raw_salt = (
+                            add.battery_context.baseline_electrolyte
+                            if (add.battery_context and add.battery_context.baseline_electrolyte)
+                            else "Unspecified / Not reported"
+                        )
+                        is_unspec_salt = (
+                            not raw_salt
+                            or "unspecified" in str(raw_salt).lower()
+                            or "not reported" in str(raw_salt).lower()
+                        )
                         base_salt = tr("baseline_salt_unspecified") if is_unspec_salt else raw_salt
                         mechs_str = ", ".join(add.primary_mechanisms) if add.primary_mechanisms else (add.mechanism_summary or "")
                         sugg_source = "PubChem" if (sugg and "PubChem" in sugg.similarity_metric) else "Curated"
-                        sugg_str = f"{sugg.name} ({get_chemical_formula(sugg.smiles, sugg.name)}) [Sim: {sugg.similarity_score:.2f} | {sugg_source}]" if sugg else "—"
+                        sugg_str = (
+                            f"{sugg.name} ({get_chemical_formula(sugg.smiles, sugg.name)}) [Sim: {sugg.similarity_score:.2f} | {sugg_source}]"
+                            if sugg
+                            else "—"
+                        )
                         summary_table_rows.append({
                             tr("col_pdf_filename"): item["filename"],
                             tr("col_pdf_additive"): add.name,
@@ -2603,13 +3284,18 @@ if tab_step1 is not None and tab_step1.open:
                         tr("col_pdf_suggested_additive"): st.column_config.TextColumn(tr("col_pdf_suggested_additive"), width="medium"),
                     },
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                     height=min(240, 45 + len(summary_table_rows) * 35),
+                    alt="Summary table of electrolyte additives, concentrations, baseline salts, and mechanisms extracted from uploaded PDFs",
                 )
 
                 col_b_dl1, col_b_dl2 = st.columns(2)
-                batch_cache_key = tuple((item.get("filename", ""), getattr(item.get("additive"), "name", "")) for item in batch_saved)
-                if st.session_state.get("cached_batch_pdf_key") == batch_cache_key and "cached_batch_pdf_csv" in st.session_state and "cached_batch_pdf_xlsx" in st.session_state:
+                batch_cache_hash = _hash_mined_records(batch_saved)
+                if (
+                    st.session_state.get("cached_batch_pdf_hash") == batch_cache_hash
+                    and "cached_batch_pdf_csv" in st.session_state
+                    and "cached_batch_pdf_xlsx" in st.session_state
+                ):
                     b_csv_bytes = st.session_state["cached_batch_pdf_csv"]
                     b_xlsx_bytes = st.session_state["cached_batch_pdf_xlsx"]
                 else:
@@ -2617,7 +3303,7 @@ if tab_step1 is not None and tab_step1.open:
                     b_xlsx_bytes = generate_mined_literature_xlsx(batch_saved)
                     st.session_state["cached_batch_pdf_csv"] = b_csv_bytes
                     st.session_state["cached_batch_pdf_xlsx"] = b_xlsx_bytes
-                    st.session_state["cached_batch_pdf_key"] = batch_cache_key
+                    st.session_state["cached_batch_pdf_hash"] = batch_cache_hash
                 with col_b_dl1:
                     st.download_button(
                         f"📥 {tr('btn_download_batch_pdf_csv')}",
@@ -2625,7 +3311,7 @@ if tab_step1 is not None and tab_step1.open:
                         file_name=f"MAP_Batch_PDF_Summary_{len(batch_saved)}Docs.csv",
                         mime="text/csv",
                         key="btn_dl_batch_pdf_csv",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with col_b_dl2:
                     st.download_button(
@@ -2634,23 +3320,25 @@ if tab_step1 is not None and tab_step1.open:
                         file_name=f"MAP_Batch_PDF_Dossier_{len(batch_saved)}Docs.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key="btn_dl_batch_pdf_xlsx",
-                        use_container_width=True,
+                        width="stretch",
                     )
 
-                # Detailed Cards with Direct "Apply as Active Additive" Action Buttons
+                # Detailed Cards with Direct "Apply as Active Additive" Action Buttons (strict HTML escaping)
                 for b_idx, item in enumerate(batch_saved):
                     add = item["additive"]
                     fname = item["filename"]
                     sugg = item.get("suggested_analogue")
+                    safe_fname = escape_html(fname)
 
                     if add is None:
+                        safe_sum = escape_html(item.get("summary") or tr("no_additive_identified_desc"))
                         card_html = (
                             f'<div class="callout-box" style="border-left-color: #f7b731; margin-bottom: 12px;">'
                             f'<div style="font-size: 0.95rem; font-weight: 700; color: inherit; margin-bottom: 4px;">'
-                            f'📄 <em>{fname}</em> ➔ ⚠️ {tr("no_additive_identified_title")}'
+                            f'📄 <em>{safe_fname}</em> ➔ ⚠️ {escape_html(tr("no_additive_identified_title"))}'
                             f'</div>'
                             f'<div style="font-size: 0.85rem; color: inherit;">'
-                            f'{item.get("summary", tr("no_additive_identified_desc"))}'
+                            f'{safe_sum}'
                             f'</div>'
                             f'</div>'
                         )
@@ -2658,55 +3346,81 @@ if tab_step1 is not None and tab_step1.open:
                         continue
 
                     formula = format_chem_formula(get_chemical_formula(add.smiles or "", add.name))
-                    formula_disp = f" ({formula})" if formula else ""
+                    formula_disp = f" ({escape_html(formula)})" if formula else ""
                     if add.optimal_concentration and add.optimal_concentration.raw_text:
-                        conc_str = clean_scientific_text(add.optimal_concentration.raw_text)
+                        conc_html = escape_html(clean_scientific_text(add.optimal_concentration.raw_text))
                     elif add.optimal_concentration and add.optimal_concentration.value is not None:
-                        conc_str = f"{add.optimal_concentration.value:g} {add.optimal_concentration.unit or 'mM'}"
+                        conc_html = escape_html(
+                            f"{add.optimal_concentration.value:g} {add.optimal_concentration.unit or 'mM'}"
+                        )
                     else:
-                        conc_str = f'<span class="badge-tag badge-amber">⚠️ {tr("card_reported_conc_unspecified")}</span>'
+                        conc_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("card_reported_conc_unspecified"))}</span>'
 
-                    raw_salt = add.battery_context.baseline_electrolyte if (add.battery_context and add.battery_context.baseline_electrolyte) else "Unspecified / Not reported"
-                    is_unspec_salt = (not raw_salt or "unspecified" in str(raw_salt).lower() or "not reported" in str(raw_salt).lower())
+                    raw_salt = (
+                        add.battery_context.baseline_electrolyte
+                        if (add.battery_context and add.battery_context.baseline_electrolyte)
+                        else "Unspecified / Not reported"
+                    )
+                    is_unspec_salt = (
+                        not raw_salt
+                        or "unspecified" in str(raw_salt).lower()
+                        or "not reported" in str(raw_salt).lower()
+                    )
                     if is_unspec_salt:
-                        salt_display = f'<span class="badge-tag badge-amber">⚠️ {tr("baseline_salt_unspecified")}</span>'
+                        salt_html = f'<span class="badge-tag badge-amber">⚠️ {escape_html(tr("baseline_salt_unspecified"))}</span>'
                     else:
-                        salt_display = format_chem_formula(raw_salt)
+                        salt_html = escape_html(format_chem_formula(raw_salt))
 
-                    mechs_str = format_chem_formula(clean_scientific_text(", ".join(add.primary_mechanisms) if add.primary_mechanisms else add.mechanism_summary))
+                    mechs_str = format_chem_formula(
+                        clean_scientific_text(
+                            ", ".join(add.primary_mechanisms) if add.primary_mechanisms else add.mechanism_summary
+                        )
+                    )
                     evidence = clean_scientific_text(add.extraction_evidence or add.mechanism_summary or item.get("summary", ""))
+                    pdf_ext_method = (getattr(add, "extraction_method", None) or "").strip().lower()
+                    pdf_method_badge = (
+                        '<span class="badge-tag badge-amber">⚠️ Heuristic Fallback</span>'
+                        if pdf_ext_method == "heuristic"
+                        else ('<span class="badge-tag badge-green">✨ Gemini AI</span>' if pdf_ext_method == "gemini" else "")
+                    )
 
                     sugg_section_html = ""
                     if sugg:
                         sugg_formula = format_chem_formula(get_chemical_formula(sugg.smiles, sugg.name))
-                        source_badge = '<span class="badge-tag badge-teal">PubChem Live</span>' if 'PubChem' in sugg.similarity_metric else '<span class="badge-tag badge-teal">Curated Database</span>'
+                        source_badge = (
+                            '<span class="badge-tag badge-teal">PubChem Live</span>'
+                            if 'PubChem' in sugg.similarity_metric
+                            else '<span class="badge-tag badge-teal">Curated Database</span>'
+                        )
                         sugg_esol_ok, _ = is_esol_applicable(sugg.smiles, sugg.logs) if sugg.smiles else (False, "")
                         sugg_logs_disp = f"{sugg.logs:.2f}" if (sugg.logs is not None and sugg_esol_ok) else "N/A"
                         sugg_section_html = (
                             f'<div style="margin-top: 8px; padding-top: 6px; border-top: 1px dashed rgba(128,128,128,0.3); font-size: 0.88rem;">'
-                            f'✨ <strong>{tr("suggested_analogue_card_label")}:</strong> <strong>{sugg.name}</strong> ({sugg_formula}) {source_badge} '
+                            f'✨ <strong>{escape_html(tr("suggested_analogue_card_label"))}:</strong> '
+                            f'<strong>{escape_html(sugg.name)}</strong> ({escape_html(sugg_formula)}) {source_badge} '
                             f'— <span class="badge-tag badge-purple">Tanimoto: {sugg.similarity_score:.2f}</span> '
-                            f'<span class="badge-tag badge-blue">Delaney ESOL LogS: {sugg_logs_disp}</span>'
-                            f'<div style="font-size: 0.80rem; margin-top: 2px;"><em>{clean_scientific_text(sugg.rationale or "")}</em></div>'
+                            f'<span class="badge-tag badge-blue">Delaney ESOL LogS: {escape_html(sugg_logs_disp)}</span>'
+                            f'<div style="font-size: 0.80rem; margin-top: 2px;"><em>{escape_html(clean_scientific_text(sugg.rationale or ""))}</em></div>'
                             f'</div>'
                         )
 
                     card_html = (
                         f'<div class="paper-analysis-box">'
-                        f'<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">'
+                        f'<div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">'
                         f'<div style="font-size: 1.0rem; font-weight: 700; color: inherit;">'
-                        f'📄 <em>{fname}</em> ➔ <strong>{add.name}</strong>{formula_disp}'
+                        f'📄 <em>{safe_fname}</em> ➔ <strong>{escape_html(add.name)}</strong>{formula_disp}'
                         f'</div>'
-                        f'<span class="badge-tag badge-teal">{salt_display}</span>'
+                        f'<div>{pdf_method_badge} <span class="badge-tag badge-teal">{salt_html}</span></div>'
                         f'</div>'
                         f'<div style="font-size: 0.88rem; color: inherit; margin-bottom: 4px;">'
-                        f'• <strong>{tr("extracted_optimal_conc")}:</strong> {conc_str} | <strong>{tr("extracted_baseline_salt")}:</strong> {salt_display}'
+                        f'• <strong>{escape_html(tr("extracted_optimal_conc"))}:</strong> {conc_html} | '
+                        f'<strong>{escape_html(tr("extracted_baseline_salt"))}:</strong> {salt_html}'
                         f'</div>'
                         f'<div style="font-size: 0.88rem; color: inherit; margin-bottom: 6px;">'
-                        f'• <strong>{tr("extracted_mechanisms")}:</strong> {mechs_str}'
+                        f'• <strong>{escape_html(tr("extracted_mechanisms"))}:</strong> {escape_html(mechs_str)}'
                         f'</div>'
                         f'<div style="font-size: 0.82rem; color: inherit;">'
-                        f'<em>{evidence}</em>'
+                        f'<em>{escape_html(evidence)}</em>'
                         f'</div>'
                         f'{sugg_section_html}'
                         f'</div>'
@@ -2719,36 +3433,60 @@ if tab_step1 is not None and tab_step1.open:
                             f"🚀 {tr('btn_apply_pdf_additive')}: {add.name}",
                             key=f"btn_apply_pdf_{b_idx}",
                             type="primary",
-                            use_container_width=True,
-                            help=tr("btn_apply_pdf_additive_help")
+                            width="stretch",
+                            help=tr("btn_apply_pdf_additive_help"),
                         ):
                             ext_name = add.name
                             ext_smiles = add.smiles
                             if not ext_smiles:
-                                matching = next((a["smiles"] for a in CURATED_ZIB_ADDITIVES if a["name"].lower() == ext_name.lower()), None)
+                                matching = next(
+                                    (a["smiles"] for a in CURATED_ZIB_ADDITIVES if a["name"].lower() == ext_name.lower()),
+                                    None,
+                                )
                                 ext_smiles = matching or ""
-                            sim_engine = get_similarity_engine()
-                            desc = sim_engine.calculate_descriptors(ext_smiles) if ext_smiles else None
+                            mol_pdf = Chem.MolFromSmiles(ext_smiles, sanitize=True) if ext_smiles else None
+                            if mol_pdf is not None and mol_pdf.GetNumAtoms() == 0:
+                                mol_pdf = None
+                            desc = compute_mol_descriptors(mol_pdf) if mol_pdf is not None else None
                             mw_pdf = desc["molecular_weight"] if desc else None
+                            esol = desc["logs"] if (desc and desc.get("esol_applicable")) else None
 
                             has_rep_conc = bool(add.optimal_concentration and add.optimal_concentration.value is not None)
+                            unit_warn_pdf: Optional[str] = None
                             if has_rep_conc:
-                                _conv_pdf_c, _conv_pdf_u = convert_concentration_to_mM(
-                                    add.optimal_concentration.value,
-                                    add.optimal_concentration.unit,
+                                ext_conc, pub_raw_pdf, pub_unit_pdf, is_molar_pdf, unit_warn_pdf = resolve_concentration_to_mM(
+                                    value=add.optimal_concentration.value,
+                                    unit=add.optimal_concentration.unit,
+                                    smiles=ext_smiles or None,
                                     mw=mw_pdf,
                                     raw_text=add.optimal_concentration.raw_text,
+                                    fallback_conc_mM=10.0,
                                 )
-                                rep_conc_val = float(_conv_pdf_c) if _conv_pdf_c is not None else float(add.optimal_concentration.value)
-                                rep_conc_unit = _conv_pdf_u or "mM"
-                                ext_conc = rep_conc_val
+                                if is_molar_pdf:
+                                    rep_conc_val = float(ext_conc)
+                                    rep_conc_unit = "mM"
+                                else:
+                                    # Preserve exact reported wt%/vol% on CandidateMolecule; never stamp 'mM'
+                                    rep_conc_val = float(pub_raw_pdf)
+                                    rep_conc_unit = pub_unit_pdf
                             else:
                                 rep_conc_val = None
                                 rep_conc_unit = None
-                                ext_conc = 15.0
+                                pub_raw_pdf = 10.0
+                                pub_unit_pdf = "mM"
+                                is_molar_pdf = False
+                                ext_conc = 10.0
 
-                            raw_salt_apply = add.battery_context.baseline_electrolyte if (add.battery_context and add.battery_context.baseline_electrolyte) else "Unspecified / Not reported"
-                            is_unspec_apply = (not raw_salt_apply or "unspecified" in str(raw_salt_apply).lower() or "not reported" in str(raw_salt_apply).lower())
+                            raw_salt_apply = (
+                                add.battery_context.baseline_electrolyte
+                                if (add.battery_context and add.battery_context.baseline_electrolyte)
+                                else "Unspecified / Not reported"
+                            )
+                            is_unspec_apply = (
+                                not raw_salt_apply
+                                or "unspecified" in str(raw_salt_apply).lower()
+                                or "not reported" in str(raw_salt_apply).lower()
+                            )
                             ext_salt = "2 M ZnSO4" if is_unspec_apply else format_chem_formula(raw_salt_apply)
                             cand_salt_store = "Unspecified / Not reported" if is_unspec_apply else format_chem_formula(raw_salt_apply)
 
@@ -2760,7 +3498,6 @@ if tab_step1 is not None and tab_step1.open:
                             existing_t1 = st.session_state.get("mined_literature_additives", [])
                             found_t1 = next((c for c in existing_t1 if c.name.lower() == ext_name.lower()), None)
                             if not found_t1:
-                                esol = desc["logs"] if desc and "logs" in desc else None
                                 new_t1 = CandidateMolecule(
                                     name=ext_name,
                                     smiles=ext_smiles,
@@ -2777,19 +3514,24 @@ if tab_step1 is not None and tab_step1.open:
                                     reported_concentration_unit=rep_conc_unit,
                                     parent_baseline_electrolyte=cand_salt_store,
                                     is_literature_additive=True,
+                                    provenance="batch_pdf",
                                     rationale=f"Extracted from batch literature PDF: {fname}",
                                 )
                                 existing_t1.insert(0, new_t1)
                                 st.session_state["mined_literature_additives"] = existing_t1
                             else:
                                 found_t1.similarity_metric = "Batch PDF Ingestion"
+                                found_t1.provenance = "batch_pdf"
                                 found_t1.rationale = f"Extracted from batch literature PDF: {fname}"
                                 found_t1.reported_concentration = rep_conc_val
                                 found_t1.reported_concentration_unit = rep_conc_unit
                                 found_t1.parent_baseline_electrolyte = cand_salt_store
+                                found_t1.logs = esol
 
                             st.session_state["active_step2_tier_tab"] = "tier1"
-                            st.session_state["is_active_baseline_unspecified"] = (not has_rep_conc or is_unspec_apply)
+                            st.session_state["is_active_baseline_unspecified"] = (
+                                (not has_rep_conc) or is_unspec_apply or bool(unit_warn_pdf)
+                            )
                             st.session_state["tab2_mol_select"] = ext_name
                             st.session_state["_last_inspect_mol_select"] = ext_name
                             st.session_state["selected_additive_name"] = ext_name
@@ -2807,34 +3549,58 @@ if tab_step1 is not None and tab_step1.open:
                             st.session_state["tab2_custom_additive_name_input"] = ext_name
                             st.session_state["tab2_custom_smiles_input"] = ext_smiles
                             st.session_state["last_suggested_choice"] = st.session_state.get("selected_suggested_idx", 0)
-                            st.session_state["published_conc_input"] = ext_conc
+                            st.session_state["published_conc_input"] = float(ext_conc)
                             st.session_state["parent_electrolyte_input"] = ext_salt
 
-                            sync_custom_formulation_pipeline(
-                                additive_name=ext_name,
-                                published_conc_mM=ext_conc,
-                                parent_electrolyte=ext_salt,
-                                target_electrolyte=selected_target_salt,
-                                smiles=ext_smiles,
-                                doe_method=doe_method,
-                                num_samples=num_doe_samples,
-                                seed=42,
-                                rack_format=rack_format,
-                                total_volume_uL=total_vol_ul,
-                                session_state=st.session_state,
-                            )
-                            st.session_state["bridged_additive_name"] = ext_name
-                            toast_pdf_conc = f"{ext_conc:.1f} mM" if has_rep_conc else f"{ext_conc:.1f} mM (assumed)"
-                            st.session_state["last_extracted_notice"] = tr("extraction_success_toast", name=ext_name, conc=toast_pdf_conc, parent=format_chem_formula(ext_salt))
-                            st.rerun()
+                            sync_pdf_ok = False
+                            try:
+                                new_anchor_pdf, _, _ = sync_custom_formulation_pipeline(
+                                    additive_name=ext_name,
+                                    published_conc_mM=float(ext_conc),
+                                    parent_electrolyte=ext_salt,
+                                    target_electrolyte=selected_target_salt,
+                                    smiles=ext_smiles,
+                                    doe_method=doe_method,
+                                    num_samples=num_doe_samples,
+                                    seed=bo_oracle_seed,
+                                    rack_format=rack_format,
+                                    total_volume_uL=total_vol_ul,
+                                    session_state=st.session_state,
+                                    update_custom=(not is_demo),
+                                )
+                                if unit_warn_pdf:
+                                    new_anchor_pdf.unit_conversion_warning = unit_warn_pdf
+                                    new_anchor_pdf.published_unit = pub_unit_pdf
+                                    new_anchor_pdf.published_concentration = float(pub_raw_pdf)
+                                    st.session_state["unit_conversion_warning"] = unit_warn_pdf
+                                else:
+                                    st.session_state.pop("unit_conversion_warning", None)
+                                st.session_state["bridged_additive_name"] = ext_name
+                                if has_rep_conc and is_molar_pdf:
+                                    toast_pdf_conc = f"{ext_conc:.1f} mM"
+                                elif has_rep_conc and not is_molar_pdf:
+                                    toast_pdf_conc = f"{pub_raw_pdf:g} {pub_unit_pdf} (exploratory {ext_conc:.1f} mM)"
+                                else:
+                                    toast_pdf_conc = f"{ext_conc:.1f} mM (assumed)"
+                                st.session_state["last_extracted_notice"] = tr(
+                                    "extraction_success_toast",
+                                    name=ext_name,
+                                    conc=toast_pdf_conc,
+                                    parent=format_chem_formula(ext_salt),
+                                )
+                                sync_pdf_ok = True
+                            except Exception as sync_exc:
+                                st.error(f"Failed to synchronize formulation pipeline for '{ext_name}': {sync_exc}")
+                            if sync_pdf_ok:
+                                st.rerun()
 
                     with col_b_act2:
                         if sugg:
                             if st.button(
                                 f"✨ {tr('btn_apply_suggested_pdf_additive', name=sugg.name)}",
                                 key=f"btn_apply_sugg_{b_idx}",
-                                use_container_width=True,
-                                help=tr("btn_apply_suggested_pdf_additive_help")
+                                width="stretch",
+                                help=tr("btn_apply_suggested_pdf_additive_help"),
                             ):
                                 custom_list = st.session_state.get("custom_additives", [])
                                 if not any(a["name"].lower() == sugg.name.lower() for a in CURATED_ZIB_ADDITIVES + custom_list):
@@ -2842,20 +3608,35 @@ if tab_step1 is not None and tab_step1.open:
                                     st.session_state["custom_additives"] = custom_list
 
                                 has_sugg_conc = bool(add.optimal_concentration and add.optimal_concentration.value is not None)
+                                unit_warn_sugg: Optional[str] = None
                                 if has_sugg_conc:
-                                    _conv_s_c, _ = convert_concentration_to_mM(
-                                        add.optimal_concentration.value,
-                                        add.optimal_concentration.unit,
-                                        mw=sugg.molecular_weight,
+                                    sugg_conc, pub_raw_s, pub_unit_s, is_molar_s, unit_warn_sugg = resolve_concentration_to_mM(
+                                        value=add.optimal_concentration.value,
+                                        unit=add.optimal_concentration.unit,
+                                        smiles=sugg.smiles or None,
+                                        mw=sugg.molecular_weight if (sugg.molecular_weight and sugg.molecular_weight > 0) else None,
                                         raw_text=add.optimal_concentration.raw_text,
+                                        fallback_conc_mM=10.0,
                                     )
-                                    sugg_conc = float(_conv_s_c) if _conv_s_c is not None else float(add.optimal_concentration.value)
                                 else:
-                                    sugg_conc = 15.0
-                                raw_salt_sugg = add.battery_context.baseline_electrolyte if (add.battery_context and add.battery_context.baseline_electrolyte) else "Unspecified / Not reported"
-                                is_unspec_sugg = (not raw_salt_sugg or "unspecified" in str(raw_salt_sugg).lower() or "not reported" in str(raw_salt_sugg).lower())
+                                    sugg_conc = 10.0
+                                    pub_raw_s = 10.0
+                                    pub_unit_s = "mM"
+                                    is_molar_s = False
+
+                                raw_salt_sugg = (
+                                    add.battery_context.baseline_electrolyte
+                                    if (add.battery_context and add.battery_context.baseline_electrolyte)
+                                    else "Unspecified / Not reported"
+                                )
+                                is_unspec_sugg = (
+                                    not raw_salt_sugg
+                                    or "unspecified" in str(raw_salt_sugg).lower()
+                                    or "not reported" in str(raw_salt_sugg).lower()
+                                )
                                 sugg_salt = "2 M ZnSO4" if is_unspec_sugg else format_chem_formula(raw_salt_sugg)
 
+                                sugg.provenance = sugg.provenance or "curated"
                                 existing_t2 = st.session_state.get("ai_suggested_additives", [])
                                 found_t2 = next((c for c in existing_t2 if c.name.lower() == sugg.name.lower()), None)
                                 if not found_t2:
@@ -2864,9 +3645,11 @@ if tab_step1 is not None and tab_step1.open:
                                     st.session_state["suggested_candidates"] = existing_t2
 
                                 st.session_state["active_step2_tier_tab"] = "tier2"
-                                st.session_state["is_active_baseline_unspecified"] = (not has_sugg_conc or is_unspec_sugg)
-
+                                st.session_state["is_active_baseline_unspecified"] = (
+                                    (not has_sugg_conc) or is_unspec_sugg or bool(unit_warn_sugg)
+                                )
                                 st.session_state["tab2_mol_select"] = sugg.name
+                                st.session_state["_last_inspect_mol_select"] = sugg.name
                                 st.session_state["selected_additive_name"] = sugg.name
                                 st.session_state["selected_tier2_name"] = sugg.name
                                 for t2_i, c in enumerate(st.session_state.get("ai_suggested_additives", [])):
@@ -2877,43 +3660,69 @@ if tab_step1 is not None and tab_step1.open:
                                         st.session_state["pending_tier2_bottom_choice"] = t2_i
                                         st.session_state["step2_tier2_current_page"] = (t2_i // 6) + 1
                                         break
+                                # Sync BOTH custom_* and tab2_custom_* widget keys (fixes A7-05 snap-back)
                                 st.session_state["custom_additive_name"] = sugg.name
                                 st.session_state["custom_smiles"] = sugg.smiles
-                                st.session_state["published_conc_input"] = sugg_conc
+                                st.session_state["tab2_custom_additive_name_input"] = sugg.name
+                                st.session_state["tab2_custom_smiles_input"] = sugg.smiles
+                                st.session_state["published_conc_input"] = float(sugg_conc)
                                 st.session_state["parent_electrolyte_input"] = sugg_salt
 
-                                new_anchor, _, _ = sync_custom_formulation_pipeline(
-                                    additive_name=sugg.name,
-                                    published_conc_mM=sugg_conc,
-                                    parent_electrolyte=sugg_salt,
-                                    target_electrolyte=selected_target_salt,
-                                    smiles=sugg.smiles,
-                                    doe_method=doe_method,
-                                    num_samples=num_doe_samples,
-                                    seed=42,
-                                    rack_format=rack_format,
-                                    total_volume_uL=total_vol_ul,
-                                    session_state=st.session_state,
-                                )
-                                st.session_state["bridged_additive_name"] = sugg.name
-                                hard_ceil = new_anchor.solubility_ceiling_mM or 100.0
-                                st.session_state["last_extracted_notice"] = tr("suggested_additive_applied_toast", name=sugg.name, ceiling=hard_ceil)
-                                st.rerun()
+                                sync_sugg_ok = False
+                                try:
+                                    new_anchor, _, _ = sync_custom_formulation_pipeline(
+                                        additive_name=sugg.name,
+                                        published_conc_mM=float(sugg_conc),
+                                        parent_electrolyte=sugg_salt,
+                                        target_electrolyte=selected_target_salt,
+                                        smiles=sugg.smiles,
+                                        doe_method=doe_method,
+                                        num_samples=num_doe_samples,
+                                        seed=bo_oracle_seed,
+                                        rack_format=rack_format,
+                                        total_volume_uL=total_vol_ul,
+                                        session_state=st.session_state,
+                                        update_custom=(not is_demo),
+                                    )
+                                    if unit_warn_sugg:
+                                        new_anchor.unit_conversion_warning = unit_warn_sugg
+                                        new_anchor.published_unit = pub_unit_s
+                                        new_anchor.published_concentration = float(pub_raw_s)
+                                        st.session_state["unit_conversion_warning"] = unit_warn_sugg
+                                    else:
+                                        st.session_state.pop("unit_conversion_warning", None)
+                                    st.session_state["bridged_additive_name"] = sugg.name
+                                    if new_anchor.solubility_ceiling_mM is not None:
+                                        st.session_state["last_extracted_notice"] = tr(
+                                            "suggested_additive_applied_toast",
+                                            name=sugg.name,
+                                            ceiling=float(new_anchor.solubility_ceiling_mM),
+                                        )
+                                    else:
+                                        st.session_state["last_extracted_notice"] = (
+                                            f"Applied suggested additive '{sugg.name}' "
+                                            "(Delaney ESOL outside domain — verify solubility empirically)."
+                                        )
+                                    sync_sugg_ok = True
+                                except Exception as sync_s_exc:
+                                    st.error(f"Failed to synchronize formulation pipeline for '{sugg.name}': {sync_s_exc}")
+                                if sync_sugg_ok:
+                                    st.rerun()
             else:
                 if is_demo:
                     st.info(tr("no_pdf_uploaded_tip"))
                 else:
                     st.info(tr("no_pdf_uploaded_tip_custom"))
 
-        if "bridged_additive_name" in st.session_state and st.session_state["bridged_additive_name"]:
-            b_name = st.session_state.get("bridged_additive_name")
+        if st.session_state.get("bridged_additive_name"):
+            b_name = str(st.session_state.get("bridged_additive_name"))
             st.markdown('<div style="margin-top: 20px;"></div>', unsafe_allow_html=True)
             col_br1, col_br2 = st.columns([0.88, 0.12], vertical_alignment="center")
             with col_br1:
                 st.info(f"✨ **{b_name}** {tr('bridged_to_step2_notice')}")
             with col_br2:
                 st.markdown('<div style="height: 4px;"></div>', unsafe_allow_html=True)
-                if st.button(f"✕ {tr('btn_dismiss_notice')}", key="btn_dismiss_bridged_notice", use_container_width=True):
+                if st.button(f"✕ {tr('btn_dismiss_notice')}", key="btn_dismiss_bridged_notice", width="stretch"):
                     st.session_state.pop("bridged_additive_name", None)
                     st.rerun()
 
@@ -3087,55 +3896,70 @@ if tab_step2 is not None and tab_step2.open:
             tier1_present = bool(st.session_state.get("mined_literature_additives", []))
             tier2_present = bool(st.session_state.get("ai_suggested_additives", []) or st.session_state.get("suggested_candidates", []))
 
+            if "tab2_custom_additive_name_input" not in st.session_state:
+                st.session_state["tab2_custom_additive_name_input"] = str(
+                    st.session_state.get("custom_additive_name", "")
+                )
+            if "tab2_custom_smiles_input" not in st.session_state:
+                st.session_state["tab2_custom_smiles_input"] = str(
+                    st.session_state.get("custom_smiles", "")
+                )
+
             if tier1_present or tier2_present:
-                with st.expander(f"✏️ {tr('manual_custom_additive_override_label')}", expanded=False):
-                    c_col1, c_col2 = st.columns(2)
-                    with c_col1:
-                        custom_name_val = st.text_input(
-                            tr("custom_additive_name_label"),
-                            value=st.session_state.get("custom_additive_name", selected_additive_name if is_demo else ""),
-                            key="tab2_custom_additive_name_input",
-                            placeholder=tr("custom_additive_name_placeholder"),
-                            help=tr("custom_additive_name_help"),
-                        ).strip()
-                        target_name = custom_name_val if custom_name_val else ""
-                    with c_col2:
-                        custom_smiles_val = st.text_input(
-                            tr("custom_smiles_label"),
-                            value=st.session_state.get("custom_smiles", selected_smiles if is_demo else ""),
-                            key="tab2_custom_smiles_input",
-                            placeholder=tr("custom_smiles_placeholder"),
-                            help=tr("custom_smiles_help"),
-                        ).strip()
-                        target_smiles = custom_smiles_val if custom_smiles_val else ""
+                exp_manual = persistent_expander(
+                    f"✏️ {tr('manual_custom_additive_override_label')}",
+                    state_key="step2_manual_custom_override_exp",
+                    default_expanded=False,
+                )
+                if exp_manual.open:
+                    with exp_manual:
+                        c_col1, c_col2 = st.columns(2)
+                        with c_col1:
+                            custom_name_val = st.text_input(
+                                tr("custom_additive_name_label"),
+                                key="tab2_custom_additive_name_input",
+                                placeholder=tr("custom_additive_name_placeholder"),
+                                help=tr("custom_additive_name_help"),
+                            ).strip()
+                            target_name = custom_name_val
+                        with c_col2:
+                            custom_smiles_val = st.text_input(
+                                tr("custom_smiles_label"),
+                                key="tab2_custom_smiles_input",
+                                placeholder=tr("custom_smiles_placeholder"),
+                                help=tr("custom_smiles_help"),
+                            ).strip()
+                            target_smiles = custom_smiles_val
+                else:
+                    target_name = str(st.session_state.get("custom_additive_name", "")).strip()
+                    target_smiles = str(st.session_state.get("custom_smiles", "")).strip()
             else:
                 c_col1, c_col2 = st.columns(2)
                 with c_col1:
                     custom_name_val = st.text_input(
                         tr("custom_additive_name_label"),
-                        value=st.session_state.get("custom_additive_name", selected_additive_name if is_demo else ""),
                         key="tab2_custom_additive_name_input",
                         placeholder=tr("custom_additive_name_placeholder"),
                         help=tr("custom_additive_name_help"),
                     ).strip()
-                    target_name = custom_name_val if custom_name_val else ""
+                    target_name = custom_name_val
                 with c_col2:
                     custom_smiles_val = st.text_input(
                         tr("custom_smiles_label"),
-                        value=st.session_state.get("custom_smiles", selected_smiles if is_demo else ""),
                         key="tab2_custom_smiles_input",
                         placeholder=tr("custom_smiles_placeholder"),
                         help=tr("custom_smiles_help"),
                     ).strip()
-                    target_smiles = custom_smiles_val if custom_smiles_val else ""
+                    target_smiles = custom_smiles_val
 
-
+            # Mirror empty clears back into canonical custom state so clearing inputs never leaves stale values (A7-05)
+            st.session_state["custom_additive_name"] = target_name
+            st.session_state["custom_smiles"] = target_smiles
             if target_name:
-                st.session_state["custom_additive_name"] = target_name
                 st.session_state["selected_additive_name"] = target_name
                 st.session_state["tab2_mol_select"] = target_name
-            if target_smiles:
-                st.session_state["custom_smiles"] = target_smiles
+            else:
+                st.session_state["selected_additive_name"] = ""
             target_formula = get_chemical_formula(target_smiles, target_name) if target_smiles else ""
 
         tier1_cands_present = bool(st.session_state.get("mined_literature_additives", []))
