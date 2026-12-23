@@ -1,30 +1,38 @@
 """
-Multi-Factor Design of Experiments (DoE) Sampling Engine for Zinc-Ion Batteries (ZIB).
-Module 2: Autonomous Design of Experiments (DoE) & Robotic Dispensing.
+Multi-Factor Design of Experiments (DoE) & Constrained Bayesian Optimization Engine
+for Zinc-Ion Batteries (ZIB).
+Module 2: Autonomous Design of Experiments (DoE), Bayesian Optimization & Robotic Dispensing.
 
 Supports Latin Hypercube Sampling (LHS), Sobol quasi-random sequences (QMC),
-and inscribed Central Composite Design (CCD: face-centered, rotatable, orthogonal).
+inscribed Central Composite Design (CCD: face-centered, rotatable, orthogonal), and
+constrained multi-objective Bayesian Optimization (`BayesianOptimizationEngine`).
 Enforces shared physical feasibility constraints (`FormulationConstraints`) across all methods.
 """
 
 import math
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from core.formulation_utils import (
     compute_polytope_vertices,
     is_point_feasible,
-    max_feasible_additive_mM,
     sample_feasible_candidates,
 )
 from models import (
     ConcentrationAnchor,
     DoEParameter,
     DoEPlan,
+    FormulatedCellResult,
     FormulationConstraints,
     FormulationPoint,
+    OptimizationObservation,
+)
+from optimization.bo_engine import (
+    BayesianOptimizationEngine,
+    ObjectiveSpec,
+    infer_objectives_from_observations,
 )
 from optimization.concentration_anchor import CANONICAL_ELECTROLYTE_PROFILES
 
@@ -110,8 +118,64 @@ def _project_point_to_feasible(
     return best
 
 
+def _coerce_prior_observations(prior_results: Optional[Sequence[Any]]) -> List[OptimizationObservation]:
+    """Convert heterogeneous prior records (OptimizationObservation / FormulatedCellResult / dict) to slim observations."""
+    if not prior_results:
+        return []
+    observations: List[OptimizationObservation] = []
+    for item in prior_results:
+        if isinstance(item, OptimizationObservation):
+            observations.append(item.model_copy(deep=True))
+        elif isinstance(item, FormulatedCellResult):
+            obs = OptimizationObservation.from_cell_result(item)
+            # Lightweight scalar-score test fixtures leave status="pending_cycling" without a report
+            if (
+                item.analysis_report is None
+                and obs.status == "pending_cycling"
+                and obs.performance_score is not None
+                and math.isfinite(obs.performance_score)
+            ):
+                obs = obs.model_copy(update={"status": "viable", "is_viable": True})
+            observations.append(obs)
+        elif isinstance(item, dict):
+            if "objectives" in item or "is_viable" in item:
+                observations.append(OptimizationObservation.model_validate(item))
+            else:
+                cell = FormulatedCellResult.model_validate(item)
+                obs = OptimizationObservation.from_cell_result(cell)
+                if (
+                    cell.analysis_report is None
+                    and obs.status == "pending_cycling"
+                    and obs.performance_score is not None
+                    and math.isfinite(obs.performance_score)
+                ):
+                    obs = obs.model_copy(update={"status": "viable", "is_viable": True})
+                observations.append(obs)
+        else:
+            # Duck-typed fallback for lightweight mock objects in tests
+            conc = float(getattr(item, "additive_conc_mM", 0.0))
+            salt = float(getattr(item, "salt_conc_M", 2.0))
+            temp = getattr(item, "temperature_C", None)
+            raw_score = getattr(item, "performance_score", None)
+            score = float(raw_score) if (raw_score is not None and math.isfinite(float(raw_score))) else None
+            observations.append(
+                OptimizationObservation(
+                    sample_id=str(getattr(item, "sample_id", f"S{len(observations) + 1:02d}")),
+                    vial_id=getattr(item, "vial_id", None),
+                    iteration_round=int(getattr(item, "iteration_round", 0)),
+                    additive_conc_mM=conc,
+                    salt_conc_M=salt,
+                    temperature_C=float(temp) if temp is not None else None,
+                    performance_score=score,
+                    status="viable" if score is not None else "pending_cycling",
+                    is_viable=score is not None,
+                )
+            )
+    return observations
+
+
 class DoEEngine:
-    """Multi-factor Design of Experiments generator for autonomous electrolyte optimization."""
+    """Multi-factor Design of Experiments & Bayesian Optimization generator for autonomous electrolyte optimization."""
 
     def __init__(self):
         self.profiles = CANONICAL_ELECTROLYTE_PROFILES
@@ -131,14 +195,22 @@ class DoEEngine:
         salt_stock_conc_M: Optional[float] = None,
         total_volume_uL: float = 2000.0,
         min_pipette_uL: float = 5.0,
+        prior_observations: Optional[Sequence[Any]] = None,
+        al_strategy: str = "balanced",
+        objectives: Optional[List[ObjectiveSpec]] = None,
+        iteration_round: int = 0,
+        start_sample_index: Optional[int] = None,
+        min_dist_norm: float = 0.03,
+        kernel_factory: Optional[Any] = None,
     ) -> DoEPlan:
         """
         Generate a complete DoEPlan for autonomous battery formulation.
 
         Args:
             anchor: The ConcentrationAnchor instance for the additive.
-            method: 'lhs' (Latin Hypercube), 'sobol' (Sobol QMC), or 'ccd' (inscribed Central Composite Design).
-            num_samples: Number of samples for LHS / Sobol (ignored for CCD; must be > 0).
+            method: 'lhs' (Latin Hypercube), 'sobol' (Sobol QMC), 'ccd' (inscribed Central Composite Design),
+                or 'bayesian' (constrained multi-objective Bayesian Optimization).
+            num_samples: Number of samples for LHS / Sobol / Bayesian (ignored for CCD; must be > 0).
             seed: Random seed for reproducible sampling.
             salt_range_override: Optional custom salt concentration bounds [min, max] in M.
             temperature_range: Optional temperature bounds [min, max] in °C (adds Factor 3).
@@ -149,6 +221,13 @@ class DoEEngine:
             salt_stock_conc_M: Optional locked salt stock (M) when `constraints` is not supplied.
             total_volume_uL: Vial total volume (uL) used when building constraints from stock arguments.
             min_pipette_uL: Minimum OT-2 pipette volume (uL) used when building constraints from stock arguments.
+            prior_observations: Optional prior OptimizationObservation / FormulatedCellResult records for method='bayesian'.
+            al_strategy: Acquisition policy for method='bayesian' ('balanced', 'exploration'/'fastest', 'exploitation'/'refine').
+            objectives: Optional ObjectiveSpec list for method='bayesian' (inferred automatically if omitted).
+            iteration_round: Active-learning round index for method='bayesian'.
+            start_sample_index: Optional 1-based starting sample ID index for method='bayesian'.
+            min_dist_norm: Minimum normalized Euclidean separation from prior and intra-batch points for method='bayesian'.
+            kernel_factory: Optional custom GP kernel factory hook (e.g., Stage 4 RDKit Tanimoto kernels).
 
         Returns:
             DoEPlan instance.
@@ -233,6 +312,8 @@ class DoEEngine:
         method_raw = (method or "lhs").strip().lower()
         plan_warnings: List[str] = []
         extra_meta: Dict[str, Any] = {}
+        slim_prior_obs: List[OptimizationObservation] = []
+        plan_anchor = anchor.model_copy(deep=True)
 
         if method_raw in ('lhs', 'latin_hypercube', 'latin hypercube'):
             method_canonical = 'lhs'
@@ -266,10 +347,39 @@ class DoEEngine:
             )
             extra_meta.update(ccd_meta)
             plan_warnings.extend(ccd_warns)
+        elif method_raw in ('bayesian', 'bo', 'bayesian_optimization', 'bayes'):
+            method_canonical = 'bayesian'
+            if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
+                raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
+            slim_prior_obs = _coerce_prior_observations(prior_observations)
+            resolved_objectives = (
+                objectives
+                if objectives is not None and len(objectives) > 0
+                else infer_objectives_from_observations(slim_prior_obs)
+            )
+            bo_engine = BayesianOptimizationEngine(
+                constraints=active_constraints,
+                objectives=resolved_objectives,
+                kernel_factory=kernel_factory,
+            )
+            bo_engine.tell(slim_prior_obs, seed=seed)
+            formulations, bo_diag = bo_engine.ask(
+                batch_size=num_samples,
+                strategy=al_strategy,
+                seed=seed,
+                min_dist_norm=min_dist_norm,
+                iteration_round=iteration_round,
+                start_sample_index=start_sample_index,
+            )
+            extra_meta['bo_diagnostics'] = bo_diag.model_dump()
+            extra_meta['al_strategy'] = bo_diag.strategy
+            plan_warnings.extend(bo_diag.warnings)
         else:
-            raise ValueError(f"Unsupported DoE method '{method}'. Must be 'lhs', 'sobol', or 'ccd'.")
+            raise ValueError(
+                f"Unsupported DoE method '{method}'. Must be 'lhs', 'sobol', 'ccd', or 'bayesian'."
+            )
 
-        plan_id = f"DOE_{target_salt}_{anchor.additive_name.replace(' ', '_')}_{method_canonical.upper()}_{uuid.uuid4().hex[:6]}"
+        plan_id = f"DOE_{target_salt}_{plan_anchor.additive_name.replace(' ', '_')}_{method_canonical.upper()}_{uuid.uuid4().hex[:6]}"
 
         meta: Dict[str, Any] = {
             'seed': seed,
@@ -284,15 +394,17 @@ class DoEEngine:
 
         return DoEPlan(
             plan_id=plan_id,
-            additive_name=anchor.additive_name,
+            additive_name=plan_anchor.additive_name,
             target_electrolyte_salt=target_salt,
             target_salt_default_molarity=profile['default_molarity'],
             target_salt_molarity_range=[float(active_constraints.salt_min_M), float(active_constraints.salt_max_M)],
             method=method_canonical,
-            anchor=anchor,
+            anchor=plan_anchor,
             parameters=parameters,
             formulations=formulations,
-            electrolyte_adjustment_rationale=anchor.electrolyte_adjustment_rationale,
+            electrolyte_adjustment_rationale=plan_anchor.electrolyte_adjustment_rationale,
+            iteration_round=iteration_round,
+            prior_observations=slim_prior_obs,
             metadata=meta,
         )
 
@@ -525,24 +637,28 @@ class DoEEngine:
         start_sample_index: Optional[int] = None,
         al_strategy: str = "balanced",
         constraints: Optional[FormulationConstraints] = None,
+        objectives: Optional[List[ObjectiveSpec]] = None,
+        additive_stock_conc_mM: Optional[float] = None,
+        salt_stock_conc_M: Optional[float] = None,
+        total_volume_uL: float = 2000.0,
+        min_pipette_uL: float = 5.0,
+        min_dist_norm: float = 0.03,
+        kernel_factory: Optional[Any] = None,
     ) -> DoEPlan:
         """
-        Generate an adaptive sequential DoE plan based on prior experimental observations.
+        Generate an adaptive multi-dimensional constrained Bayesian Optimization plan
+        from prior experimental observations (replaces legacy 1D heuristic, fixing A2-01 & A2-02).
 
-        Enforces strict physical bounds `[min_conc, min(max_conc, solubility_ceiling_mM, stock_feasible_max)]`
-        and eliminates algebraic duplicates in exploration mode. (Full multi-dimensional constrained BO
-        replacement is wired in Stage 3 T8.)
+        Preserves backward-compatible signature while:
+        - Optimizing jointly over `(additive_conc_mM, salt_conc_M[, temperature_C])`.
+        - Enforcing ESOL 80% ceiling, linear stock-volume balance, `5.0 uL` pipetting floor,
+          and prior + intra-batch distance exclusion.
+        - Copying `anchor` instead of mutating caller's `ConcentrationAnchor` in place.
+        - Persisting slim `OptimizationObservation`s in `prior_observations` and full
+          `BODiagnostics` in `metadata['bo_diagnostics']`.
         """
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
             raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
-
-        s_low = (al_strategy or "balanced").lower()
-        if "fast" in s_low or "explor" in s_low:
-            strategy_mode = "exploration"
-        elif "refin" in s_low or "exploit" in s_low:
-            strategy_mode = "exploitation"
-        else:
-            strategy_mode = "balanced"
 
         target_salt = anchor.target_electrolyte_salt
         profile = self.profiles.get(target_salt, self.profiles['ZnSO4'])
@@ -561,276 +677,149 @@ class DoEEngine:
         elif constraints is not None and constraints.include_temperature:
             temp_bounds = (float(constraints.temperature_min_C), float(constraints.temperature_max_C))
 
-        if not prior_results:
+        if constraints is not None:
+            active_constraints = constraints
+        else:
+            has_stocks = additive_stock_conc_mM is not None or salt_stock_conc_M is not None
+            active_constraints = FormulationConstraints.from_anchor(
+                anchor=anchor,
+                salt_range=(salt_min, salt_max),
+                temperature_range=temp_bounds,
+                additive_stock_conc_mM=additive_stock_conc_mM,
+                salt_stock_conc_M=salt_stock_conc_M,
+                total_volume_uL=total_volume_uL,
+                min_pipette_uL=min_pipette_uL,
+                enforce_stock_balance=has_stocks,
+                enforce_min_pipette=has_stocks,
+            )
+
+        slim_obs = _coerce_prior_observations(prior_results)
+        if not slim_obs:
             return self.create_plan(
                 anchor=anchor,
-                method="lhs",
+                method="bayesian",
                 num_samples=num_samples,
                 seed=seed,
                 salt_range_override=[salt_min, salt_max],
                 temperature_range=list(temp_bounds) if temp_bounds is not None else None,
-                constraints=constraints,
+                constraints=active_constraints,
+                prior_observations=[],
+                al_strategy=al_strategy,
+                objectives=objectives,
+                iteration_round=iteration_round,
+                start_sample_index=start_sample_index or 1,
+                min_dist_norm=min_dist_norm,
+                kernel_factory=kernel_factory,
             )
 
-        # Extract prior cell scores cleanly without ZeroDivisionError or None TypeError
-        evaluated_cells = []
-        for cell in prior_results:
-            conc = float(cell.additive_conc_mM)
-            raw_score = getattr(cell, 'performance_score', None)
-            score = float(raw_score) if (raw_score is not None and math.isfinite(float(raw_score))) else 0.0
-            if (
-                score == 0.0
-                and getattr(cell, 'analysis_report', None) is not None
-                and getattr(cell.analysis_report, 'symmetric_cell', None) is not None
-            ):
-                symm = cell.analysis_report.symmetric_cell
-                act_metrics = symm.active_cycling_metrics
-                act_h = (
-                    act_metrics.get("active_lifespan_hours", symm.total_lifespan_hours)
-                    if act_metrics is not None
-                    else symm.total_lifespan_hours
-                )
-                overpot_mv = (
-                    act_metrics.get("mean_overpotential_mv", symm.mean_overpotential_mv)
-                    if act_metrics is not None
-                    else symm.mean_overpotential_mv
-                )
-                if act_h is not None and overpot_mv is not None and math.isfinite(float(act_h)) and math.isfinite(float(overpot_mv)):
-                    score = round(max(0.0, float(act_h)) / (1.0 + max(0.0, float(overpot_mv)) / 50.0), 3)
-            evaluated_cells.append((conc, score, cell))
-
-        best_conc, best_score, best_cell = max(evaluated_cells, key=lambda item: item[1])
-        best_salt = float(getattr(best_cell, 'salt_conc_M', profile['default_molarity']))
-        best_salt = min(max(best_salt, salt_min), salt_max)
-
-        tested_concs = sorted(list(set(round(item[0], 4) for item in evaluated_cells)))
-
-        # Compute strict feasible concentration window [lower_bound, upper_bound]
-        ceiling = anchor.solubility_ceiling_mM
-        lower_bound = max(0.0, float(anchor.min_conc))
-        upper_bound = float(anchor.max_conc)
-
-        if ceiling is not None:
-            upper_bound = min(upper_bound, float(ceiling))
-
-        stock_feasible_max: Optional[float] = None
-        if constraints is not None:
-            lower_bound = max(lower_bound, float(constraints.additive_min_mM))
-            upper_bound = min(upper_bound, float(constraints.effective_additive_max_mM))
-            if constraints.enforce_stock_balance and constraints.additive_stock_conc_mM is not None:
-                stock_feasible_max = max_feasible_additive_mM(best_salt, constraints)
-                upper_bound = min(upper_bound, stock_feasible_max)
-
-        if lower_bound > upper_bound:
-            lower_bound = upper_bound
-
-        raw_proposals: List[Tuple[float, str]] = []
-
-        # Analyze performance gradient (with algebraically distinct exploration proposals)
-        if best_conc >= tested_concs[-1]:
-            lower_neighbors = [c for c in tested_concs if c < best_conc]
-            nearest_lower = max(lower_neighbors) if lower_neighbors else lower_bound
-            gap = best_conc - nearest_lower
-            if gap <= 0:
-                gap = max(1.0, best_conc * 0.25)
-
-            if strategy_mode == "exploration":
-                delta = round(gap / 2.0, 4)
-                raw_proposals.append((round(best_conc + delta, 4), "adaptive_exploration"))
-                raw_proposals.append((round(best_conc + 2.0 * delta, 4), "adaptive_exploration"))
-                raw_proposals.append((round((best_conc + nearest_lower) / 2.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 3.0 * delta, 4), "adaptive_exploration"))
-                raw_proposals.append((round(nearest_lower + 0.25 * gap, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(nearest_lower + 0.75 * gap, 4), "adaptive_interpolation"))
-            elif strategy_mode == "exploitation":
-                delta = round(gap / 5.0, 4)
-                raw_proposals.append((round(best_conc + delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc - delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 0.5 * delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc - 0.5 * delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 2.0 * delta, 4), "adaptive_exploitation"))
-            else:
-                delta = round(gap / 3.0, 4)
-                raw_proposals.append((round(best_conc - delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc - 2.0 * delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 2.0 * delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round((best_conc + nearest_lower) / 2.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 3.0 * delta, 4), "adaptive_exploitation"))
-
-        elif best_conc <= tested_concs[0]:
-            higher_neighbors = [c for c in tested_concs if c > best_conc]
-            nearest_higher = min(higher_neighbors) if higher_neighbors else min(upper_bound, best_conc + 5.0)
-            gap = nearest_higher - best_conc
-            if gap <= 0:
-                gap = max(1.0, best_conc * 0.25)
-
-            if strategy_mode == "exploration":
-                delta = round(gap / 2.0, 4)
-                raw_proposals.append((round(best_conc - delta, 4), "adaptive_exploration"))
-                raw_proposals.append((round((best_conc + nearest_higher) / 2.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc - 2.0 * delta, 4), "adaptive_exploration"))
-                raw_proposals.append((round(best_conc + 0.25 * gap, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 0.75 * gap, 4), "adaptive_interpolation"))
-            elif strategy_mode == "exploitation":
-                delta = round(gap / 5.0, 4)
-                raw_proposals.append((round(best_conc - delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc + delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc - 0.5 * delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc + 0.5 * delta, 4), "adaptive_interpolation"))
-            else:
-                delta = round(gap / 3.0, 4)
-                raw_proposals.append((round(best_conc - delta, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc + delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + 2.0 * delta, 4), "adaptive_interpolation"))
-                raw_proposals.append((round((best_conc + nearest_higher) / 2.0, 4), "adaptive_interpolation"))
-
-        else:
-            lower_neighbors = [c for c in tested_concs if c < best_conc]
-            higher_neighbors = [c for c in tested_concs if c > best_conc]
-            nearest_lower = max(lower_neighbors)
-            nearest_higher = min(higher_neighbors)
-
-            if strategy_mode == "exploration":
-                raw_proposals.append((round((best_conc + nearest_lower) / 2.0, 4), "adaptive_exploration"))
-                raw_proposals.append((round((best_conc + nearest_higher) / 2.0, 4), "adaptive_exploration"))
-                raw_proposals.append((round(nearest_lower + (best_conc - nearest_lower) / 4.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(nearest_higher - (nearest_higher - best_conc) / 4.0, 4), "adaptive_interpolation"))
-            elif strategy_mode == "exploitation":
-                raw_proposals.append((round(best_conc - (best_conc - nearest_lower) / 5.0, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc + (nearest_higher - best_conc) / 5.0, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc - (best_conc - nearest_lower) / 10.0, 4), "adaptive_exploitation"))
-                raw_proposals.append((round(best_conc + (nearest_higher - best_conc) / 10.0, 4), "adaptive_exploitation"))
-            else:
-                raw_proposals.append((round((best_conc + nearest_lower) / 2.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round((best_conc + nearest_higher) / 2.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc - (best_conc - nearest_lower) / 4.0, 4), "adaptive_interpolation"))
-                raw_proposals.append((round(best_conc + (nearest_higher - best_conc) / 4.0, 4), "adaptive_interpolation"))
-
-        # Physical Guardrail: Enforce [lower_bound, upper_bound] (ESOL ceiling + box max + stock limit)
-        warnings_list: List[str] = []
-        is_capped_by_solubility = False
-        selected_candidates: List[Tuple[float, str]] = []
-
-        for c_raw, p_type in raw_proposals:
-            if len(selected_candidates) >= num_samples:
-                break
-            c_val = float(c_raw)
-            if ceiling is not None and c_val > ceiling:
-                is_capped_by_solubility = True
-                warn_msg = (
-                    f"Physical guardrail alert: Proposed concentration ({c_val:.2f} mM) "
-                    f"exceeds Delaney ESOL 80% saturation ceiling ({ceiling:.2f} mM); "
-                    f"capped at ceiling."
-                )
-                if warn_msg not in warnings_list:
-                    warnings_list.append(warn_msg)
-            if stock_feasible_max is not None and c_val > stock_feasible_max + 1e-9:
-                warn_stock = (
-                    f"Stock feasibility guardrail: Proposed concentration ({c_val:.2f} mM) "
-                    f"exceeds stock-feasible maximum ({stock_feasible_max:.2f} mM) at {best_salt:.2f} M salt; "
-                    f"clamped to feasible bound."
-                )
-                if warn_stock not in warnings_list:
-                    warnings_list.append(warn_stock)
-
-            c_val = min(max(c_val, lower_bound), upper_bound)
-            c_rounded = round(c_val, 4)
-
-            if any(abs(c_rounded - s[0]) < 1e-3 for s in selected_candidates):
-                continue
-            selected_candidates.append((c_rounded, p_type))
-
-        # Bounded gap-bisection backfill strictly inside [lower_bound, upper_bound]
-        while len(selected_candidates) < num_samples:
-            in_bounds_tested = [c for c in tested_concs if lower_bound <= c <= upper_bound]
-            current_pts = sorted(set([lower_bound, upper_bound] + in_bounds_tested + [s[0] for s in selected_candidates]))
-
-            if len(current_pts) < 2:
-                break
-
-            gaps = [
-                (current_pts[j + 1] - current_pts[j], current_pts[j], current_pts[j + 1])
-                for j in range(len(current_pts) - 1)
-            ]
-            gaps.sort(reverse=True, key=lambda x: x[0])
-
-            added = False
-            for gap_width, lo_g, hi_g in gaps:
-                if gap_width < 2e-3:
-                    continue
-                mid_pt = round(0.5 * (lo_g + hi_g), 4)
-                if (
-                    lower_bound - 1e-9 <= mid_pt <= upper_bound + 1e-9
-                    and not any(abs(mid_pt - s[0]) < 1e-3 for s in selected_candidates)
-                ):
-                    selected_candidates.append((min(max(mid_pt, lower_bound), upper_bound), "adaptive_interpolation"))
-                    added = True
-                    break
-            if not added:
-                break
-
-        if not selected_candidates:
-            selected_candidates.append((round(0.5 * (lower_bound + upper_bound), 4), "adaptive_interpolation"))
-
-        cand_concs = [s[0] for s in selected_candidates]
-        p_add_min = round(min(cand_concs), 4)
-        p_add_max = round(max(cand_concs), 4)
-        param_additive = DoEParameter(
-            name='additive_conc_mM',
-            display_name=f"{anchor.additive_name} Concentration (Adaptive)",
-            unit='mM',
-            min_val=p_add_min,
-            max_val=p_add_max,
-            baseline_val=round(min(max(best_conc, p_add_min), p_add_max), 4),
+        resolved_objectives = (
+            objectives
+            if objectives is not None and len(objectives) > 0
+            else infer_objectives_from_observations(slim_obs)
         )
-
-        param_salt = DoEParameter(
-            name='salt_conc_M',
-            display_name=f"{target_salt} Salt Concentration",
-            unit='M',
-            min_val=round(float(salt_min), 4),
-            max_val=round(float(salt_max), 4),
-            baseline_val=round(float(best_salt), 4),
-        )
-
-        parameters = [param_additive, param_salt]
-
-        temp_val = None
-        if temp_bounds is not None:
-            param_temp = DoEParameter(
-                name='temperature_C',
-                display_name='Operating / Formulation Temperature',
-                unit='°C',
-                min_val=float(temp_bounds[0]),
-                max_val=float(temp_bounds[1]),
-                baseline_val=round(0.5 * (temp_bounds[0] + temp_bounds[1]), 2),
-            )
-            parameters.append(param_temp)
-            temp_val = round(0.5 * (temp_bounds[0] + temp_bounds[1]), 2)
 
         if start_sample_index is None:
-            start_sample_index = len(prior_results) + 1
+            start_sample_index = len(slim_obs) + 1
 
-        formulations = []
-        for i, (add_val, p_type) in enumerate(selected_candidates):
-            sample_id = f"S{start_sample_index + i:02d}"
-            formulations.append(
-                FormulationPoint(
-                    sample_id=sample_id,
-                    additive_conc_mM=add_val,
-                    salt_conc_M=round(float(best_salt), 4),
-                    temperature_C=temp_val,
-                    point_type=p_type,
+        bo_engine = BayesianOptimizationEngine(
+            constraints=active_constraints,
+            objectives=resolved_objectives,
+            kernel_factory=kernel_factory,
+        )
+        bo_engine.tell(slim_obs, seed=seed)
+        formulations, bo_diag = bo_engine.ask(
+            batch_size=num_samples,
+            strategy=al_strategy,
+            seed=seed,
+            min_dist_norm=min_dist_norm,
+            iteration_round=iteration_round,
+            start_sample_index=start_sample_index,
+        )
+
+        # Compute summary metadata from viable priors cleanly without None/NaN issues
+        viable_priors = [o for o in slim_obs if o.status != "pending_cycling" and o.is_viable]
+        best_conc: Optional[float] = None
+        best_score: Optional[float] = bo_diag.best_viable_score
+        if viable_priors:
+            def _obs_merit(o: OptimizationObservation) -> float:
+                if o.performance_score is not None and math.isfinite(o.performance_score):
+                    return float(o.performance_score)
+                act_h = o.objectives.get("active_lifespan_hours")
+                ov_mv = o.objectives.get("mean_overpotential_mv")
+                if act_h is not None and ov_mv is not None:
+                    return float(act_h) / (1.0 + max(0.0, float(ov_mv)) / 50.0)
+                return -float("inf")
+
+            best_obs = max(viable_priors, key=_obs_merit)
+            best_conc = float(best_obs.additive_conc_mM)
+            if best_score is None:
+                m_val = _obs_merit(best_obs)
+                best_score = round(m_val, 4) if math.isfinite(m_val) else None
+
+        lower_bound = float(active_constraints.additive_min_mM)
+        upper_bound = float(active_constraints.effective_additive_max_mM)
+        ceiling = active_constraints.solubility_ceiling_mM if active_constraints.solubility_applicable else None
+
+        warnings_list: List[str] = list(bo_diag.warnings)
+        is_capped_by_solubility = bool(
+            anchor.is_capped_by_solubility
+            or (ceiling is not None and float(anchor.max_conc) > float(ceiling) + 1e-9)
+        )
+        if is_capped_by_solubility and ceiling is not None:
+            warn_msg = (
+                f"Physical guardrail active: Delaney ESOL 80% saturation ceiling ({ceiling:.2f} mM) "
+                f"hard-enforced across Bayesian Optimization search domain."
+            )
+            if warn_msg not in warnings_list:
+                warnings_list.append(warn_msg)
+
+        param_additive = DoEParameter(
+            name='additive_conc_mM',
+            display_name=f"{anchor.additive_name} Concentration (BO)",
+            unit='mM',
+            min_val=round(lower_bound, 4),
+            max_val=round(upper_bound, 4),
+            baseline_val=round(
+                min(max(best_conc if best_conc is not None else anchor.shifted_anchor_conc, lower_bound), upper_bound),
+                4,
+            ),
+        )
+        param_salt = DoEParameter(
+            name='salt_conc_M',
+            display_name=f"{target_salt} Salt Concentration (BO)",
+            unit='M',
+            min_val=round(float(active_constraints.salt_min_M), 4),
+            max_val=round(float(active_constraints.salt_max_M), 4),
+            baseline_val=round(
+                min(
+                    max(float(profile['default_molarity']), float(active_constraints.salt_min_M)),
+                    float(active_constraints.salt_max_M),
+                ),
+                4,
+            ),
+        )
+        parameters = [param_additive, param_salt]
+
+        if active_constraints.include_temperature:
+            t_lo = float(active_constraints.temperature_min_C)
+            t_hi = float(active_constraints.temperature_max_C)
+            parameters.append(
+                DoEParameter(
+                    name='temperature_C',
+                    display_name='Operating / Formulation Temperature (BO)',
+                    unit='°C',
+                    min_val=t_lo,
+                    max_val=t_hi,
+                    baseline_val=round(0.5 * (t_lo + t_hi), 2),
                 )
             )
 
-        plan_id = f"DOE_{target_salt}_{anchor.additive_name.replace(' ', '_')}_ADAPTIVE_R{iteration_round}_{uuid.uuid4().hex[:6]}"
+        plan_id = f"DOE_{target_salt}_{anchor.additive_name.replace(' ', '_')}_BO_R{iteration_round}_{uuid.uuid4().hex[:6]}"
         rationale = anchor.electrolyte_adjustment_rationale
         if is_capped_by_solubility and ceiling is not None:
-            rationale += f" [Adaptive round {iteration_round}: Capped at Delaney ESOL ceiling {ceiling:.2f} mM]"
+            rationale += f" [BO round {iteration_round}: Delaney ESOL ceiling {ceiling:.2f} mM enforced]"
 
-        # Copy anchor rather than mutating caller's ConcentrationAnchor in place
+        # Copy anchor rather than mutating caller's ConcentrationAnchor in place (A2-02)
         plan_anchor = anchor.model_copy(deep=True)
         if is_capped_by_solubility:
             plan_anchor.is_capped_by_solubility = True
@@ -840,14 +829,14 @@ class DoEEngine:
             additive_name=plan_anchor.additive_name,
             target_electrolyte_salt=target_salt,
             target_salt_default_molarity=profile['default_molarity'],
-            target_salt_molarity_range=[float(salt_min), float(salt_max)],
-            method="adaptive",
+            target_salt_molarity_range=[float(active_constraints.salt_min_M), float(active_constraints.salt_max_M)],
+            method="bayesian",
             anchor=plan_anchor,
             parameters=parameters,
             formulations=formulations,
             electrolyte_adjustment_rationale=rationale,
             iteration_round=iteration_round,
-            prior_observations=prior_results,
+            prior_observations=slim_obs,
             metadata={
                 'seed': seed,
                 'num_formulations': len(formulations),
@@ -856,9 +845,11 @@ class DoEEngine:
                 'iteration_round': iteration_round,
                 'best_prior_conc_mM': best_conc,
                 'best_prior_score': best_score,
-                'al_strategy': strategy_mode,
+                'al_strategy': bo_diag.strategy,
                 'warnings': warnings_list,
                 'is_capped_by_solubility': is_capped_by_solubility,
                 'bounded_range_mM': [round(lower_bound, 4), round(upper_bound, 4)],
+                'constraints': active_constraints.model_dump(),
+                'bo_diagnostics': bo_diag.model_dump(),
             },
         )

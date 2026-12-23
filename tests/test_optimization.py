@@ -1156,14 +1156,11 @@ def test_planner_cli_candidate_selection_flag(tmp_path, capsys):
 
 def test_adaptive_doe_gradient_exploration_and_interpolation():
     """
-    Verify Phase 3 -> Phase 2 Active Learning:
-    - Given prior results: 0.0, 5.0, and 20.0 mM where 20.0 mM significantly outperforms 0 and 5 mM,
-      detects upward gradient.
-    - Generates next batch of 2 candidate formulations balancing:
-      * Interpolation / refinement: 15.0 mM (probing intermediate gap)
-      * Exploitation / ascent: 25.0 mM (probing beyond current best in gradient direction).
+    Verify Phase 3 -> Phase 2 Active Learning via Constrained Bayesian Optimization:
+    - Given prior results: 0.0, 5.0, and 20.0 mM where 20.0 mM outperforms 0 and 5 mM,
+      proposes 2 new distinct feasible BO candidates (exploring 2D space, no duplicates).
     - Preserves sample index continuity (S04, S05).
-    - Records iteration_round and prior_observations.
+    - Records iteration_round, slim OptimizationObservations, and BODiagnostics metadata.
     """
     anchor_engine = ConcentrationAnchorEngine()
     doe_engine = DoEEngine()
@@ -1175,7 +1172,6 @@ def test_adaptive_doe_gradient_exploration_and_interpolation():
         target_electrolyte="1 M Zn(OTf)2",
         smiles="C(C(C(C(C(CO)O)O)O)O)O",
     )
-    # Ensure generous solubility ceiling for unconstrained gradient exploration
     anchor.solubility_ceiling_mM = 100.0
 
     prior_results = [
@@ -1212,34 +1208,41 @@ def test_adaptive_doe_gradient_exploration_and_interpolation():
         iteration_round=1,
     )
 
-    assert adaptive_plan.method == "adaptive"
+    assert adaptive_plan.method == "bayesian"
     assert adaptive_plan.iteration_round == 1
     assert len(adaptive_plan.prior_observations) == 3
     assert len(adaptive_plan.formulations) == 2
 
-    concs = [f.additive_conc_mM for f in adaptive_plan.formulations]
-    assert concs == [15.0, 25.0]
+    # All proposals strictly bounded and distinct from each other and priors
+    for f in adaptive_plan.formulations:
+        assert anchor.min_conc <= f.additive_conc_mM <= anchor.max_conc
+        assert 0.5 <= f.salt_conc_M <= 2.5
+        assert f.point_type.startswith("bo_")
+
+    assert (
+        adaptive_plan.formulations[0].additive_conc_mM != adaptive_plan.formulations[1].additive_conc_mM
+        or adaptive_plan.formulations[0].salt_conc_M != adaptive_plan.formulations[1].salt_conc_M
+    )
 
     # Sample ID sequencing
     assert adaptive_plan.formulations[0].sample_id == "S04"
     assert adaptive_plan.formulations[1].sample_id == "S05"
 
-    # Point types
-    assert adaptive_plan.formulations[0].point_type == "adaptive_interpolation"
-    assert adaptive_plan.formulations[1].point_type == "adaptive_exploitation"
-
-    # Metadata tracking
+    # Metadata & BO diagnostics tracking
     assert adaptive_plan.metadata["best_prior_conc_mM"] == 20.0
     assert adaptive_plan.metadata["best_prior_score"] == 100.0
     assert adaptive_plan.metadata["is_capped_by_solubility"] is False
+    assert "bo_diagnostics" in adaptive_plan.metadata
+    assert adaptive_plan.metadata["bo_diagnostics"]["is_cold_start"] is False
 
 
 def test_adaptive_doe_delaney_esol_ceiling_guardrail():
     """
-    Verify Delaney ESOL 80% saturation physical guardrail:
-    - If upward gradient suggests 25.0 mM, but Delaney ESOL saturation ceiling is 22.0 mM,
-      the proposal MUST be capped at 22.0 mM.
-    - Attaches explanatory warning alert and sets is_capped_by_solubility flag.
+    Verify Delaney ESOL 80% saturation physical guardrail in BO adaptive round:
+    - With Delaney ESOL saturation ceiling of 22.0 mM (below anchor.max_conc = 31.5 mM),
+      ALL BO proposals MUST remain <= 22.0 mM.
+    - Attaches explanatory warning alert and sets is_capped_by_solubility on a copy of anchor
+      without mutating caller's anchor in place.
     """
     anchor_engine = ConcentrationAnchorEngine()
     doe_engine = DoEEngine()
@@ -1250,7 +1253,6 @@ def test_adaptive_doe_delaney_esol_ceiling_guardrail():
         parent_electrolyte="2 M ZnSO4",
         target_electrolyte="1 M Zn(OTf)2",
     )
-    # Impose Delaney ESOL saturation ceiling of 22.0 mM
     anchor.solubility_limit_mM = 27.5
     anchor.solubility_ceiling_mM = 22.0
     anchor.is_capped_by_solubility = False
@@ -1287,24 +1289,23 @@ def test_adaptive_doe_delaney_esol_ceiling_guardrail():
     )
 
     concs = [f.additive_conc_mM for f in adaptive_plan.formulations]
-    assert concs[0] == 15.0
-    assert concs[1] == 22.0  # Capped at ceiling rather than 25.0 mM!
+    assert all(anchor.min_conc <= c <= 22.0 + 1e-6 for c in concs)
 
     assert adaptive_plan.metadata["is_capped_by_solubility"] is True
     assert adaptive_plan.anchor.is_capped_by_solubility is True
     # Caller's original anchor object is NOT mutated in place
     assert anchor.is_capped_by_solubility is False
 
-    warnings = adaptive_plan.metadata["warnings"]
-    assert any("Delaney ESOL" in w and "capped at ceiling" in w for w in warnings)
-    assert any("22.00 mM" in w for w in warnings)
+    warnings_list = adaptive_plan.metadata["warnings"]
+    assert any("Delaney ESOL" in w for w in warnings_list)
+    assert any("22.00 mM" in w for w in warnings_list)
 
 
 def test_adaptive_doe_downward_gradient_and_interior_peak():
     """
-    Test adaptive DoE handling for:
-    1. Downward gradient: lowest tested conc (e.g. 5 mM) is best -> probes lower (exploitation) and interpolates.
-    2. Interior peak: middle tested conc (e.g. 10 mM) is best -> interpolates adjacent gaps.
+    Test adaptive BO handling for downward-gradient and interior-peak prior landscapes:
+    1. Downward gradient (5 mM best): proposals stay strictly within bounds and avoid repeating priors.
+    2. Interior peak (10 mM best): proposals concentrate in feasible 2D space without exceeding bounds.
     """
     anchor_engine = ConcentrationAnchorEngine()
     doe_engine = DoEEngine()
@@ -1321,23 +1322,31 @@ def test_adaptive_doe_downward_gradient_and_interior_peak():
     prior_downward = [
         FormulatedCellResult(sample_id="S01", vial_id="A1", additive_conc_mM=5.0, salt_conc_M=1.0, performance_score=95.0),
         FormulatedCellResult(sample_id="S02", vial_id="A2", additive_conc_mM=15.0, salt_conc_M=1.0, performance_score=60.0),
-        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=30.0, salt_conc_M=1.0, performance_score=30.0),
+        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=24.0, salt_conc_M=1.0, performance_score=30.0),
     ]
-    plan_down = doe_engine.generate_adaptive_plan(anchor=anchor, prior_results=prior_downward, num_samples=2)
+    plan_down = doe_engine.generate_adaptive_plan(
+        anchor=anchor, prior_results=prior_downward, num_samples=2, al_strategy="exploitation"
+    )
     down_concs = [f.additive_conc_mM for f in plan_down.formulations]
-    assert down_concs[0] < 5.0  # Explores lower concentration
-    assert 5.0 < down_concs[1] < 15.0  # Interpolates gap between 5 and 15
+    assert len(down_concs) == 2
+    assert all(anchor.min_conc <= c <= anchor.max_conc for c in down_concs)
+    # Exploitation focuses toward lower concentrations rather than poor high-conc zone
+    assert min(down_concs) < 15.0
 
     # 2. Interior peak
     prior_interior = [
-        FormulatedCellResult(sample_id="S01", vial_id="A1", additive_conc_mM=0.0, salt_conc_M=1.0, performance_score=40.0),
+        FormulatedCellResult(sample_id="S01", vial_id="A1", additive_conc_mM=2.0, salt_conc_M=1.0, performance_score=40.0),
         FormulatedCellResult(sample_id="S02", vial_id="A2", additive_conc_mM=10.0, salt_conc_M=1.0, performance_score=95.0),
-        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=25.0, salt_conc_M=1.0, performance_score=50.0),
+        FormulatedCellResult(sample_id="S03", vial_id="A3", additive_conc_mM=22.0, salt_conc_M=1.0, performance_score=50.0),
     ]
-    plan_int = doe_engine.generate_adaptive_plan(anchor=anchor, prior_results=prior_interior, num_samples=2)
+    plan_int = doe_engine.generate_adaptive_plan(
+        anchor=anchor, prior_results=prior_interior, num_samples=2, al_strategy="exploitation"
+    )
     int_concs = [f.additive_conc_mM for f in plan_int.formulations]
-    assert 0.0 < int_concs[0] < 10.0  # Interpolation in lower gap
-    assert 10.0 < int_concs[1] < 25.0  # Interpolation in upper gap
+    assert len(int_concs) == 2
+    assert all(anchor.min_conc <= c <= anchor.max_conc for c in int_concs)
+    # Proposals remain focused near the promising interior region
+    assert any(4.0 <= c <= 18.0 for c in int_concs)
 
 
 def test_robotic_dispenser_vial_offset_and_continuity():
@@ -1732,7 +1741,7 @@ def test_adaptive_doe_bounded_batch_and_no_exploration_explosion():
     assert len(plan_int6.formulations) == 6
     assert all(anchor.min_conc <= f.additive_conc_mM <= anchor.max_conc for f in plan_int6.formulations)
 
-    # Stock-constrained adaptive plan respects stock_feasible_max
+    # Stock-constrained adaptive BO plan respects coupled linear stock balance for every proposed (add, salt) point!
     tight_fc = FormulationConstraints.from_anchor(
         anchor=anchor,
         salt_range=(1.0, 3.0),
@@ -1741,7 +1750,6 @@ def test_adaptive_doe_bounded_batch_and_no_exploration_explosion():
         total_volume_uL=2000.0,
         enforce_stock_balance=True,
     )
-    # At salt=2.0 M with 3.5 M stock, rem_frac = 1 - 2/3.5 = 0.42857 -> stock_feasible_max = 17.1429 mM
     plan_stock_capped = doe_engine.generate_adaptive_plan(
         anchor=anchor,
         prior_results=priors,
@@ -1749,7 +1757,14 @@ def test_adaptive_doe_bounded_batch_and_no_exploration_explosion():
         al_strategy="exploration",
         constraints=tight_fc,
     )
-    assert all(f.additive_conc_mM <= (40.0 * (1.0 - 2.0 / 3.5)) + 1e-3 for f in plan_stock_capped.formulations)
+    assert all(
+        is_point_feasible(f.additive_conc_mM, f.salt_conc_M, tight_fc, tol=1e-9)
+        for f in plan_stock_capped.formulations
+    )
+    assert all(
+        (f.additive_conc_mM / 40.0) + (f.salt_conc_M / 3.5) <= 1.0 + 1e-9
+        for f in plan_stock_capped.formulations
+    )
 
 
 def test_dispenser_rack_aliases_solubility_zero_round_viscosity_and_validation():
