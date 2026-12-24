@@ -18,6 +18,7 @@ import time
 import hashlib
 import logging
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple, Sequence
 
@@ -48,6 +49,7 @@ from models import (
     Concentration,
     ZincIonBatteryContext,
     ConcentrationAnchor,
+    DoEParameter,
     DoEPlan,
     FormulationPoint,
     DispensingSchedule,
@@ -115,6 +117,10 @@ from analysis.visualization import (
     ElectrochemicalPlotEngine,
     create_bo_surface_figure,
     create_bo_convergence_figure,
+    create_cv_figure,
+    create_lsv_figures,
+    create_eis_figure,
+    create_dqdv_figure,
 )
 from analysis.parsers.template_generators import (
     generate_template_biologic_mpt,
@@ -511,6 +517,13 @@ def init_session_state() -> None:
     ss.setdefault("_custom_tab3_plan_sig", None)
     ss.setdefault("_bo_snapshot_upload_ver", 0)
     ss.setdefault("_bo_results_upload_ver", 0)
+
+    # Tab 4 multi-file cycler ingestion & BO Tell provenance state
+    ss.setdefault("uploaded_cycler_fingerprint", None)
+    ss.setdefault("custom_analysis_batch", [])
+    ss.setdefault("tab4_active_batch_idx", 0)
+    ss.setdefault("tab4_committed_reports", {})
+    ss.setdefault("_tab4_tell_last_seed_key", None)
 
 
 def _sync_mode_namespaces() -> None:
@@ -2641,6 +2654,1342 @@ def _render_tab3_wetlab_bo_studio() -> None:
                     f"recorded wet-lab cells, and proposed Round {last_diag.iteration_round} batch"
                 ),
             )
+
+
+# -----------------------------------------------------------------------------
+# Tab 4 & Tab 5 Helpers: Cycler Ingestion, Vial Matching, BO Tell & Custom Dossier
+# -----------------------------------------------------------------------------
+_FILENAME_VIAL_TOKEN_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(R\d+[_-]?S\d{1,3}|S\d{1,3}|[A-H](?:1[0-2]|[1-9]))(?=$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _hours_to_display_time_unit(hours: float, time_unit: Optional[str]) -> float:
+    """Convert a duration in hours into the dataset's `display_time` axis unit."""
+    unit = (time_unit or "h").strip().lower()
+    if unit in ("s", "sec", "secs", "second", "seconds"):
+        return float(hours) * 3600.0
+    if unit in ("min", "mins", "minute", "minutes"):
+        return float(hours) * 60.0
+    if unit in ("d", "day", "days"):
+        return float(hours) / 24.0
+    return float(hours)
+
+
+def _resolve_symm_active_metric(symm: Any, field_name: str, fallback_attr: str) -> Any:
+    """Resolve symmetric active-cycling metric respecting explicit Cycle-1 masked `None`."""
+    if symm is None:
+        return None
+    act = getattr(symm, "active_cycling_metrics", None)
+    if act is not None:
+        fields_set = getattr(act, "model_fields_set", None)
+        if fields_set is not None:
+            if field_name in fields_set:
+                return getattr(act, field_name)
+            if getattr(act, "active_cycles", None) == 0 and (
+                getattr(symm, "short_circuit_detected", False)
+                or getattr(symm, "soft_short_detected", False)
+                or str(getattr(symm, "failure_mode", "none") or "none").lower() != "none"
+            ):
+                return None
+        elif isinstance(act, dict) and field_name in act:
+            return act[field_name]
+    return getattr(symm, fallback_attr, None)
+
+
+def _parse_cycler_bytes_in_temp(
+    file_bytes: bytes,
+    filename: str,
+    technique_str: str = "auto",
+) -> Tuple[Optional[ElectrochemicalAnalysisReport], Optional[str], str]:
+    """
+    Parse uploaded cycler bytes in an isolated temporary file with `no_html=True` and
+    explicit `sample_id` / `file_source` overrides so zero `reports/tmp*.html` or
+    `tmp*.csv` labels ever leak.
+    """
+    file_sha = hashlib.sha256(file_bytes).hexdigest()
+    file_suffix = Path(filename).suffix or ".csv"
+    clean_stem = Path(filename).stem or "sample"
+    with tempfile.NamedTemporaryFile(suffix=file_suffix, delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
+    try:
+        report = run_analysis(
+            tmp_path,
+            technique_str=technique_str,
+            no_html=True,
+            sample_id=clean_stem,
+            file_source=filename,
+        )
+        return report, None, file_sha
+    except Exception as exc:
+        return None, str(exc), file_sha
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+def _count_report_data_points(report: ElectrochemicalAnalysisReport) -> Tuple[int, str, str]:
+    """
+    Compute `(pts_count, duration_label, duration_value_str)` safely across all techniques,
+    counting EIS spectra from `metadata['z_real_ohm']` and guarding `processed_data=None`.
+    """
+    d = report.processed_data
+    if d is None:
+        return 0, "Duration", "N/A"
+    meta = d.metadata if isinstance(getattr(d, "metadata", None), dict) else {}
+    zr = meta.get("z_real_ohm") or []
+    freq = meta.get("frequency_hz") or []
+    is_eis = bool(report.eis is not None or (len(d.voltage_v or []) == 0 and len(zr) > 0))
+    if is_eis:
+        pts_count = len(zr)
+        fin_f = [float(f) for f in freq if _safe_float_or_none(f) is not None and float(f) > 0.0]
+        if fin_f:
+            return pts_count, "Freq Span", f"{min(fin_f):.2g}–{max(fin_f):.2g} Hz"
+        fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
+        if fin_t:
+            return pts_count, "Duration", f"{max(fin_t):.1f} {d.time_unit or 'h'}"
+        return pts_count, "Duration", "N/A"
+
+    pts_count = len(d.voltage_v or [])
+    fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
+    max_dur = max(fin_t) if fin_t else 0.0
+    time_unit = d.time_unit or "h"
+    return pts_count, "Duration", f"{max_dur:.1f} {time_unit}"
+
+
+def _normalize_sample_token(tok: str) -> str:
+    """Normalize sample tokens like 'S1' -> 's01' while preserving compound tokens like 'r1_s01'."""
+    t = tok.strip().lower().replace("-", "_")
+    m_simple = re.fullmatch(r"s(\d+)", t)
+    if m_simple:
+        return f"s{int(m_simple.group(1)):02d}"
+    m_round = re.fullmatch(r"r(\d+)_?s(\d+)", t)
+    if m_round:
+        return f"r{int(m_round.group(1))}_s{int(m_round.group(2)):02d}"
+    return t
+
+
+def _match_filename_to_vial(
+    filename: str,
+    ledger: Sequence[OptimizationObservation],
+    plan: Optional[DoEPlan],
+    schedule: Optional[DispensingSchedule],
+) -> Optional[Dict[str, Any]]:
+    """
+    Auto-match filename tokens (`S01`, `R1_S01`, `A1`, etc.) against pending vials first,
+    then recorded ledger entries and active Tab 3 formulation/dispensing plans.
+    """
+    stem = Path(filename).stem
+    raw_parts = [p for p in re.split(r"[^A-Za-z0-9]+", stem) if p]
+    regex_tokens = [m.group(1) for m in _FILENAME_VIAL_TOKEN_RE.finditer(stem)]
+
+    exact_tokens_lower = {p.lower() for p in raw_parts} | {t.lower() for t in regex_tokens}
+    norm_tokens = {_normalize_sample_token(p) for p in raw_parts} | {
+        _normalize_sample_token(t) for t in regex_tokens
+    }
+    # Also support compound R1_S01 adjacent parts in raw_parts
+    for i in range(len(raw_parts) - 1):
+        combo = f"{raw_parts[i]}_{raw_parts[i + 1]}"
+        exact_tokens_lower.add(combo.lower())
+        norm_tokens.add(_normalize_sample_token(combo))
+
+    candidates: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[str, str]] = set()
+
+    for obs in ledger or []:
+        sid = str(obs.sample_id or "").strip()
+        vid = str(obs.vial_id or "").strip()
+        key = (sid.lower(), vid.lower())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        candidates.append({
+            "sample_id": sid,
+            "vial_id": vid,
+            "iteration_round": int(obs.iteration_round),
+            "additive_conc_mM": float(obs.additive_conc_mM),
+            "salt_conc_M": float(obs.salt_conc_M),
+            "is_pending": str(obs.status or "").lower() == "pending_cycling",
+        })
+
+    if schedule is not None and schedule.vials:
+        plan_forms = list(plan.formulations) if plan is not None else []
+        for idx, v in enumerate(schedule.vials):
+            fp = plan_forms[idx] if idx < len(plan_forms) else None
+            sid = str(v.sample_id or (fp.sample_id if fp is not None else "") or v.vial_id).strip()
+            vid = str(v.vial_id or "").strip()
+            key = (sid.lower(), vid.lower())
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            candidates.append({
+                "sample_id": sid,
+                "vial_id": vid,
+                "iteration_round": int(getattr(schedule, "iteration_round", 0)),
+                "additive_conc_mM": float(v.additive_conc_mM),
+                "salt_conc_M": float(v.salt_conc_M),
+                "is_pending": True,
+            })
+    elif plan is not None and plan.formulations:
+        for f in plan.formulations:
+            sid = str(f.sample_id or "").strip()
+            key = (sid.lower(), "")
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            candidates.append({
+                "sample_id": sid,
+                "vial_id": "",
+                "iteration_round": int(getattr(plan, "iteration_round", 0)),
+                "additive_conc_mM": float(f.additive_conc_mM),
+                "salt_conc_M": float(f.salt_conc_M),
+                "is_pending": True,
+            })
+
+    # Prioritize pending vials first, then match sample_id before vial_id
+    ordered_pools = [
+        [c for c in candidates if c["is_pending"]],
+        [c for c in candidates if not c["is_pending"]],
+    ]
+    for pool in ordered_pools:
+        for c in pool:
+            sid = c["sample_id"]
+            if sid and (
+                sid.lower() in exact_tokens_lower
+                or _normalize_sample_token(sid) in norm_tokens
+            ):
+                return {**c, "matched_by": "sample_id"}
+        for c in pool:
+            vid = c["vial_id"]
+            if vid and vid.lower() in exact_tokens_lower:
+                return {**c, "matched_by": "vial_id"}
+    return None
+
+
+def _extract_tell_preview_from_report(report: ElectrochemicalAnalysisReport) -> Dict[str, Any]:
+    """
+    Extract technique-aware BO objectives, auxiliary screening metrics, failure/censoring
+    defaults, and QA warnings from an analyzed Phase 3 report (strictly None-safe).
+    """
+    tech_str = report.technique.value if hasattr(report.technique, "value") else str(report.technique)
+    objectives: Dict[str, Optional[float]] = {}
+    extra_metrics: Dict[str, Optional[float]] = {}
+    qa_warnings: List[str] = []
+    preview_items: List[Tuple[str, str]] = []
+
+    suggested_profile = "Zn||Zn"
+    status: str = "viable"
+    failure_mode: str = "none"
+    is_viable: bool = True
+    default_right_censored: bool = False
+    censor_bound_hours: Optional[float] = None
+    overpotential_masked: bool = False
+    primary_summary = "N/A"
+    secondary_summary = "N/A"
+
+    pts_count, _, _ = _count_report_data_points(report)
+    if pts_count == 0:
+        qa_warnings.append("Empty data trace (0 points)")
+
+    if report.symmetric_cell is not None:
+        suggested_profile = "Zn||Zn"
+        symm = report.symmetric_cell
+        tot = symm.total_test_summary or report.total_test_summary
+        act_life = _safe_float_or_none(
+            _resolve_symm_active_metric(symm, "active_lifespan_hours", "total_lifespan_hours")
+        )
+        act_op = _safe_float_or_none(
+            _resolve_symm_active_metric(symm, "mean_overpotential_mv", "mean_overpotential_mv")
+        )
+        act_hyst = _safe_float_or_none(
+            _resolve_symm_active_metric(symm, "mean_hysteresis_mv", "mean_hysteresis_mv")
+        )
+        act_cyc_raw = _resolve_symm_active_metric(symm, "active_cycles", "total_cycles")
+        act_cyc = int(act_cyc_raw) if _safe_float_or_none(act_cyc_raw) is not None else int(symm.total_cycles)
+
+        failure_mode = str(
+            (tot.get("failure_mode") if tot is not None and tot.get("failure_mode") else None)
+            or symm.failure_mode
+            or "none"
+        )
+        failure_cycle = (
+            tot.get("failure_cycle")
+            if tot is not None and tot.get("failure_cycle") is not None
+            else symm.failure_cycle
+        )
+        short_detected = bool(
+            symm.short_circuit_detected
+            or symm.soft_short_detected
+            or (tot is not None and tot.get("short_circuit_detected"))
+            or failure_mode in {"dendritic_short", "soft_short", "short_circuit"}
+        )
+        is_passivated = failure_mode in {"polarization_cut_off", "passivation"}
+        is_cycle1_short = bool(
+            (failure_cycle == 1 and (short_detected or is_passivated))
+            or (act_cyc == 0 and (short_detected or is_passivated or failure_mode != "none"))
+        )
+
+        if is_cycle1_short:
+            act_op = None
+            act_hyst = None
+            overpotential_masked = True
+            is_viable = False
+            status = "passivated" if is_passivated else "shorted"
+            default_right_censored = False
+            qa_warnings.append("Cycle-1 instant short: overpotential masked (None)")
+        elif short_detected:
+            is_viable = bool(act_cyc >= 1 and act_life is not None and act_life > 0.0)
+            status = "shorted"
+            default_right_censored = False
+            if act_op is None:
+                overpotential_masked = True
+                qa_warnings.append("Short detected with masked overpotential (None)")
+        elif is_passivated:
+            is_viable = bool(act_cyc >= 1 and act_life is not None and act_life > 0.0)
+            status = "passivated"
+            default_right_censored = False
+            if act_op is None:
+                qa_warnings.append("Passivation detected with missing overpotential (None)")
+        elif failure_mode != "none":
+            is_viable = False
+            status = "failed"
+            default_right_censored = False
+        else:
+            is_viable = bool(act_cyc >= 1 and act_life is not None and act_life > 0.0)
+            default_right_censored = is_viable
+            censor_bound_hours = act_life if default_right_censored else None
+            status = "censored" if default_right_censored else ("viable" if is_viable else "failed")
+
+        if act_life is None:
+            qa_warnings.append("Missing Active Lifespan (None)")
+        if act_op is None and not overpotential_masked:
+            qa_warnings.append("Missing Mean Overpotential (None)")
+
+        objectives = {
+            "active_lifespan_hours": act_life,
+            "mean_overpotential_mv": act_op,
+        }
+        extra_metrics = {
+            "mean_hysteresis_mv": act_hyst,
+            "active_cycles": float(act_cyc),
+            "total_lifespan_hours": _safe_float_or_none(symm.total_lifespan_hours),
+            "failure_time_hours": _safe_float_or_none(symm.failure_time_hours),
+        }
+        primary_summary = _fmt_metric(act_life, ".1f", " h")
+        secondary_summary = "N/A (masked)" if overpotential_masked else _fmt_metric(act_op, ".1f", " mV")
+        preview_items = [
+            ("Active Lifespan", primary_summary),
+            ("Mean Overpotential (η)", secondary_summary),
+            ("Failure Mode", format_failure_mode(failure_mode)),
+            ("Viability", "Viable" if is_viable else "Non-Viable"),
+        ]
+
+    elif report.asymmetric_cell is not None:
+        suggested_profile = "Zn||Cu"
+        asymm = report.asymmetric_cell
+        avg_ce = _safe_float_or_none(asymm.average_ce_percent)
+        nuc_op = _safe_float_or_none(asymm.mean_nucleation_overpotential_mv)
+        neg_log_ce: Optional[float] = None
+        if avg_ce is not None:
+            ce_clamped = min(max(avg_ce, 0.0), 99.9999)
+            neg_log_ce = round(-math.log10(max(1e-6, 1.0 - ce_clamped / 100.0)), 4)
+
+        objectives = {
+            "average_ce_percent": avg_ce,
+            "mean_nucleation_overpotential_mv": nuc_op,
+        }
+        extra_metrics = {
+            "neg_log10_ce_loss": neg_log_ce,
+            "final_ce_percent": _safe_float_or_none(asymm.final_ce_percent),
+            "cumulative_capacity_mah_cm2": _safe_float_or_none(asymm.cumulative_capacity_mah_cm2),
+            "total_cycles": float(asymm.total_cycles),
+        }
+        if asymm.anomalous_ce_detected or (avg_ce is not None and avg_ce > 105.0):
+            is_viable = False
+            status = "failed"
+            failure_mode = "anomalous_ce"
+            qa_warnings.append("Anomalous CE (>105% or unit mismatch)")
+        elif asymm.total_cycles < 1:
+            is_viable = False
+            status = "failed"
+            failure_mode = "insufficient_cycles"
+            qa_warnings.append("Insufficient cycles (<1)")
+        if avg_ce is None:
+            qa_warnings.append("Missing Average CE (None)")
+        if nuc_op is None:
+            qa_warnings.append("Nucleation overpotential undetected (None)")
+        for w in asymm.warnings or []:
+            if w and w not in qa_warnings:
+                qa_warnings.append(str(w))
+
+        primary_summary = _fmt_metric(avg_ce, ".2f", " %")
+        secondary_summary = _fmt_metric(nuc_op, ".1f", " mV")
+        preview_items = [
+            ("Average CE", primary_summary),
+            ("−log₁₀(1 − CE/100)", _fmt_metric(neg_log_ce, ".3f")),
+            ("Nucleation η", secondary_summary),
+            ("Cycles", str(asymm.total_cycles)),
+        ]
+
+    elif report.full_cell is not None:
+        suggested_profile = "Full Cell"
+        fc = report.full_cell
+        ret = _safe_float_or_none(fc.capacity_retention_percent)
+        ee = _safe_float_or_none(
+            fc.average_energy_efficiency_percent
+            if fc.average_energy_efficiency_percent is not None
+            else fc.energy_efficiency_percent
+        )
+        avg_ce = _safe_float_or_none(fc.average_coulombic_efficiency_percent)
+
+        objectives = {
+            "capacity_retention_percent": ret,
+            "average_energy_efficiency_percent": ee,
+        }
+        extra_metrics = {
+            "average_coulombic_efficiency_percent": avg_ce,
+            "initial_discharge_capacity_mah_g": _safe_float_or_none(fc.initial_discharge_capacity_mah_g),
+            "final_discharge_capacity_mah_g": _safe_float_or_none(fc.final_discharge_capacity_mah_g),
+            "total_cycles": float(fc.total_cycles),
+        }
+        if fc.total_cycles < 1:
+            is_viable = False
+            status = "failed"
+            failure_mode = "insufficient_cycles"
+            qa_warnings.append("Insufficient cycles (<1)")
+        if fc.anomalous_ce_detected:
+            qa_warnings.append("Anomalous CE detected")
+        if ret is None:
+            qa_warnings.append("Missing Capacity Retention (None)")
+        if ee is None:
+            qa_warnings.append("Missing Energy Efficiency (None)")
+        if avg_ce is None:
+            qa_warnings.append("Missing Average CE (None)")
+        for w in fc.warnings or []:
+            if w and w not in qa_warnings:
+                qa_warnings.append(str(w))
+
+        primary_summary = _fmt_metric(ret, ".1f", " %")
+        secondary_summary = _fmt_metric(ee, ".1f", " % EE")
+        preview_items = [
+            ("Capacity Retention", primary_summary),
+            ("Energy Efficiency", _fmt_metric(ee, ".1f", " %")),
+            ("Average CE", _fmt_metric(avg_ce, ".2f", " %")),
+            ("Cycles", str(fc.total_cycles)),
+        ]
+
+    elif report.eis is not None:
+        suggested_profile = "EIS"
+        eis = report.eis
+        area = float(report.geometry.area_cm2) if report.geometry else 1.13097
+        rct = _safe_float_or_none(eis.charge_transfer_resistance_rct_ohm)
+        rs = _safe_float_or_none(eis.solution_resistance_rs_ohm)
+        f_apex = _safe_float_or_none(eis.characteristic_frequency_hz)
+        asr_rct = round(rct * area, 4) if rct is not None else None
+        asr_rs = round(rs * area, 4) if rs is not None else None
+
+        objectives = {
+            "asr_rct_ohm_cm2": asr_rct,
+            "asr_rs_ohm_cm2": asr_rs,
+            "charge_transfer_resistance_rct_ohm": rct,
+            "solution_resistance_rs_ohm": rs,
+        }
+        extra_metrics = {
+            "asr_rct_ohm_cm2": asr_rct,
+            "asr_rs_ohm_cm2": asr_rs,
+            "charge_transfer_resistance_rct_ohm": rct,
+            "solution_resistance_rs_ohm": rs,
+            "characteristic_frequency_hz": f_apex,
+        }
+        if rct is None:
+            qa_warnings.append("Missing R_ct (None)")
+        if rs is None:
+            qa_warnings.append("Missing R_s (None)")
+        if rct is None and rs is None:
+            is_viable = False
+            status = "failed"
+
+        primary_summary = _fmt_metric(rct, ".2f", " Ω")
+        secondary_summary = _fmt_metric(rs, ".2f", " Ω")
+        preview_items = [
+            ("R_ct", primary_summary),
+            ("R_s", secondary_summary),
+            ("ASR R_ct·A", _fmt_metric(asr_rct, ".2f", " Ω·cm²")),
+            ("f_apex", _fmt_metric(f_apex, ".1f", " Hz")),
+        ]
+
+    elif report.lsv is not None:
+        suggested_profile = "LSV"
+        lsv = report.lsv
+        esw = _safe_float_or_none(lsv.electrochemical_stability_window_v)
+        jcorr = _safe_float_or_none(lsv.corrosion_current_jcorr_ma_cm2)
+        her = _safe_float_or_none(lsv.her_onset_potential_v)
+        ecorr = _safe_float_or_none(lsv.corrosion_potential_ecorr_v)
+
+        objectives = {
+            "electrochemical_stability_window_v": esw,
+            "corrosion_current_jcorr_ma_cm2": jcorr,
+        }
+        extra_metrics = {
+            "her_onset_potential_v": her,
+            "corrosion_potential_ecorr_v": ecorr,
+            "tafel_slope_cathodic_mv_per_dec": _safe_float_or_none(lsv.tafel_slope_cathodic_mv_per_dec),
+            "tafel_slope_anodic_mv_per_dec": _safe_float_or_none(lsv.tafel_slope_anodic_mv_per_dec),
+        }
+        if esw is None:
+            qa_warnings.append("Missing ESW (None)")
+        if jcorr is None:
+            qa_warnings.append("Missing j_corr (None)")
+        if esw is None and jcorr is None and her is None:
+            is_viable = False
+            status = "failed"
+
+        primary_summary = _fmt_metric(esw, ".3f", " V")
+        secondary_summary = _fmt_metric(jcorr, ".4f", " mA/cm²")
+        preview_items = [
+            ("ESW", primary_summary),
+            ("j_corr", secondary_summary),
+            ("HER Onset", _fmt_metric(her, ".3f", " V")),
+            ("E_corr", _fmt_metric(ecorr, ".3f", " V")),
+        ]
+
+    elif report.cv is not None:
+        suggested_profile = "CV"
+        cv = report.cv
+        dep = _safe_float_or_none(cv.peak_separation_delta_ep_mv)
+        nuc = _safe_float_or_none(cv.nucleation_overpotential_mv)
+        ratio = _safe_float_or_none(cv.current_ratio_ipa_ipc)
+
+        objectives = {
+            "nucleation_overpotential_mv": nuc,
+            "peak_separation_delta_ep_mv": dep,
+        }
+        extra_metrics = {
+            "peak_separation_delta_ep_mv": dep,
+            "nucleation_overpotential_mv": nuc,
+            "current_ratio_ipa_ipc": ratio,
+            "plating_onset_potential_v": _safe_float_or_none(cv.plating_onset_potential_v),
+        }
+        if dep is None and nuc is None:
+            qa_warnings.append("Missing CV peak metrics (None)")
+
+        primary_summary = _fmt_metric(dep, ".1f", " mV")
+        secondary_summary = _fmt_metric(ratio, ".2f")
+        preview_items = [
+            ("Peak Sep (ΔE_p)", primary_summary),
+            ("I_pa / |I_pc|", secondary_summary),
+            ("Nucleation η", _fmt_metric(nuc, ".1f", " mV")),
+            ("Plating Onset", _fmt_metric(cv.plating_onset_potential_v, ".3f", " V")),
+        ]
+
+    else:
+        qa_warnings.append("Unrecognized technique — recorded as auxiliary metadata")
+        is_viable = False
+        status = "failed"
+        preview_items = [("Technique", tech_str), ("Data Points", f"{pts_count:,}")]
+
+    return {
+        "technique": tech_str,
+        "suggested_profile": suggested_profile,
+        "objectives": objectives,
+        "extra_metrics": extra_metrics,
+        "status": status,
+        "failure_mode": failure_mode,
+        "is_viable": is_viable,
+        "default_right_censored": default_right_censored,
+        "censor_bound_hours": censor_bound_hours,
+        "overpotential_masked": overpotential_masked,
+        "qa_warnings": qa_warnings,
+        "preview_items": preview_items,
+        "primary_summary": primary_summary,
+        "secondary_summary": secondary_summary,
+    }
+
+
+def _build_slim_observation_from_report(
+    *,
+    report: ElectrochemicalAnalysisReport,
+    sample_id: str,
+    vial_id: Optional[str],
+    iteration_round: int,
+    additive_conc_mM: float,
+    salt_conc_M: float,
+    right_censored: bool,
+    source_filename: str,
+    source_sha256: str,
+    active_bo_profile: str = "Zn||Zn",
+    existing_obs: Optional[OptimizationObservation] = None,
+) -> OptimizationObservation:
+    """
+    Build a strictly slim `OptimizationObservation` (zero raw time-series arrays) with
+    SHA-256 provenance, Cycle-1 short overpotential masking, and right-censoring control.
+    """
+    prev = _extract_tell_preview_from_report(report)
+    merged_objs = dict(existing_obs.objectives) if existing_obs is not None else {}
+    merged_extra = dict(existing_obs.extra_metrics) if existing_obs is not None else {}
+
+    # Preserve auxiliary screening metrics alongside primary BO objectives
+    if prev["suggested_profile"] in ("EIS", "LSV", "CV") and prev["suggested_profile"] != active_bo_profile:
+        for k, v in prev["objectives"].items():
+            if v is not None:
+                merged_extra[k] = v
+        for k, v in prev["extra_metrics"].items():
+            if v is not None:
+                merged_extra[k] = v
+        if not merged_objs:
+            merged_objs.update(prev["objectives"])
+    else:
+        merged_objs.update(prev["objectives"])
+        merged_extra.update(prev["extra_metrics"])
+
+    is_viable = bool(prev["is_viable"])
+    obs_status = str(prev["status"])
+    failure_mode = str(prev["failure_mode"])
+    is_censored = False
+    censor_bound: Optional[float] = None
+
+    if prev["suggested_profile"] == "Zn||Zn":
+        if right_censored and is_viable and failure_mode == "none":
+            obs_status = "censored"
+            is_censored = True
+            censor_bound = merged_objs.get("active_lifespan_hours")
+        elif obs_status == "censored" and not right_censored:
+            obs_status = "viable"
+            is_censored = False
+            censor_bound = None
+    elif right_censored and is_viable:
+        is_censored = True
+        obs_status = "censored"
+
+    score_profile = (
+        prev["suggested_profile"]
+        if prev["suggested_profile"] in _BO_PROFILE_COLUMN_SPECS
+        else active_bo_profile
+    )
+    perf_score = _compute_observation_score(score_profile, merged_objs, is_viable, obs_status)
+
+    return OptimizationObservation(
+        sample_id=str(sample_id).strip() or report.sample_id,
+        vial_id=str(vial_id).strip() if vial_id and str(vial_id).strip() else None,
+        iteration_round=max(0, int(iteration_round)),
+        additive_conc_mM=max(0.0, float(additive_conc_mM)),
+        salt_conc_M=max(0.0, float(salt_conc_M)),
+        temperature_C=existing_obs.temperature_C if existing_obs is not None else None,
+        objectives=merged_objs,
+        extra_metrics=merged_extra,
+        performance_score=perf_score,
+        status=obs_status,  # type: ignore[arg-type]
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=is_censored,
+        censor_bound_hours=censor_bound,
+        data_origin="wet_lab",
+        source_filename=source_filename or report.file_source,
+        source_sha256=source_sha256,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def _upsert_observations_into_ledger(
+    existing_ledger: Sequence[OptimizationObservation],
+    new_observations: Sequence[OptimizationObservation],
+) -> List[OptimizationObservation]:
+    """Upsert slim OptimizationObservations into ledger matching by sample_id or vial_id."""
+    merged = [o.model_copy(deep=True) for o in existing_ledger]
+    idx_by_sid = {o.sample_id.strip().lower(): i for i, o in enumerate(merged) if o.sample_id}
+    idx_by_vid = {o.vial_id.strip().lower(): i for i, o in enumerate(merged) if o.vial_id}
+
+    for obs in new_observations:
+        sid_k = obs.sample_id.strip().lower()
+        vid_k = obs.vial_id.strip().lower() if obs.vial_id else ""
+        match_i = idx_by_sid.get(sid_k)
+        if match_i is None and vid_k:
+            match_i = idx_by_vid.get(vid_k)
+        if match_i is not None:
+            merged[match_i] = obs
+            idx_by_sid[sid_k] = match_i
+            if vid_k:
+                idx_by_vid[vid_k] = match_i
+        else:
+            new_idx = len(merged)
+            merged.append(obs)
+            idx_by_sid[sid_k] = new_idx
+            if vid_k:
+                idx_by_vid[vid_k] = new_idx
+    return merged
+
+
+def _build_custom_bo_campaign_result(session_state: Any) -> Optional[CampaignResult]:
+    """
+    Build a complete in-memory `CampaignResult` BO dossier from Custom Mode session state
+    (`bo_campaign_ledger`, `bo_round_plans`, `bo_round_schedules`, `tab4_committed_reports`)
+    with ZERO stale disk reads.
+    """
+    ledger = _coerce_ledger_observations(session_state.get("bo_campaign_ledger", []))
+    recorded = [o for o in ledger if o.status != "pending_cycling"]
+    if not recorded:
+        return session_state.get("custom_campaign_result")
+
+    target_salt = str(session_state.get("selected_target_salt", "Zn(OTf)2"))
+    profile = str(session_state.get("bo_objective_profile", "Zn||Zn"))
+    al_strategy = str(session_state.get("al_strategy_code", "balanced"))
+    rack_fmt = str(session_state.get("rack_format", "24-vial rack"))
+    total_vol_ul = float(session_state.get("total_vol_ul", 2000.0))
+    enforce_stock = bool(session_state.get("bo_enforce_stock_balance", True))
+    enforce_pip = bool(session_state.get("bo_enforce_min_pipette", True))
+
+    round_plans: List[DoEPlan] = list(session_state.get("bo_round_plans") or [])
+    if not round_plans:
+        p_single = session_state.get("custom_formulation_plan") or session_state.get("extracted_formulation_plan")
+        if p_single is not None:
+            round_plans = [p_single]
+
+    round_schedules: List[DispensingSchedule] = list(session_state.get("bo_round_schedules") or [])
+    if not round_schedules:
+        s_single = session_state.get("custom_dispensing_schedule") or session_state.get("extracted_dispensing_schedule")
+        if s_single is not None:
+            round_schedules = [s_single]
+
+    # Ad-hoc wet-lab fallback if user recorded Tab 4 cells without first generating a Tab 3 plan
+    if not round_plans:
+        add_name = str(session_state.get("custom_additive_name") or "Custom Additive").strip() or "Custom Additive"
+        add_smiles = str(session_state.get("custom_smiles") or "").strip() or None
+        add_concs = [float(o.additive_conc_mM) for o in ledger] or [10.0]
+        salt_concs = [float(o.salt_conc_M) for o in ledger] or [2.0]
+        min_add = min(add_concs)
+        max_add = max(max(add_concs), min_add + 1.0)
+        min_salt = min(salt_concs)
+        max_salt = max(max(salt_concs), min_salt + 0.5)
+        salt_prof = CANONICAL_ELECTROLYTE_PROFILES.get(target_salt, CANONICAL_ELECTROLYTE_PROFILES["ZnSO4"])
+        def_mol = float(salt_prof.get("default_molarity", 2.0))
+        anchor_fb = ConcentrationAnchor(
+            additive_name=add_name,
+            smiles=add_smiles,
+            published_concentration=float(np.median(add_concs)),
+            published_unit="mM",
+            parent_electrolyte=f"{def_mol:.1f} M {target_salt}",
+            parent_salt=target_salt,
+            parent_molarity=def_mol,
+            target_electrolyte=f"{def_mol:.1f} M {target_salt}",
+            target_electrolyte_salt=target_salt,
+            target_salt_molarity=def_mol,
+            scaling_factor=1.0,
+            shifted_anchor_conc=float(np.median(add_concs)),
+            anchor_unit="mM",
+            min_conc=min_add,
+            max_conc=max_add,
+            solubility_limit_mM=None,
+            solubility_ceiling_mM=None,
+            is_capped_by_solubility=False,
+            electrolyte_adjustment_rationale="Wet-lab experimental formulations recorded via Phase 3 BO Tell ledger.",
+        )
+        fb_forms = [
+            FormulationPoint(
+                sample_id=o.sample_id,
+                additive_conc_mM=o.additive_conc_mM,
+                salt_conc_M=o.salt_conc_M,
+                temperature_C=o.temperature_C,
+                point_type="wet_lab",
+                coordinate=o.vial_id,
+            )
+            for o in ledger
+        ]
+        fb_plan = DoEPlan(
+            plan_id="wetlab_bo_plan_r0",
+            additive_name=add_name,
+            target_electrolyte_salt=target_salt,
+            target_salt_default_molarity=def_mol,
+            target_salt_molarity_range=[min_salt, max_salt],
+            method=str(session_state.get("doe_method", "bayesian")),
+            anchor=anchor_fb,
+            parameters=[
+                DoEParameter(
+                    name="additive_conc_mM",
+                    display_name=f"{add_name} (mM)",
+                    unit="mM",
+                    min_val=min_add,
+                    max_val=max_add,
+                    baseline_val=float(np.median(add_concs)),
+                ),
+                DoEParameter(
+                    name="salt_conc_M",
+                    display_name=f"{target_salt} (M)",
+                    unit="M",
+                    min_val=min_salt,
+                    max_val=max_salt,
+                    baseline_val=def_mol,
+                ),
+            ],
+            formulations=fb_forms,
+            electrolyte_adjustment_rationale=anchor_fb.electrolyte_adjustment_rationale,
+            iteration_round=0,
+        )
+        round_plans = [fb_plan]
+
+    merged_plan = _merge_round_plans(round_plans)
+    assert merged_plan is not None
+
+    if not round_schedules:
+        try:
+            fb_sched = RoboticDispenserEngine().generate_dispensing_schedule(
+                merged_plan,
+                rack_format=rack_fmt,
+                total_volume_uL=total_vol_ul,
+            )
+        except Exception:
+            fb_vials = [
+                RoboticVial(
+                    vial_id=o.vial_id or f"A{idx + 1}",
+                    sample_id=o.sample_id,
+                    rack_format=rack_fmt,
+                    row="A",
+                    col=idx + 1,
+                    additive_conc_mM=o.additive_conc_mM,
+                    salt_conc_M=o.salt_conc_M,
+                    target_volume_uL=total_vol_ul,
+                    additive_stock_uL=0.0,
+                    salt_stock_uL=0.0,
+                    water_uL=total_vol_ul,
+                    is_feasible=True,
+                )
+                for idx, o in enumerate(ledger)
+            ]
+            fb_sched = DispensingSchedule(
+                schedule_id="wetlab_bo_sched_r0",
+                target_electrolyte_salt=target_salt,
+                electrolyte_adjustment_rationale=merged_plan.electrolyte_adjustment_rationale,
+                rack_format=rack_fmt,
+                total_vials=len(fb_vials),
+                total_volume_per_vial_uL=total_vol_ul,
+                additive_stock_conc_mM=max(100.0, merged_plan.anchor.max_conc * 5.0),
+                salt_stock_conc_M=max(4.0, (merged_plan.target_salt_molarity_range[-1] if merged_plan.target_salt_molarity_range else 3.0) * 1.5),
+                salt_stock_name=f"{target_salt} Stock",
+                vials=fb_vials,
+            )
+        round_schedules = [fb_sched]
+
+    merged_sched = _merge_round_schedules(round_schedules)
+    assert merged_sched is not None
+
+    vial_lookup = {v.sample_id: v for v in merged_sched.vials if v.sample_id}
+    vial_by_vid = {v.vial_id: v for v in merged_sched.vials}
+    committed_reports = session_state.get("tab4_committed_reports") or {}
+
+    # Compute Pareto non-dominance over viable recorded observations for active objective profile
+    obj_defs = get_default_objectives(profile)
+    pareto_sids: set[str] = set()
+    viable_recorded = [o for o in recorded if o.is_viable]
+
+    def _obs_obj_vec(o: OptimizationObservation) -> Optional[List[float]]:
+        vec: List[float] = []
+        for od in obj_defs:
+            k = od.name
+            val = o.objectives.get(k)
+            if val is None:
+                val = o.extra_metrics.get(k)
+            if val is None and k == "asr_rct_ohm_cm2":
+                val = o.objectives.get("charge_transfer_resistance_rct_ohm")
+            if val is None and k == "asr_rs_ohm_cm2":
+                val = o.objectives.get("solution_resistance_rs_ohm")
+            if val is None or not math.isfinite(float(val)):
+                return None
+            # Convert all objectives to maximization sense
+            vec.append(float(val) if od.direction == "maximize" else -float(val))
+        return vec
+
+    vec_pairs = [(o, _obs_obj_vec(o)) for o in viable_recorded]
+    valid_vec_pairs = [(o, v) for o, v in vec_pairs if v is not None]
+    for i, (oi, vi) in enumerate(valid_vec_pairs):
+        dominated = False
+        for j, (_, vj) in enumerate(valid_vec_pairs):
+            if i == j:
+                continue
+            if all(b >= a for a, b in zip(vi, vj)) and any(b > a for a, b in zip(vi, vj)):
+                dominated = True
+                break
+        if not dominated:
+            pareto_sids.add(oi.sample_id)
+
+    cell_results: List[FormulatedCellResult] = []
+    for idx, obs in enumerate(recorded):
+        v_obj = vial_lookup.get(obs.sample_id) or (vial_by_vid.get(obs.vial_id) if obs.vial_id else None)
+        rep_opt = committed_reports.get(obs.sample_id)
+        if not isinstance(rep_opt, ElectrochemicalAnalysisReport):
+            rep_opt = None
+        score_val = obs.performance_score
+        if score_val is None:
+            score_val = _compute_observation_score(profile, obs.objectives, obs.is_viable, obs.status)
+        cell_results.append(
+            FormulatedCellResult(
+                sample_id=obs.sample_id,
+                vial_id=obs.vial_id or (v_obj.vial_id if v_obj is not None else f"A{idx + 1}"),
+                point_type="bo_candidate" if obs.iteration_round > 0 else "doe_initial",
+                rack_format=merged_sched.rack_format,
+                row=v_obj.row if v_obj is not None else None,
+                col=v_obj.col if v_obj is not None else None,
+                slot=v_obj.slot if v_obj is not None else merged_sched.ot2_deck_slot,
+                aspiration_rate_ul_s=v_obj.aspiration_rate_ul_s if v_obj is not None else merged_sched.default_aspiration_rate_ul_s,
+                dispense_rate_ul_s=v_obj.dispense_rate_ul_s if v_obj is not None else merged_sched.default_dispense_rate_ul_s,
+                additive_conc_mM=obs.additive_conc_mM,
+                salt_conc_M=obs.salt_conc_M,
+                target_volume_uL=v_obj.target_volume_uL if v_obj is not None else merged_sched.total_volume_per_vial_uL,
+                temperature_C=obs.temperature_C,
+                analysis_report=rep_opt,
+                performance_score=score_val,
+                is_pareto_optimal=(obs.sample_id in pareto_sids),
+                status=obs.status,
+                data_origin=obs.data_origin,
+                iteration_round=obs.iteration_round,
+                metadata={
+                    "objectives": dict(obs.objectives),
+                    "extra_metrics": dict(obs.extra_metrics),
+                    "failure_mode": obs.failure_mode,
+                    "is_viable": obs.is_viable,
+                    "is_censored": obs.is_censored,
+                    "censor_bound_hours": obs.censor_bound_hours,
+                    "source_filename": obs.source_filename,
+                    "source_sha256": obs.source_sha256,
+                    "timestamp": obs.timestamp,
+                },
+            )
+        )
+
+    pareto_cells = [c for c in cell_results if c.is_pareto_optimal]
+    viable_cells_scored = [
+        c for c in cell_results
+        if c.metadata.get("is_viable", False) and c.performance_score is not None
+    ]
+    if viable_cells_scored:
+        best_cell = max(viable_cells_scored, key=lambda c: float(c.performance_score or -1e9))
+    else:
+        scored_any = [c for c in cell_results if c.performance_score is not None]
+        best_cell = max(scored_any, key=lambda c: float(c.performance_score or -1e9)) if scored_any else (cell_results[0] if cell_results else None)
+
+    # Build round-by-round history from in-memory plans + recorded observations
+    all_rounds = sorted(
+        {int(getattr(p, "iteration_round", 0)) for p in round_plans}
+        | {int(o.iteration_round) for o in recorded}
+    )
+    diag_by_round: Dict[int, Dict[str, Any]] = {}
+    for p in round_plans:
+        raw_d = (p.metadata or {}).get("bo_diagnostics")
+        if isinstance(raw_d, dict):
+            diag_by_round[int(getattr(p, "iteration_round", 0))] = raw_d
+
+    history: List[Dict[str, Any]] = []
+    cum_cells: List[FormulatedCellResult] = []
+    for r in all_rounds:
+        r_cells = [c for c in cell_results if int(c.iteration_round) == r]
+        cum_cells.extend(r_cells)
+        cum_viable = [
+            c for c in cum_cells
+            if c.metadata.get("is_viable", False) and c.performance_score is not None
+        ]
+        r_best = max(cum_viable, key=lambda c: float(c.performance_score or -1e9)) if cum_viable else None
+        r_diag = diag_by_round.get(r, {})
+        h_entry: Dict[str, Any] = {
+            "iteration_round": r,
+            "new_samples": len(r_cells),
+            "total_cells": len(cum_cells),
+            "best_sample_id": r_best.sample_id if r_best else "N/A",
+            "best_score": round(float(r_best.performance_score), 3) if (r_best and r_best.performance_score is not None) else None,
+            "al_strategy": r_diag.get("strategy", al_strategy),
+        }
+        if r_diag.get("pareto_hypervolume") is not None:
+            h_entry["pareto_hypervolume"] = float(r_diag["pareto_hypervolume"])
+        if r_diag.get("acquisition_function"):
+            h_entry["acquisition_function"] = str(r_diag["acquisition_function"])
+        history.append(h_entry)
+
+    active_constraints = _build_tab3_active_constraints(
+        plan=round_plans[0],
+        schedule=merged_sched,
+        enforce_stock_balance=enforce_stock,
+        enforce_min_pipette=enforce_pip,
+    )
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", merged_plan.additive_name).strip("_") or "custom"
+    max_round = max(all_rounds) if all_rounds else 0
+
+    return CampaignResult(
+        campaign_id=f"wetlab_bo_{safe_slug}_{target_salt}",
+        target_salt=target_salt,
+        discovery_summary={
+            "additive_name": merged_plan.additive_name,
+            "smiles": merged_plan.anchor.smiles,
+            "mode": "custom_wet_lab_bo",
+        },
+        formulation_plan=merged_plan,
+        formulation_plans=round_plans,
+        dispensing_schedule=merged_sched,
+        dispensing_schedules=round_schedules,
+        cell_results=cell_results,
+        observations=ledger,
+        constraints=active_constraints,
+        pareto_optimal_candidates=pareto_cells,
+        pareto_sample_ids=[c.sample_id for c in pareto_cells],
+        best_candidate=best_cell,
+        best_sample_id=best_cell.sample_id if best_cell else None,
+        output_dir="",
+        created_at=datetime.now(timezone.utc).isoformat(),
+        iteration_round=max_round,
+        total_iterations=max(1, len(all_rounds)),
+        history=history,
+        metadata={
+            "mode": "custom_wet_lab_bo",
+            "bo_objective_profile": profile,
+            "al_strategy": al_strategy,
+        },
+    )
+
+
+def _render_tab4_bo_tell_panel(
+    *,
+    active_report: ElectrochemicalAnalysisReport,
+    active_filename: str,
+    active_sha256: str,
+    parsed_batch: List[Dict[str, Any]],
+) -> None:
+    """
+    Render the bordered 'Feed Result into BO Campaign Ledger (Tell)' panel in Tab 4:
+    - Auto-matches filename tokens (S01, A1, etc.) to pending Tab 3 vials with manual overrides
+    - Previews technique-aware BO metrics (masking Cycle-1 short overpotential + right-censor toggle)
+    - Supports single-file and multi-file batch commit into st.session_state['bo_campaign_ledger']
+    - Provides native 1-click return to Tab 3 via _pending_active_tab_id = 'formulation'
+    """
+    ss = st.session_state
+    bo_profile = str(ss.get("bo_objective_profile", "Zn||Zn"))
+    ledger = _coerce_ledger_observations(ss.get("bo_campaign_ledger", []))
+    active_plan = (
+        ss.get("custom_formulation_plan")
+        or ss.get("extracted_formulation_plan")
+        or ss.get("demo_formulation_plan")
+    )
+    active_sched = (
+        ss.get("custom_dispensing_schedule")
+        or ss.get("extracted_dispensing_schedule")
+        or ss.get("demo_dispensing_schedule")
+    )
+
+    preview = _extract_tell_preview_from_report(active_report)
+    matched = _match_filename_to_vial(active_filename, ledger, active_plan, active_sched)
+
+    # Build dropdown choices of pending & existing vials plus ad-hoc entry
+    vial_choices: List[Tuple[str, Optional[Dict[str, Any]]]] = []
+    seen_choice_keys: set[str] = set()
+    for obs in ledger:
+        ck = f"{obs.sample_id}|{obs.vial_id or ''}"
+        if ck in seen_choice_keys:
+            continue
+        seen_choice_keys.add(ck)
+        st_tag = "Pending" if obs.status == "pending_cycling" else obs.status
+        lbl = (
+            f"{obs.sample_id} ({obs.vial_id or 'No Vial'} • R{obs.iteration_round} • "
+            f"{obs.additive_conc_mM:.2f} mM / {obs.salt_conc_M:.2f} M • {st_tag})"
+        )
+        vial_choices.append((
+            lbl,
+            {
+                "sample_id": obs.sample_id,
+                "vial_id": obs.vial_id or "",
+                "iteration_round": int(obs.iteration_round),
+                "additive_conc_mM": float(obs.additive_conc_mM),
+                "salt_conc_M": float(obs.salt_conc_M),
+            },
+        ))
+
+    if active_sched is not None and active_sched.vials:
+        p_forms = list(active_plan.formulations) if active_plan is not None else []
+        for idx, v in enumerate(active_sched.vials):
+            fp = p_forms[idx] if idx < len(p_forms) else None
+            sid = str(v.sample_id or (fp.sample_id if fp is not None else "") or v.vial_id)
+            ck = f"{sid}|{v.vial_id}"
+            if ck in seen_choice_keys:
+                continue
+            seen_choice_keys.add(ck)
+            r_num = int(getattr(active_sched, "iteration_round", 0))
+            lbl = f"{sid} ({v.vial_id} • R{r_num} • {v.additive_conc_mM:.2f} mM / {v.salt_conc_M:.2f} M • Planned)"
+            vial_choices.append((
+                lbl,
+                {
+                    "sample_id": sid,
+                    "vial_id": v.vial_id,
+                    "iteration_round": r_num,
+                    "additive_conc_mM": float(v.additive_conc_mM),
+                    "salt_conc_M": float(v.salt_conc_M),
+                },
+            ))
+
+    adhoc_label = "➕ Ad-hoc / Manual Sample"
+    vial_choices.append((adhoc_label, None))
+    choice_labels = [lbl for lbl, _ in vial_choices]
+    choice_map = dict(vial_choices)
+
+    default_choice_label = adhoc_label
+    if matched is not None:
+        for lbl, meta_d in vial_choices:
+            if meta_d and (
+                meta_d["sample_id"].lower() == matched["sample_id"].lower()
+                and (not matched["vial_id"] or meta_d["vial_id"].lower() == matched["vial_id"].lower())
+            ):
+                default_choice_label = lbl
+                break
+
+    file_seed_token = (active_filename, active_sha256, default_choice_label)
+    if ss.get("_tab4_tell_last_file_token") != file_seed_token:
+        ss["_tab4_tell_last_file_token"] = file_seed_token
+        ss["tab4_tell_vial_match_select"] = default_choice_label
+        ss["_tab4_tell_last_seed_key"] = None
+
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="section-title" style="margin-top: 0;">{escape_html(tr("tab4_tell_panel_title"))}</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(tr("tab4_tell_panel_desc"))
+
+        if ss.get("tab4_tell_vial_match_select") not in choice_labels:
+            ss["tab4_tell_vial_match_select"] = default_choice_label
+
+        sel_match_lbl = st.selectbox(
+            tr("tab4_tell_match_label"),
+            options=choice_labels,
+            key="tab4_tell_vial_match_select",
+            help="Auto-matched by filename token (e.g., S01, A1) against pending vials in Tab 3, or choose manual override.",
+        )
+        sel_meta = choice_map.get(sel_match_lbl)
+
+        # Seed editable override fields only when the file or linked-vial dropdown changes
+        seed_key = (active_filename, active_sha256, sel_match_lbl)
+        if ss.get("_tab4_tell_last_seed_key") != seed_key:
+            ss["_tab4_tell_last_seed_key"] = seed_key
+            if sel_meta is not None:
+                ss["tab4_tell_sample_id"] = sel_meta["sample_id"]
+                ss["tab4_tell_vial_id"] = sel_meta["vial_id"]
+                ss["tab4_tell_add_conc"] = float(sel_meta["additive_conc_mM"])
+                ss["tab4_tell_salt_conc"] = float(sel_meta["salt_conc_M"])
+                ss["tab4_tell_round"] = int(sel_meta["iteration_round"])
+            else:
+                def_add = float(active_plan.anchor.shifted_anchor_conc) if (active_plan and active_plan.anchor) else 10.0
+                def_salt = float(active_plan.target_salt_default_molarity) if active_plan else 2.0
+                ss["tab4_tell_sample_id"] = active_report.sample_id or Path(active_filename).stem
+                ss["tab4_tell_vial_id"] = ""
+                ss["tab4_tell_add_conc"] = def_add
+                ss["tab4_tell_salt_conc"] = def_salt
+                ss["tab4_tell_round"] = 0
+            ss["tab4_tell_censor_toggle"] = bool(preview["default_right_censored"])
+
+        c_o1, c_o2, c_o3, c_o4, c_o5 = st.columns([1.2, 0.9, 1.1, 1.0, 0.7])
+        with c_o1:
+            tell_sid = st.text_input("Sample ID", key="tab4_tell_sample_id").strip()
+        with c_o2:
+            tell_vid = st.text_input("Vial ID", key="tab4_tell_vial_id", placeholder="e.g. A1").strip()
+        with c_o3:
+            tell_add_c = float(
+                st.number_input("Additive (mM)", min_value=0.0, step=0.5, format="%.3f", key="tab4_tell_add_conc")
+            )
+        with c_o4:
+            tell_salt_c = float(
+                st.number_input("Salt (M)", min_value=0.0, step=0.1, format="%.3f", key="tab4_tell_salt_conc")
+            )
+        with c_o5:
+            tell_round = int(
+                st.number_input("Round", min_value=0, max_value=50, step=1, key="tab4_tell_round")
+            )
+
+        # Technique-aware BO metric preview strip
+        p_items = preview["preview_items"]
+        if p_items:
+            p_cols = st.columns(len(p_items))
+            for p_col, (p_lbl, p_val) in zip(p_cols, p_items):
+                with p_col:
+                    st.metric(p_lbl, p_val)
+
+        if preview["overpotential_masked"]:
+            st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
+        elif preview["qa_warnings"]:
+            st.warning("⚠️ **QA Review Flags:** " + " • ".join(preview["qa_warnings"]))
+
+        # User-confirmable right-censoring toggle for non-failing symmetric survivors
+        right_censored_flag = False
+        if preview["suggested_profile"] == "Zn||Zn" and preview["is_viable"] and preview["failure_mode"] == "none":
+            right_censored_flag = bool(
+                st.toggle(
+                    tr("tab4_tell_censor_toggle"),
+                    key="tab4_tell_censor_toggle",
+                    help=tr("tab4_tell_censor_help"),
+                )
+            )
+
+        # Action bar: 1-Click Tell Commit + Native 1-Click Return to Tab 3
+        c_btn1, c_btn2 = st.columns([1.3, 1.2], vertical_alignment="center")
+        with c_btn1:
+            if st.button(
+                f"📤 {tr('tab4_tell_btn_commit')}",
+                key="btn_tab4_tell_commit_single",
+                type="primary",
+                width="stretch",
+            ):
+                sid_final = tell_sid or active_report.sample_id or Path(active_filename).stem
+                existing_match = next(
+                    (o for o in ledger if o.sample_id.strip().lower() == sid_final.lower()),
+                    None,
+                )
+                slim_obs = _build_slim_observation_from_report(
+                    report=active_report,
+                    sample_id=sid_final,
+                    vial_id=tell_vid or None,
+                    iteration_round=tell_round,
+                    additive_conc_mM=tell_add_c,
+                    salt_conc_M=tell_salt_c,
+                    right_censored=right_censored_flag,
+                    source_filename=active_filename,
+                    source_sha256=active_sha256,
+                    active_bo_profile=bo_profile,
+                    existing_obs=existing_match,
+                )
+                updated_ledger = _upsert_observations_into_ledger(ledger, [slim_obs])
+                ss["bo_campaign_ledger"] = updated_ledger
+                ss["_bo_ledger_last_synced_digest"] = None
+
+                # Keep bounded in-memory report cache for Tab 5 Champion HTML preview (never stored inside OptimizationObservation)
+                rep_cache = dict(ss.get("tab4_committed_reports") or {})
+                rep_cache[slim_obs.sample_id] = active_report
+                if len(rep_cache) > 12:
+                    oldest_k = next(iter(rep_cache))
+                    rep_cache.pop(oldest_k, None)
+                ss["tab4_committed_reports"] = rep_cache
+
+                obs_n = sum(1 for o in updated_ledger if o.status != "pending_cycling")
+                viab_n = sum(1 for o in updated_ledger if o.status != "pending_cycling" and o.is_viable)
+                st.toast(
+                    tr("tab4_tell_committed_toast", sample_id=slim_obs.sample_id, observed=obs_n, viable=viab_n),
+                    icon="✅",
+                )
+                st.rerun()
+
+        with c_btn2:
+            if st.button(
+                f"🧪 {tr('tab4_tell_btn_return_tab3')}",
+                key="btn_tab4_return_tab3",
+                width="stretch",
+            ):
+                ss["_pending_active_tab_id"] = "formulation"
+                st.rerun()
+
+        # Live BO Ledger summary status
+        obs_cnt = sum(1 for o in ledger if o.status != "pending_cycling")
+        viab_cnt = sum(1 for o in ledger if o.status != "pending_cycling" and o.is_viable)
+        st.caption(
+            f"**{tr('bo_viable_count_label')}:** {viab_cnt} viable / {obs_cnt} observed "
+            f"(Provenance SHA-256: `{active_sha256[:12]}…`)"
+        )
+
+        # Multi-file Batch Tell Review & 1-Click Commit (when >= 2 uploaded cycler files)
+        valid_batch = [item for item in (parsed_batch or []) if item.get("report") is not None]
+        if len(valid_batch) > 1:
+            st.markdown("---")
+            st.markdown(f"**📦 {escape_html(tr('tab4_batch_qa_title'))}**")
+            def_add_b = float(active_plan.anchor.shifted_anchor_conc) if (active_plan and active_plan.anchor) else 10.0
+            def_salt_b = float(active_plan.target_salt_default_molarity) if active_plan else 2.0
+
+            batch_rows: List[Dict[str, Any]] = []
+            for item in valid_batch:
+                b_fname = item["filename"]
+                b_rep = item["report"]
+                b_prev = item.get("preview") or _extract_tell_preview_from_report(b_rep)
+                b_match = _match_filename_to_vial(b_fname, ledger, active_plan, active_sched)
+                batch_rows.append({
+                    "Commit": True,
+                    "Filename": b_fname,
+                    "Sample ID": b_match["sample_id"] if b_match else b_rep.sample_id,
+                    "Vial ID": b_match["vial_id"] if b_match else "",
+                    "Round": int(b_match["iteration_round"]) if b_match else 0,
+                    "Additive (mM)": round(float(b_match["additive_conc_mM"]) if b_match else def_add_b, 3),
+                    "Salt (M)": round(float(b_match["salt_conc_M"]) if b_match else def_salt_b, 3),
+                    "Technique": b_prev["suggested_profile"],
+                    "Primary": b_prev["primary_summary"],
+                    "Secondary": b_prev["secondary_summary"],
+                    "Right-Censored": bool(b_prev["default_right_censored"]),
+                    "QA Flags": "; ".join(b_prev["qa_warnings"]) if b_prev["qa_warnings"] else "OK",
+                })
+
+            batch_sig = hashlib.sha256(
+                "|".join(f"{it['filename']}:{it['sha256']}" for it in valid_batch).encode("utf-8")
+            ).hexdigest()[:12]
+            edited_batch_df = st.data_editor(
+                pd.DataFrame(batch_rows),
+                key=f"tab4_batch_tell_editor_{batch_sig}",
+                hide_index=True,
+                width="stretch",
+                disabled=["Filename", "Technique", "Primary", "Secondary", "QA Flags"],
+                column_config={
+                    "Commit": st.column_config.CheckboxColumn("Commit", default=True),
+                    "Additive (mM)": st.column_config.NumberColumn("Additive (mM)", min_value=0.0, format="%.3f"),
+                    "Salt (M)": st.column_config.NumberColumn("Salt (M)", min_value=0.0, format="%.3f"),
+                    "Round": st.column_config.NumberColumn("Round", min_value=0, step=1, format="%d"),
+                    "Right-Censored": st.column_config.CheckboxColumn("Right-Censored"),
+                },
+                alt="Multi-file batch QA review table mapping uploaded cycler files to formulation samples and vials for BO ledger commit",
+            )
+
+            selected_indices = [
+                idx for idx, row in edited_batch_df.iterrows() if bool(row.get("Commit", False))
+            ]
+            if st.button(
+                f"📦 {tr('tab4_tell_btn_commit_batch', count=len(selected_indices))}",
+                key="btn_tab4_tell_commit_batch",
+                type="primary",
+                disabled=(len(selected_indices) == 0),
+                width="stretch",
+            ):
+                new_obs_batch: List[OptimizationObservation] = []
+                rep_cache = dict(ss.get("tab4_committed_reports") or {})
+                for idx in selected_indices:
+                    row = edited_batch_df.loc[idx]
+                    b_item = valid_batch[int(idx)]
+                    b_rep = b_item["report"]
+                    b_sid = str(row.get("Sample ID") or b_rep.sample_id).strip()
+                    b_vid = str(row.get("Vial ID") or "").strip() or None
+                    b_rnd = int(_safe_float_or_none(row.get("Round")) or 0)
+                    b_add = float(_safe_float_or_none(row.get("Additive (mM)")) or def_add_b)
+                    b_salt = float(_safe_float_or_none(row.get("Salt (M)")) or def_salt_b)
+                    b_cens = bool(row.get("Right-Censored", False))
+                    ex_obs = next(
+                        (o for o in ledger if o.sample_id.strip().lower() == b_sid.lower()),
+                        None,
+                    )
+                    obs_b = _build_slim_observation_from_report(
+                        report=b_rep,
+                        sample_id=b_sid,
+                        vial_id=b_vid,
+                        iteration_round=b_rnd,
+                        additive_conc_mM=b_add,
+                        salt_conc_M=b_salt,
+                        right_censored=b_cens,
+                        source_filename=b_item["filename"],
+                        source_sha256=b_item["sha256"],
+                        active_bo_profile=bo_profile,
+                        existing_obs=ex_obs,
+                    )
+                    new_obs_batch.append(obs_b)
+                    rep_cache[obs_b.sample_id] = b_rep
+
+                while len(rep_cache) > 12:
+                    rep_cache.pop(next(iter(rep_cache)), None)
+
+                updated_ledger = _upsert_observations_into_ledger(ledger, new_obs_batch)
+                ss["bo_campaign_ledger"] = updated_ledger
+                ss["_bo_ledger_last_synced_digest"] = None
+                ss["tab4_committed_reports"] = rep_cache
+
+                obs_n = sum(1 for o in updated_ledger if o.status != "pending_cycling")
+                viab_n = sum(1 for o in updated_ledger if o.status != "pending_cycling" and o.is_viable)
+                st.toast(
+                    f"Committed {len(new_obs_batch)} cell(s) to BO Ledger ({obs_n} observed / {viab_n} viable).",
+                    icon="📦",
+                )
+                st.rerun()
 
 
 init_session_state()
@@ -6522,90 +7871,13 @@ if tab_step3 is not None and tab_step3.open:
         st.markdown(f"### **{tr('tab4_title' if is_demo else 'tab4_title_custom')}**")
         st.markdown(tr("tab4_desc"))
 
-        # Style Step 3 technique selector and file uploader to align perfectly and have identical height
-        st.markdown("""
-        <style>
-        /* Equalize label container heights and alignment */
-        .st-key-uploader_step3_cycler_file label[data-testid="stWidgetLabel"],
-        .st-key-step3_technique_selector label[data-testid="stWidgetLabel"],
-        div[data-testid="stColumn"]:has(.st-key-uploader_step3_cycler_file) label[data-testid="stWidgetLabel"],
-        div[data-testid="stColumn"]:has(.step3-technique-col) label[data-testid="stWidgetLabel"] {
-            min-height: 28px !important;
-            display: flex !important;
-            align-items: center !important;
-            margin-bottom: 4px !important;
-        }
-
-        /* Equalize heights and vertical thickness: Option A (compact 42px sleek layout) */
-        .st-key-uploader_step3_cycler_file [data-testid="stFileUploaderDropzone"],
-        div[data-testid="stFileUploader"] [data-testid="stFileUploaderDropzone"],
-        div[data-testid="stColumn"]:has(.st-key-uploader_step3_cycler_file) [data-testid="stFileUploaderDropzone"],
-        div[data-testid="stColumn"]:has(div[data-testid="stFileUploader"]) [data-testid="stFileUploaderDropzone"] {
-            min-height: 42px !important;
-            height: 42px !important;
-            max-height: 42px !important;
-            padding: 4px 12px !important;
-            box-sizing: border-box !important;
-            display: flex !important;
-            flex-direction: row !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-            gap: 8px !important;
-            overflow: hidden !important;
-        }
-
-        /* Compact the Browse files button inside the dropzone */
-        .st-key-uploader_step3_cycler_file [data-testid="stFileUploaderDropzone"] button,
-        div[data-testid="stFileUploader"] [data-testid="stFileUploaderDropzone"] button {
-            min-height: 32px !important;
-            height: 32px !important;
-            padding: 2px 10px !important;
-            font-size: 0.85rem !important;
-            line-height: 1.1 !important;
-        }
-
-        /* Compact the dropzone instructions text to single line */
-        .st-key-uploader_step3_cycler_file [data-testid="stFileUploaderDropzoneInstructions"],
-        div[data-testid="stFileUploader"] [data-testid="stFileUploaderDropzoneInstructions"] {
-            display: flex !important;
-            flex-direction: row !important;
-            align-items: center !important;
-            gap: 6px !important;
-            font-size: 0.82rem !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-        }
-
-        .st-key-step3_technique_selector div[data-baseweb="select"],
-        .st-key-step3_technique_selector div[data-baseweb="select"] > div,
-        div[data-testid="stColumn"]:has(.step3-technique-col) div[data-baseweb="select"],
-        div[data-testid="stColumn"]:has(.step3-technique-col) div[data-baseweb="select"] > div {
-            min-height: 42px !important;
-            height: auto !important;
-            max-height: none !important;
-            box-sizing: border-box !important;
-            display: flex !important;
-            align-items: center !important;
-            border-radius: 8px !important;
-            font-size: 0.95rem !important;
-        }
-
-        .st-key-step3_technique_selector div[data-baseweb="select"] > div > div,
-        div[data-testid="stColumn"]:has(.step3-technique-col) div[data-baseweb="select"] > div > div {
-            display: flex !important;
-            align-items: center !important;
-            flex-wrap: wrap !important;
-        }
-        </style>
-        """, unsafe_allow_html=True)
-
         col_u1, col_u2 = st.columns([2.0, 1.4], vertical_alignment="top")
         with col_u1:
-            uploaded_cycler_file = st.file_uploader(
+            uploaded_cycler_files = st.file_uploader(
                 tr("upload_cycler_label"),
                 type=["mpr", "mpt", "csv", "xlsx", "xls", "dta", "txt", "dat"],
-                help="Upload raw cycling files from BioLogic (.mpr, .mpt), Landt, Arbin, Gamry (.dta), or Neware.",
+                accept_multiple_files=True,
+                help="Upload single or multi-channel cycling files from BioLogic (.mpr, .mpt), Landt, Arbin, Gamry (.dta), or Neware.",
                 key="uploader_step3_cycler_file",
             )
         with col_u2:
@@ -6634,35 +7906,145 @@ if tab_step3 is not None and tab_step3.open:
                 key="step3_technique_selector",
                 help="Auto-detects technique from voltage/current profiles, or select an explicit technique to force specific analysis.",
             )
-            st.markdown('<div class="step3-technique-col" style="display:none;"></div>', unsafe_allow_html=True)
 
-        # Ingestion handler
+        # Normalize single or multi-file upload result cleanly
+        if uploaded_cycler_files is None:
+            uploaded_list = []
+        elif isinstance(uploaded_cycler_files, list):
+            uploaded_list = [f for f in uploaded_cycler_files if f is not None]
+        else:
+            uploaded_list = [uploaded_cycler_files]
+
+        # Ingestion handler (keyed on exact (filename, sha256(bytes), selected_technique) — A8-03)
         active_report: Optional[ElectrochemicalAnalysisReport] = None
+        active_filename: str = ""
+        active_sha256: str = ""
+        parsed_batch: List[Dict[str, Any]] = list(st.session_state.get("custom_analysis_batch") or [])
 
-        if uploaded_cycler_file is not None:
-            file_bytes = uploaded_cycler_file.getvalue()
-            file_suffix = Path(uploaded_cycler_file.name).suffix
+        if uploaded_list:
+            upload_payloads = [(f.name, f.getvalue()) for f in uploaded_list]
+            batch_fingerprint = (
+                tuple((fname, hashlib.sha256(raw).hexdigest()) for fname, raw in upload_payloads),
+                selected_technique,
+            )
             need_reparse = (
-                st.session_state.get("uploaded_cycler_name") != uploaded_cycler_file.name
-                or st.session_state.get("last_selected_technique") != selected_technique
-                or st.session_state.get("custom_analysis_report") is None
+                st.session_state.get("uploaded_cycler_fingerprint") != batch_fingerprint
+                or not parsed_batch
             )
             if need_reparse:
-                with tempfile.NamedTemporaryFile(suffix=file_suffix, delete=False) as tmp:
-                    tmp.write(file_bytes)
-                    tmp_path = tmp.name
-                try:
-                    active_report = run_analysis(tmp_path, technique_str=selected_technique)
-                    st.session_state.custom_analysis_report = active_report
-                    st.session_state.uploaded_cycler_name = uploaded_cycler_file.name
-                    st.session_state.last_selected_technique = selected_technique
-                    st.success(f"Successfully parsed and analyzed {uploaded_cycler_file.name}!")
-                except Exception as e:
-                    st.error(f"Error parsing uploaded file: {e}")
-                finally:
-                    Path(tmp_path).unlink(missing_ok=True)
-            else:
-                active_report = st.session_state.get("custom_analysis_report")
+                new_batch: List[Dict[str, Any]] = []
+                parse_errors: List[str] = []
+                for fname, raw in upload_payloads:
+                    rep_parsed, err_msg, file_sha = _parse_cycler_bytes_in_temp(
+                        raw, fname, technique_str=selected_technique
+                    )
+                    prev_meta = (
+                        _extract_tell_preview_from_report(rep_parsed)
+                        if rep_parsed is not None
+                        else None
+                    )
+                    new_batch.append({
+                        "filename": fname,
+                        "sha256": file_sha,
+                        "report": rep_parsed,
+                        "error": err_msg,
+                        "preview": prev_meta,
+                    })
+                    if err_msg:
+                        parse_errors.append(f"{fname}: {err_msg}")
+
+                parsed_batch = new_batch
+                st.session_state["custom_analysis_batch"] = parsed_batch
+                st.session_state["uploaded_cycler_fingerprint"] = batch_fingerprint
+                st.session_state["last_selected_technique"] = selected_technique
+
+                first_valid = next((it for it in parsed_batch if it.get("report") is not None), None)
+                if first_valid is not None:
+                    st.session_state["custom_analysis_report"] = first_valid["report"]
+                    st.session_state["uploaded_cycler_name"] = first_valid["filename"]
+                    st.session_state["tab4_active_batch_idx"] = parsed_batch.index(first_valid)
+                    if len(parsed_batch) == 1:
+                        st.success(f"Successfully parsed and analyzed {first_valid['filename']}!")
+                    else:
+                        n_ok = sum(1 for it in parsed_batch if it.get("report") is not None)
+                        st.success(f"Successfully parsed {n_ok}/{len(parsed_batch)} cycler files for batch QA review.")
+                else:
+                    st.session_state["custom_analysis_report"] = None
+                    st.session_state["uploaded_cycler_name"] = upload_payloads[0][0]
+
+                for err_line in parse_errors:
+                    st.error(f"Error parsing uploaded file — {err_line}")
+
+        # Multi-file Batch QA Summary & Active File Selector (when >= 2 files in batch)
+        if len(parsed_batch) > 1:
+            _qa_ledger = _coerce_ledger_observations(st.session_state.get("bo_campaign_ledger", []))
+            _qa_plan = (
+                st.session_state.get("custom_formulation_plan")
+                or st.session_state.get("extracted_formulation_plan")
+                or st.session_state.get("demo_formulation_plan")
+            )
+            _qa_sched = (
+                st.session_state.get("custom_dispensing_schedule")
+                or st.session_state.get("extracted_dispensing_schedule")
+                or st.session_state.get("demo_dispensing_schedule")
+            )
+            with st.container(border=True):
+                st.markdown(f"**🔍 {escape_html(tr('tab4_batch_qa_title'))}** ({len(parsed_batch)} files)")
+                qa_rows: List[Dict[str, Any]] = []
+                for it in parsed_batch:
+                    it_rep = it.get("report")
+                    it_prev = it.get("preview")
+                    it_match = _match_filename_to_vial(it["filename"], _qa_ledger, _qa_plan, _qa_sched)
+                    if it_rep is None:
+                        qa_rows.append({
+                            "File": it["filename"],
+                            "Technique": "Parse Error",
+                            "Matched Sample": it_match["sample_id"] if it_match else "—",
+                            "Vial": it_match["vial_id"] if it_match else "—",
+                            "Primary Metric": "N/A",
+                            "Secondary Metric": "N/A",
+                            "QA Flags": f"Error: {it.get('error') or 'Unknown parse error'}",
+                        })
+                    else:
+                        flags_txt = "; ".join(it_prev["qa_warnings"]) if (it_prev and it_prev["qa_warnings"]) else "OK"
+                        qa_rows.append({
+                            "File": it["filename"],
+                            "Technique": it_prev["suggested_profile"] if it_prev else str(it_rep.technique),
+                            "Matched Sample": it_match["sample_id"] if it_match else it_rep.sample_id,
+                            "Vial": it_match["vial_id"] if it_match else "—",
+                            "Primary Metric": it_prev["primary_summary"] if it_prev else "N/A",
+                            "Secondary Metric": it_prev["secondary_summary"] if it_prev else "N/A",
+                            "QA Flags": flags_txt,
+                        })
+                st.dataframe(
+                    pd.DataFrame(qa_rows),
+                    hide_index=True,
+                    width="stretch",
+                    alt="Batch cycler ingestion QA review table flagging Cycle-1 shorts, missing metrics, and CE anomalies",
+                )
+                valid_indices = [idx for idx, it in enumerate(parsed_batch) if it.get("report") is not None]
+                if valid_indices:
+                    cur_idx = int(st.session_state.get("tab4_active_batch_idx", valid_indices[0]))
+                    if cur_idx not in valid_indices:
+                        cur_idx = valid_indices[0]
+                    sel_idx = st.selectbox(
+                        "Inspect Analyzed File",
+                        options=valid_indices,
+                        index=valid_indices.index(cur_idx),
+                        format_func=lambda idx: (
+                            f"{parsed_batch[idx]['filename']} "
+                            f"({parsed_batch[idx]['preview']['suggested_profile'] if parsed_batch[idx].get('preview') else 'Parsed'})"
+                        ),
+                        key="tab4_active_batch_file_select",
+                    )
+                    st.session_state["tab4_active_batch_idx"] = sel_idx
+                    active_report = parsed_batch[sel_idx]["report"]
+                    active_filename = parsed_batch[sel_idx]["filename"]
+                    active_sha256 = parsed_batch[sel_idx]["sha256"]
+        elif len(parsed_batch) == 1 and parsed_batch[0].get("report") is not None:
+            active_report = parsed_batch[0]["report"]
+            active_filename = parsed_batch[0]["filename"]
+            active_sha256 = parsed_batch[0]["sha256"]
 
         # Report resolution
         if is_demo:
@@ -6675,8 +8057,19 @@ if tab_step3 is not None and tab_step3.open:
                     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
                         tmp_path = tmp.name
                     try:
-                        create_benchmark_cycler_file(tmp_path, duration_hours=100.0, short_at_hour=60.0, plateau_voltage_v=0.035)
-                        active_report = run_analysis(tmp_path, technique_str="galvanostatic_symmetric")
+                        create_benchmark_cycler_file(
+                            tmp_path,
+                            duration_hours=100.0,
+                            short_at_hour=60.0,
+                            plateau_voltage_v=0.035,
+                        )
+                        active_report = run_analysis(
+                            tmp_path,
+                            technique_str="galvanostatic_symmetric",
+                            no_html=True,
+                            sample_id="benchmark_zn_symmetric_60h_short",
+                            file_source="benchmark_zn_symmetric_60h_short.csv",
+                        )
                         st.session_state.benchmark_analysis_report = active_report
                     finally:
                         Path(tmp_path).unlink(missing_ok=True)
@@ -6688,66 +8081,114 @@ if tab_step3 is not None and tab_step3.open:
         if active_report is None:
             st.info(tr("custom_mode_step3_empty_notice"))
         else:
+            if not active_filename:
+                active_filename = active_report.file_source or f"{active_report.sample_id}.csv"
+            if not active_sha256:
+                active_sha256 = hashlib.sha256(
+                    f"{active_report.sample_id}|{active_filename}|{active_report.created_at or ''}".encode("utf-8")
+                ).hexdigest()
+
             tech_str = active_report.technique.value if hasattr(active_report.technique, "value") else str(active_report.technique)
             tech_display_name = technique_labels.get(tech_str, tech_str.replace("_", " ").title())
-            pts_count = len(active_report.processed_data.voltage_v) if active_report.processed_data else 0
-            max_dur = max(active_report.processed_data.display_time, default=0.0) if active_report.processed_data else 0.0
-            time_unit = active_report.processed_data.time_unit if active_report.processed_data else "h"
+            pts_count, dur_label, dur_display = _count_report_data_points(active_report)
+            safe_tech_html = escape_html(tech_display_name)
+            safe_file_src_html = escape_html(active_report.file_source)
+            safe_dur_label_html = escape_html(dur_label)
+            safe_dur_disp_html = escape_html(dur_display)
 
-            st.markdown(f"""
-            <div class="tech-file-banner">
-                <span style="font-weight: 600; color: #0284c7;">📊 {tech_display_name}</span>
-                <span class="banner-sep">|</span>
-                <span class="banner-text">File: <code class="banner-code">{active_report.file_source}</code></span>
-                <span class="banner-sep">|</span>
-                <span class="banner-text">Data Points: <b class="banner-metric">{pts_count:,}</b></span>
-                <span class="banner-sep">|</span>
-                <span class="banner-text">Duration: <b class="banner-metric">{max_dur:.1f} {time_unit}</b></span>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(
+                f"""
+                <div class="tech-file-banner">
+                    <span style="font-weight: 600; color: #0284c7;">📊 {safe_tech_html}</span>
+                    <span class="banner-sep">|</span>
+                    <span class="banner-text">File: <code class="banner-code">{safe_file_src_html}</code></span>
+                    <span class="banner-sep">|</span>
+                    <span class="banner-text">Data Points: <b class="banner-metric">{pts_count:,}</b></span>
+                    <span class="banner-sep">|</span>
+                    <span class="banner-text">{safe_dur_label_html}: <b class="banner-metric">{safe_dur_disp_html}</b></span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            d = active_report.processed_data
 
             if active_report.symmetric_cell:
                 symm = active_report.symmetric_cell
-                d = active_report.processed_data
-                act_m = symm.active_cycling_metrics or {}
-                tot_m = symm.total_test_summary or {}
+                tot_m = symm.total_test_summary
 
-                st.markdown(f'<div class="section-title">{tr("sec_two_stage_metrics")}</div>', unsafe_allow_html=True)
+                act_lifespan = _resolve_symm_active_metric(symm, "active_lifespan_hours", "total_lifespan_hours")
+                act_cycles = _resolve_symm_active_metric(symm, "active_cycles", "total_cycles")
+                act_overpot = _resolve_symm_active_metric(symm, "mean_overpotential_mv", "mean_overpotential_mv")
+                act_hyst = _resolve_symm_active_metric(symm, "mean_hysteresis_mv", "mean_hysteresis_mv")
+                tot_dur = (
+                    tot_m.get("nominal_duration_hours")
+                    if (tot_m is not None and tot_m.get("nominal_duration_hours") is not None)
+                    else symm.total_lifespan_hours
+                )
+                fail_mode_raw = (
+                    (tot_m.get("failure_mode") if (tot_m is not None and tot_m.get("failure_mode")) else None)
+                    or symm.failure_mode
+                )
+                fail_t = (
+                    tot_m.get("failure_time_hours")
+                    if (tot_m is not None and tot_m.get("failure_time_hours") is not None)
+                    else symm.failure_time_hours
+                )
+                short_det = (
+                    tot_m.get("short_circuit_detected")
+                    if (tot_m is not None and tot_m.get("short_circuit_detected") is not None)
+                    else symm.short_circuit_detected
+                )
+
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_two_stage_metrics"))}</div>', unsafe_allow_html=True)
                 col_m1, col_m2 = st.columns(2)
 
                 with col_m1:
-                    st.markdown(f"""
-                    <div class="metric-card stage1-card" style="margin-bottom: 12px;">
-                        <h4 class="stage1-title">{tr('stage1_header')}</h4>
-                        <p class="stage-desc">{tr('stage1_desc')}</p>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    st.markdown(
+                        f"""
+                        <div class="metric-card stage1-card" style="margin-bottom: 12px;">
+                            <h4 class="stage1-title">{escape_html(tr('stage1_header'))}</h4>
+                            <p class="stage-desc">{escape_html(tr('stage1_desc'))}</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
                     t1_c1, t1_c2 = st.columns(2)
                     with t1_c1:
-                        st.metric("Stable Lifespan", f"{act_m.get('active_lifespan_hours', symm.total_lifespan_hours):.1f} h")
-                        st.metric("Active Cycles", f"{act_m.get('active_cycles', symm.total_cycles)}")
+                        st.metric("Stable Lifespan", _fmt_metric(act_lifespan, ".1f", " h"))
+                        st.metric(
+                            "Active Cycles",
+                            str(int(act_cycles)) if _safe_float_or_none(act_cycles) is not None else "N/A",
+                        )
                     with t1_c2:
-                        st.metric("Mean Overpotential (η)", f"{act_m.get('mean_overpotential_mv', symm.mean_overpotential_mv):.1f} mV")
-                        st.metric("Mean Hysteresis (ΔV)", f"{act_m.get('mean_hysteresis_mv', symm.mean_hysteresis_mv):.1f} mV")
+                        st.metric("Mean Overpotential (η)", _fmt_metric(act_overpot, ".1f", " mV"))
+                        st.metric("Mean Hysteresis (ΔV)", _fmt_metric(act_hyst, ".1f", " mV"))
 
                 with col_m2:
-                    st.markdown(f"""
-                    <div class="metric-card stage2-card" style="margin-bottom: 12px;">
-                        <h4 class="stage2-title">{tr('stage2_header')}</h4>
-                        <p class="stage-desc">{tr('stage2_desc')}</p>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    st.markdown(
+                        f"""
+                        <div class="metric-card stage2-card" style="margin-bottom: 12px;">
+                            <h4 class="stage2-title">{escape_html(tr('stage2_header'))}</h4>
+                            <p class="stage-desc">{escape_html(tr('stage2_desc'))}</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
                     t2_c1, t2_c2 = st.columns(2)
                     with t2_c1:
-                        st.metric("Total Test Duration", f"{tot_m.get('nominal_duration_hours', symm.total_lifespan_hours):.1f} h")
-                        st.metric("Failure Mode", format_failure_mode(tot_m.get('failure_mode', symm.failure_mode)))
+                        st.metric("Total Test Duration", _fmt_metric(tot_dur, ".1f", " h"))
+                        st.metric("Failure Mode", format_failure_mode(fail_mode_raw))
                     with t2_c2:
-                        fail_t = tot_m.get("failure_time_hours", symm.failure_time_hours)
-                        st.metric("Time of Failure", f"{fail_t:.1f} h" if fail_t else "None")
-                        st.metric("Short-Circuit Detected", f"{tot_m.get('short_circuit_detected', symm.short_circuit_detected)}")
+                        fail_t_num = _safe_float_or_none(fail_t)
+                        st.metric(
+                            "Time of Failure",
+                            f"{fail_t_num:.1f} h" if fail_t_num is not None else "None",
+                        )
+                        st.metric("Short-Circuit Detected", str(bool(short_det)))
 
                 # Plotly Dual-Range Interactive Charts
-                st.markdown(f'<div class="section-title">{tr("sec_cycling_profiles")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_cycling_profiles"))}</div>', unsafe_allow_html=True)
 
                 if is_demo:
                     col_bench_act, col_bench_choice = st.columns([1, 2.2], vertical_alignment="center")
@@ -6755,7 +8196,7 @@ if tab_step3 is not None and tab_step3.open:
                         load_benchmark_btn = st.button(
                             tr("btn_load_benchmark"),
                             key="btn_load_benchmark_step3",
-                            use_container_width=True,
+                            width="stretch",
                         )
                     with col_bench_choice:
                         benchmark_choice = st.radio(
@@ -6772,18 +8213,39 @@ if tab_step3 is not None and tab_step3.open:
                             with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
                                 tmp_path = tmp.name
                             try:
-                                create_benchmark_cycler_file(tmp_path, duration_hours=100.0, short_at_hour=60.0, plateau_voltage_v=0.035)
-                                new_rep = run_analysis(tmp_path, technique_str="galvanostatic_symmetric")
+                                create_benchmark_cycler_file(
+                                    tmp_path,
+                                    duration_hours=100.0,
+                                    short_at_hour=60.0,
+                                    plateau_voltage_v=0.035,
+                                )
+                                new_rep = run_analysis(
+                                    tmp_path,
+                                    technique_str="galvanostatic_symmetric",
+                                    no_html=True,
+                                    sample_id="benchmark_zn_symmetric_60h_short",
+                                    file_source="benchmark_zn_symmetric_60h_short.csv",
+                                )
                                 st.session_state.benchmark_analysis_report = new_rep
                                 st.session_state.custom_analysis_report = None
+                                st.session_state.custom_analysis_batch = []
+                                st.session_state.uploaded_cycler_fingerprint = None
                             finally:
                                 Path(tmp_path).unlink(missing_ok=True)
                         else:
                             benchmark_csv = Path(__file__).resolve().parent / "samples" / "benchmark_zn_symmetric_cell.csv"
                             if benchmark_csv.exists():
-                                new_rep = run_analysis(str(benchmark_csv), technique_str="galvanostatic_symmetric")
+                                new_rep = run_analysis(
+                                    str(benchmark_csv),
+                                    technique_str="galvanostatic_symmetric",
+                                    no_html=True,
+                                    sample_id="benchmark_zn_symmetric_cell",
+                                    file_source="benchmark_zn_symmetric_cell.csv",
+                                )
                                 st.session_state.benchmark_analysis_report = new_rep
                                 st.session_state.custom_analysis_report = None
+                                st.session_state.custom_analysis_batch = []
+                                st.session_state.uploaded_cycler_fingerprint = None
                         st.rerun()
 
                 view_mode_keys = ["stable", "full", "zoom"]
@@ -6797,67 +8259,77 @@ if tab_step3 is not None and tab_step3.open:
                     view_mode_keys,
                     format_func=lambda k: view_mode_map.get(k, k),
                     horizontal=True,
-                    index=0
+                    index=0,
+                    key="step3_view_mode_radio",
                 )
 
-                t_fail = symm.failure_time_hours
-                max_t = float(max(d.display_time)) if d.display_time else 100.0
+                t_unit = (d.time_unit or "h") if d is not None else "h"
+                disp_time = list(d.display_time or []) if d is not None else []
+                volt_vals = list(d.voltage_v or []) if d is not None else []
+                fin_t = [float(t) for t in disp_time if _safe_float_or_none(t) is not None]
+                max_t = max(fin_t) if fin_t else _hours_to_display_time_unit(100.0, t_unit)
 
-                if view_mode == "stable" and t_fail:
-                    x_range = [0, t_fail * 1.05]
+                t_fail_h = _safe_float_or_none(fail_t)
+                t_fail_disp = _hours_to_display_time_unit(t_fail_h, t_unit) if t_fail_h is not None else None
+                zoom_24h_disp = _hours_to_display_time_unit(24.0, t_unit)
+
+                if view_mode == "stable" and t_fail_disp is not None:
+                    min_vis_span = min(max_t, _hours_to_display_time_unit(1.0, t_unit)) if max_t > 0.0 else 1.0
+                    x_range = [0.0, max(t_fail_disp * 1.05, min_vis_span)]
                 elif view_mode == "zoom":
-                    x_range = [0, min(24.0, max_t)]
+                    x_range = [0.0, min(zoom_24h_disp, max_t) if max_t > 0.0 else zoom_24h_disp]
                 else:
-                    x_range = [0, max_t]
+                    x_range = [0.0, max_t]
 
-                # Voltage Profile Figure
+                # Theme-agnostic native failure alert (handles 0.0 h & escapes XSS cleanly — A8-01, A8-02, A8-05)
+                if t_fail_h is not None:
+                    fail_cyc_str = f" (Cycle {symm.failure_cycle})" if symm.failure_cycle is not None else ""
+                    st.error(
+                        f"⚠️ Failure Detected at {t_fail_h:.1f} h{fail_cyc_str} — {format_failure_mode(fail_mode_raw)}"
+                    )
+
+                # Voltage Profile Figure (theme-agnostic, unit-aligned x-axis — A8-02, A8-05)
                 fig_v = go.Figure()
                 fig_v.add_trace(go.Scatter(
-                    x=d.display_time,
-                    y=d.voltage_v,
+                    x=disp_time,
+                    y=volt_vals,
                     mode="lines",
                     name="Cell Potential (V)",
                     line=dict(color="#1f77b4", width=1.5),
                 ))
-
-                if t_fail:
+                if t_fail_disp is not None:
                     fig_v.add_vline(
-                        x=t_fail,
+                        x=t_fail_disp,
                         line_width=2,
                         line_dash="dash",
                         line_color="#d62728",
                     )
-                    fail_cyc_str = f" (Cycle {symm.failure_cycle})" if symm.failure_cycle else ""
-                    st.markdown(
-                        f'<div style="background-color: rgba(255, 235, 235, 0.96); color: #c92a2a; border: 1px solid #ffa8a8; border-left: 4px solid #e03131; border-radius: 6px; padding: 7px 12px; margin-bottom: 6px; font-size: 0.85rem; font-weight: 600;">'
-                        f'⚠️ Failure Detected at {t_fail:.1f} h{fail_cyc_str} — {format_failure_mode(symm.failure_mode)}'
-                        f'</div>',
-                        unsafe_allow_html=True,
-                    )
 
                 fig_v.update_layout(
                     title=dict(
-                        text=f"{tr('chart_voltage_title')} ({active_report.file_source})",
+                        text=f"{escape_html(tr('chart_voltage_title'))} ({safe_file_src_html})",
                         x=0.5,
                         xanchor="center",
                         y=0.95,
                         yanchor="top",
                     ),
                     xaxis=dict(
-                        title=dict(text="Time (hours)", standoff=14),
+                        title=dict(text=f"Time ({escape_html(t_unit)})", standoff=14),
                         range=x_range,
                         rangeslider=dict(visible=True, thickness=0.10),
                         automargin=True,
                     ),
                     yaxis=dict(title=tr("chart_voltage_y"), automargin=True),
-                    template="plotly_white",
                     height=410,
                     margin=dict(l=55, r=25, t=55, b=75),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
                 )
                 st.plotly_chart(
                     fig_v,
-                    use_container_width=True,
+                    width="stretch",
                     config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_symmetric_voltage_profile"}},
+                    alt=f"Symmetric cell voltage profile vs time ({t_unit}) for {active_report.file_source}",
                 )
 
                 if symm.cycle_metrics:
@@ -6877,7 +8349,7 @@ if tab_step3 is not None and tab_step3.open:
                         name="Hysteresis ΔV (mV)",
                         line=dict(color="#ff7f0e", width=1.5, dash="dash"),
                     ))
-                    if symm.failure_cycle:
+                    if symm.failure_cycle is not None:
                         fig_cyc.add_vline(
                             x=symm.failure_cycle,
                             line_width=2,
@@ -6885,61 +8357,63 @@ if tab_step3 is not None and tab_step3.open:
                             line_color="#d62728",
                         )
                     fig_cyc.update_layout(
-                        title=dict(text=tr("chart_overpotential_title"), x=0.5, xanchor="center"),
+                        title=dict(text=escape_html(tr("chart_overpotential_title")), x=0.5, xanchor="center"),
                         xaxis=dict(title=dict(text="Cycle Number", standoff=10), automargin=True),
                         yaxis=dict(title=tr("chart_overpotential_y"), automargin=True),
                         legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
-                        template="plotly_white",
                         height=380,
                         margin=dict(l=55, r=25, t=55, b=95),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(
                         fig_cyc,
-                        use_container_width=True,
+                        width="stretch",
                         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_symmetric_cycle_metrics"}},
+                        alt=f"Cycle-by-cycle stripping/plating overpotential and hysteresis for {active_report.file_source}",
                     )
-                pass
 
             elif active_report.asymmetric_cell:
                 asymm = active_report.asymmetric_cell
-                d = active_report.processed_data
 
-                st.markdown(f'<div class="section-title">{tr("sec_asymmetric_metrics")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_asymmetric_metrics"))}</div>', unsafe_allow_html=True)
                 col_as1, col_as2, col_as3, col_as4 = st.columns(4)
                 with col_as1:
-                    avg_ce_str = f"{asymm.average_ce_percent:.1f} %" if asymm.average_ce_percent is not None else "N/A"
-                    st.metric(tr("asymm_avg_ce"), avg_ce_str)
+                    st.metric(tr("asymm_avg_ce"), _fmt_metric(asymm.average_ce_percent, ".1f", " %"))
                 with col_as2:
-                    final_ce_str = f"{asymm.final_ce_percent:.1f} %" if asymm.final_ce_percent is not None else "N/A"
-                    st.metric(tr("asymm_final_ce"), final_ce_str)
+                    st.metric(tr("asymm_final_ce"), _fmt_metric(asymm.final_ce_percent, ".1f", " %"))
                 with col_as3:
-                    cum_cap_str = f"{asymm.cumulative_capacity_mah_cm2:.2f} mAh/cm²" if asymm.cumulative_capacity_mah_cm2 is not None else "N/A"
-                    st.metric(tr("asymm_cum_cap"), cum_cap_str)
+                    st.metric(tr("asymm_cum_cap"), _fmt_metric(asymm.cumulative_capacity_mah_cm2, ".2f", " mAh/cm²"))
                 with col_as4:
-                    nuc_over_str = f"{asymm.mean_nucleation_overpotential_mv:.1f} mV" if asymm.mean_nucleation_overpotential_mv is not None else "N/A"
-                    st.metric(tr("asymm_nuc_overpot"), nuc_over_str)
+                    st.metric(tr("asymm_nuc_overpot"), _fmt_metric(asymm.mean_nucleation_overpotential_mv, ".1f", " mV"))
 
-                fig_v = go.Figure()
-                fig_v.add_trace(go.Scatter(
-                    x=d.display_time,
-                    y=d.voltage_v,
-                    mode="lines",
-                    name="Cell Potential (V)",
-                    line=dict(color="#1f77b4", width=1.5),
-                ))
-                fig_v.update_layout(
-                    title=dict(text=f"{tr('chart_voltage_title')} ({active_report.file_source})", x=0.5, xanchor="center"),
-                    xaxis=dict(title=dict(text=f"Time ({d.time_unit})", standoff=14), rangeslider=dict(visible=True, thickness=0.10), automargin=True),
-                    yaxis=dict(title=tr("chart_voltage_y"), automargin=True),
-                    template="plotly_white",
-                    height=400,
-                    margin=dict(l=55, r=25, t=55, b=75),
-                )
-                st.plotly_chart(
-                    fig_v,
-                    use_container_width=True,
-                    config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_asymmetric_voltage_profile"}},
-                )
+                for w_msg in asymm.warnings or []:
+                    st.warning(f"⚠️ {w_msg}")
+
+                if d is not None and d.voltage_v:
+                    fig_v = go.Figure()
+                    fig_v.add_trace(go.Scatter(
+                        x=d.display_time,
+                        y=d.voltage_v,
+                        mode="lines",
+                        name="Cell Potential (V)",
+                        line=dict(color="#1f77b4", width=1.5),
+                    ))
+                    fig_v.update_layout(
+                        title=dict(text=f"{escape_html(tr('chart_voltage_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
+                        xaxis=dict(title=dict(text=f"Time ({escape_html(d.time_unit or 'h')})", standoff=14), rangeslider=dict(visible=True, thickness=0.10), automargin=True),
+                        yaxis=dict(title=tr("chart_voltage_y"), automargin=True),
+                        height=400,
+                        margin=dict(l=55, r=25, t=55, b=75),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(
+                        fig_v,
+                        width="stretch",
+                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_asymmetric_voltage_profile"}},
+                        alt=f"Asymmetric half-cell plating and stripping voltage profile for {active_report.file_source}",
+                    )
 
                 if asymm.cycle_metrics:
                     as_df = pd.DataFrame([m.model_dump() for m in asymm.cycle_metrics])
@@ -6955,42 +8429,45 @@ if tab_step3 is not None and tab_step3.open:
                         title=dict(text="Coulombic Efficiency vs Cycle Number", x=0.5, xanchor="center"),
                         xaxis=dict(title="Cycle Number", automargin=True),
                         yaxis=dict(title="Coulombic Efficiency (%)", automargin=True),
-                        template="plotly_white",
                         height=340,
                         margin=dict(l=55, r=25, t=55, b=60),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(
                         fig_as,
-                        use_container_width=True,
+                        width="stretch",
                         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_asymmetric_ce_profile"}},
+                        alt=f"Asymmetric cell Coulombic efficiency vs cycle number for {active_report.file_source}",
                     )
-
-                pass
 
             elif active_report.full_cell:
                 fc = active_report.full_cell
-                d = active_report.processed_data
+                cap_unit = getattr(fc, "capacity_unit", None) or "mAh/g"
+                ee_val = (
+                    fc.average_energy_efficiency_percent
+                    if fc.average_energy_efficiency_percent is not None
+                    else fc.energy_efficiency_percent
+                )
 
-                st.markdown(f'<div class="section-title">{tr("sec_full_cell_metrics")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_full_cell_metrics"))}</div>', unsafe_allow_html=True)
                 col_fc1, col_fc2, col_fc3, col_fc4, col_fc5 = st.columns(5)
                 with col_fc1:
-                    ret_str = f"{fc.capacity_retention_percent:.1f} %" if fc.capacity_retention_percent is not None else "N/A"
-                    st.metric(tr("fc_retention"), ret_str)
+                    st.metric(tr("fc_retention"), _fmt_metric(fc.capacity_retention_percent, ".1f", " %"))
                 with col_fc2:
-                    init_str = f"{fc.initial_discharge_capacity_mah_g:.1f} mAh/g" if fc.initial_discharge_capacity_mah_g is not None else "N/A"
-                    st.metric(tr("fc_init_cap"), init_str)
+                    st.metric(tr("fc_init_cap"), _fmt_metric(fc.initial_discharge_capacity_mah_g, ".1f", f" {cap_unit}"))
                 with col_fc3:
-                    fin_str = f"{fc.final_discharge_capacity_mah_g:.1f} mAh/g" if fc.final_discharge_capacity_mah_g is not None else "N/A"
-                    st.metric(tr("fc_final_cap"), fin_str)
+                    st.metric(tr("fc_final_cap"), _fmt_metric(fc.final_discharge_capacity_mah_g, ".1f", f" {cap_unit}"))
                 with col_fc4:
-                    ce_str = f"{fc.average_coulombic_efficiency_percent:.2f} %" if fc.average_coulombic_efficiency_percent is not None else "N/A"
-                    st.metric(tr("fc_avg_ce"), ce_str)
+                    st.metric(tr("fc_avg_ce"), _fmt_metric(fc.average_coulombic_efficiency_percent, ".2f", " %"))
                 with col_fc5:
-                    ee_str = f"{fc.average_energy_efficiency_percent:.1f} %" if fc.average_energy_efficiency_percent is not None else "N/A"
-                    st.metric(tr("fc_energy_eff"), ee_str)
+                    st.metric(tr("fc_energy_eff"), _fmt_metric(ee_val, ".1f", " %"))
 
-                is_summary = d.metadata.get("is_cycle_summary", False)
-                if not is_summary and len(d.voltage_v) > len(fc.cycle_numbers):
+                for w_msg in fc.warnings or []:
+                    st.warning(f"⚠️ {w_msg}")
+
+                is_summary = bool(d.metadata.get("is_cycle_summary", False)) if (d is not None and isinstance(d.metadata, dict)) else True
+                if d is not None and (not is_summary) and len(d.voltage_v or []) > len(fc.cycle_numbers or []):
                     fig_v = go.Figure()
                     fig_v.add_trace(go.Scatter(
                         x=d.display_time,
@@ -7000,17 +8477,19 @@ if tab_step3 is not None and tab_step3.open:
                         line=dict(color="#1f77b4", width=1.5),
                     ))
                     fig_v.update_layout(
-                        title=dict(text=f"Full Cell Galvanostatic Voltage vs Time ({active_report.file_source})", x=0.5, xanchor="center"),
-                        xaxis=dict(title=dict(text=f"Time ({d.time_unit})", standoff=14), rangeslider=dict(visible=True, thickness=0.10), automargin=True),
+                        title=dict(text=f"Full Cell Galvanostatic Voltage vs Time ({safe_file_src_html})", x=0.5, xanchor="center"),
+                        xaxis=dict(title=dict(text=f"Time ({escape_html(d.time_unit or 'h')})", standoff=14), rangeslider=dict(visible=True, thickness=0.10), automargin=True),
                         yaxis=dict(title="Cell Voltage (V)", automargin=True),
-                        template="plotly_white",
                         height=400,
                         margin=dict(l=55, r=25, t=55, b=75),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(
                         fig_v,
-                        use_container_width=True,
+                        width="stretch",
                         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_full_cell_voltage_profile"}},
+                        alt=f"Full cell galvanostatic voltage profile vs time for {active_report.file_source}",
                     )
 
                 if fc.cycle_numbers and len(fc.cycle_numbers) >= 1:
@@ -7034,13 +8513,19 @@ if tab_step3 is not None and tab_step3.open:
                         yaxis="y2",
                     ))
 
-                    min_ce = min(fc.coulombic_efficiencies) if fc.coulombic_efficiencies else 80.0
-                    max_ce = max(fc.coulombic_efficiencies) if fc.coulombic_efficiencies else 100.0
+                    # Strictly None-safe & finite-filtered CE range calculation (A8-02)
+                    finite_ces = [
+                        float(v)
+                        for v in (fc.coulombic_efficiencies or [])
+                        if _safe_float_or_none(v) is not None
+                    ]
+                    min_ce = min(finite_ces) if finite_ces else 80.0
+                    max_ce = max(finite_ces) if finite_ces else 100.0
                     y2_min = max(0.0, min(80.0, min_ce - 5.0))
                     y2_max = min(150.0, max(105.0, max_ce + 5.0))
 
                     fig_fc.update_layout(
-                        title=dict(text=f"{tr('fc_chart_title')} ({active_report.file_source})", x=0.5, xanchor="center"),
+                        title=dict(text=f"{escape_html(tr('fc_chart_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
                         xaxis=dict(title=dict(text=tr("fc_xaxis_cycle"), standoff=10), showgrid=True, automargin=True),
                         yaxis=dict(
                             title=tr("fc_yaxis_cap"),
@@ -7062,41 +8547,57 @@ if tab_step3 is not None and tab_step3.open:
                         ),
                         hovermode="x unified",
                         legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
-                        template="plotly_white",
                         height=450,
                         margin=dict(l=55, r=60, t=55, b=95),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(
                         fig_fc,
-                        use_container_width=True,
+                        width="stretch",
                         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_full_cell_capacity_ce"}},
+                        alt=f"Full cell discharge capacity and Coulombic efficiency vs cycle number for {active_report.file_source}",
                     )
-                pass
+
+                # On-demand Differential Capacity (dQ/dV) via theme-agnostic factory when waveform exists
+                if d is not None and (not is_summary) and len(d.voltage_v or []) >= 15:
+                    exp_dqdv = persistent_expander(
+                        "📈 Differential Capacity Analysis (dQ/dV)",
+                        state_key="tab4_dqdv_exp",
+                        default_expanded=False,
+                    )
+                    if exp_dqdv.open:
+                        with exp_dqdv:
+                            fig_dqdv = create_dqdv_figure(active_report)
+                            fig_dqdv.update_layout(
+                                paper_bgcolor="rgba(0,0,0,0)",
+                                plot_bgcolor="rgba(0,0,0,0)",
+                            )
+                            st.plotly_chart(
+                                fig_dqdv,
+                                width="stretch",
+                                config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_dqdv_profile"}},
+                                alt=f"Differential capacity dQ/dV vs potential curves for {active_report.file_source}",
+                            )
 
             elif active_report.cv:
                 cv = active_report.cv
-                d = active_report.processed_data
 
-                st.markdown(f'<div class="section-title">{tr("sec_cv_metrics")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_cv_metrics"))}</div>', unsafe_allow_html=True)
                 col_cv1, col_cv2, col_cv3, col_cv4, col_cv5 = st.columns(5)
                 with col_cv1:
-                    epa_str = f"{cv.anodic_peak_potential_epa_v:.3f} V" if cv.anodic_peak_potential_epa_v is not None else "N/A"
-                    st.metric(tr("cv_epa"), epa_str)
+                    st.metric(tr("cv_epa"), _fmt_metric(cv.anodic_peak_potential_epa_v, ".3f", " V"))
                 with col_cv2:
-                    epc_str = f"{cv.cathodic_peak_potential_epc_v:.3f} V" if cv.cathodic_peak_potential_epc_v is not None else "N/A"
-                    st.metric(tr("cv_epc"), epc_str)
+                    st.metric(tr("cv_epc"), _fmt_metric(cv.cathodic_peak_potential_epc_v, ".3f", " V"))
                 with col_cv3:
-                    dep_str = f"{cv.peak_separation_delta_ep_mv:.1f} mV" if cv.peak_separation_delta_ep_mv is not None else "N/A"
-                    st.metric(tr("cv_delta_ep"), dep_str)
+                    st.metric(tr("cv_delta_ep"), _fmt_metric(cv.peak_separation_delta_ep_mv, ".1f", " mV"))
                 with col_cv4:
-                    ratio_str = f"{cv.current_ratio_ipa_ipc:.2f}" if cv.current_ratio_ipa_ipc is not None else "N/A"
-                    st.metric(tr("cv_ratio"), ratio_str)
+                    st.metric(tr("cv_ratio"), _fmt_metric(cv.current_ratio_ipa_ipc, ".2f"))
                 with col_cv5:
-                    on_plate = f"{cv.plating_onset_potential_v:.3f} V" if cv.plating_onset_potential_v is not None else "N/A"
-                    st.metric(tr("cv_plating_onset"), on_plate)
+                    st.metric(tr("cv_plating_onset"), _fmt_metric(cv.plating_onset_potential_v, ".3f", " V"))
 
-                has_cyc = d.cycle_number is not None and len(d.cycle_number) == len(d.voltage_v)
-                unique_cycs = sorted(list(set(d.cycle_number))) if has_cyc else []
+                has_cyc = bool(d is not None and d.cycle_number is not None and len(d.cycle_number) == len(d.voltage_v))
+                unique_cycs = sorted(list(set(d.cycle_number))) if (has_cyc and d is not None and d.cycle_number) else []
 
                 if len(unique_cycs) > 1:
                     cyc_opts = ["all"] + [str(c) for c in unique_cycs[:20]]
@@ -7110,365 +8611,225 @@ if tab_step3 is not None and tab_step3.open:
                 else:
                     sel_cyc = "all"
 
-                fig_cv = go.Figure()
-                if has_cyc and sel_cyc != "all":
-                    target_c = int(sel_cyc)
-                    mask = [c == target_c for c in d.cycle_number]
-                    sub_v = [v for v, m in zip(d.voltage_v, mask) if m]
-                    sub_i = [i for i, m in zip(d.current_ma, mask) if m]
-                    fig_cv.add_trace(go.Scatter(
-                        x=sub_v,
-                        y=sub_i,
-                        mode="lines",
-                        name=f"Cycle {target_c}",
-                        line=dict(color="#1f77b4", width=2),
-                    ))
-                elif has_cyc and len(unique_cycs) > 1:
-                    colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"]
-                    for c_idx, c_num in enumerate(unique_cycs[:10]):
-                        mask = [c == c_num for c in d.cycle_number]
-                        sub_v = [v for v, m in zip(d.voltage_v, mask) if m]
-                        sub_i = [i for i, m in zip(d.current_ma, mask) if m]
-                        col = colors[c_idx % len(colors)]
-                        fig_cv.add_trace(go.Scatter(
-                            x=sub_v,
-                            y=sub_i,
-                            mode="lines",
-                            name=f"Cycle {c_num}",
-                            line=dict(color=col, width=1.8),
-                        ))
+                # Delegate CV plotting to theme-agnostic factory analysis.visualization.create_cv_figure
+                if d is not None:
+                    cv_plot_report = active_report
+                    if has_cyc and sel_cyc != "all":
+                        target_c = int(sel_cyc)
+                        idxs = [i for i, c in enumerate(d.cycle_number or []) if c == target_c]
+                        if idxs:
+                            n_orig = len(d.voltage_v)
+                            def _pick_seq(seq):
+                                if seq is None or len(seq) != n_orig:
+                                    return seq
+                                return [seq[i] for i in idxs]
+                            sub_d = d.model_copy(
+                                update={
+                                    "time_s": _pick_seq(d.time_s),
+                                    "display_time": _pick_seq(d.display_time),
+                                    "voltage_v": _pick_seq(d.voltage_v),
+                                    "current_ma": _pick_seq(d.current_ma),
+                                    "current_density_ma_cm2": _pick_seq(d.current_density_ma_cm2),
+                                    "capacity_mah": _pick_seq(d.capacity_mah),
+                                    "areal_capacity_mah_cm2": _pick_seq(d.areal_capacity_mah_cm2),
+                                    "specific_capacity_mah_g": _pick_seq(d.specific_capacity_mah_g),
+                                    "dq_dv": _pick_seq(d.dq_dv),
+                                    "cycle_number": _pick_seq(d.cycle_number),
+                                    "step_index": _pick_seq(d.step_index),
+                                }
+                            )
+                            cv_plot_report = active_report.model_copy(update={"processed_data": sub_d})
+
+                    fig_cv = create_cv_figure(cv_plot_report)
+                    fig_cv.update_layout(
+                        title=dict(text=f"{escape_html(tr('chart_cv_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
+                        xaxis=dict(title=dict(text=tr("chart_cv_x"), standoff=10), automargin=True),
+                        yaxis=dict(title=tr("chart_cv_y"), automargin=True),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(
+                        fig_cv,
+                        width="stretch",
+                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_cyclic_voltammetry"}},
+                        alt=f"Cyclic voltammogram with anodic and cathodic peaks for {active_report.file_source}",
+                    )
                 else:
-                    fig_cv.add_trace(go.Scatter(
-                        x=d.voltage_v,
-                        y=d.current_ma,
-                        mode="lines",
-                        name=tr("cv_trace_name"),
-                        line=dict(color="#1f77b4", width=2),
-                    ))
-
-                if cv.anodic_peak_potential_epa_v is not None and cv.anodic_peak_current_ipa_ma is not None:
-                    fig_cv.add_trace(go.Scatter(
-                        x=[cv.anodic_peak_potential_epa_v],
-                        y=[cv.anodic_peak_current_ipa_ma],
-                        mode="markers+text",
-                        name=f"E_pa ({cv.anodic_peak_potential_epa_v:.3f} V)",
-                        text=["E_pa"],
-                        textposition="top center",
-                        marker=dict(symbol="triangle-up", size=13, color="#d62728", line=dict(width=1, color="black")),
-                    ))
-
-                if cv.cathodic_peak_potential_epc_v is not None and cv.cathodic_peak_current_ipc_ma is not None:
-                    fig_cv.add_trace(go.Scatter(
-                        x=[cv.cathodic_peak_potential_epc_v],
-                        y=[cv.cathodic_peak_current_ipc_ma],
-                        mode="markers+text",
-                        name=f"E_pc ({cv.cathodic_peak_potential_epc_v:.3f} V)",
-                        text=["E_pc"],
-                        textposition="bottom center",
-                        marker=dict(symbol="triangle-down", size=13, color="#2ca02c", line=dict(width=1, color="black")),
-                    ))
-
-                if cv.plating_onset_potential_v is not None:
-                    fig_cv.add_vline(
-                        x=cv.plating_onset_potential_v,
-                        line_dash="dot",
-                        line_color="#7f7f7f",
-                        annotation_text=f"Plating Onset: {cv.plating_onset_potential_v:.3f} V",
-                        annotation_position="bottom left",
-                    )
-
-                if cv.stripping_onset_potential_v is not None:
-                    fig_cv.add_vline(
-                        x=cv.stripping_onset_potential_v,
-                        line_dash="dot",
-                        line_color="#ff7f0e",
-                        annotation_text=f"Stripping Onset: {cv.stripping_onset_potential_v:.3f} V",
-                        annotation_position="top right",
-                    )
-
-                fig_cv.update_layout(
-                    title=dict(text=f"{tr('chart_cv_title')} ({active_report.file_source})", x=0.5, xanchor="center"),
-                    xaxis=dict(title=dict(text=tr("chart_cv_x"), standoff=10), automargin=True),
-                    yaxis=dict(title=tr("chart_cv_y"), automargin=True),
-                    legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
-                    template="plotly_white",
-                    height=450,
-                    margin=dict(l=55, r=25, t=55, b=95),
-                )
-                st.plotly_chart(
-                    fig_cv,
-                    use_container_width=True,
-                    config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_cyclic_voltammetry"}},
-                )
+                    st.warning("Processed cyclic voltammetry trace data is unavailable.")
 
             elif active_report.lsv:
                 lsv = active_report.lsv
-                d = active_report.processed_data
 
-                st.markdown(f'<div class="section-title">{tr("sec_lsv_metrics")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_lsv_metrics"))}</div>', unsafe_allow_html=True)
                 col_lsv1, col_lsv2, col_lsv3, col_lsv4, col_lsv5 = st.columns(5)
                 with col_lsv1:
-                    ecorr_str = f"{lsv.corrosion_potential_ecorr_v:.3f} V" if lsv.corrosion_potential_ecorr_v is not None else "N/A"
-                    st.metric(tr("lsv_ecorr"), ecorr_str)
+                    st.metric(tr("lsv_ecorr"), _fmt_metric(lsv.corrosion_potential_ecorr_v, ".3f", " V"))
                 with col_lsv2:
-                    jcorr_str = f"{lsv.corrosion_current_jcorr_ma_cm2:.4f} mA/cm²" if lsv.corrosion_current_jcorr_ma_cm2 is not None else "N/A"
-                    st.metric(tr("lsv_jcorr"), jcorr_str)
+                    st.metric(tr("lsv_jcorr"), _fmt_metric(lsv.corrosion_current_jcorr_ma_cm2, ".4f", " mA/cm²"))
                 with col_lsv3:
-                    betac_str = f"{lsv.tafel_slope_cathodic_mv_per_dec:.1f} mV/dec" if lsv.tafel_slope_cathodic_mv_per_dec is not None else "N/A"
-                    st.metric(tr("lsv_beta_c"), betac_str)
+                    st.metric(tr("lsv_beta_c"), _fmt_metric(lsv.tafel_slope_cathodic_mv_per_dec, ".1f", " mV/dec"))
                 with col_lsv4:
-                    betaa_str = f"{lsv.tafel_slope_anodic_mv_per_dec:.1f} mV/dec" if lsv.tafel_slope_anodic_mv_per_dec is not None else "N/A"
-                    st.metric(tr("lsv_beta_a"), betaa_str)
+                    st.metric(tr("lsv_beta_a"), _fmt_metric(lsv.tafel_slope_anodic_mv_per_dec, ".1f", " mV/dec"))
                 with col_lsv5:
-                    her_str = f"{lsv.her_onset_potential_v:.3f} V" if lsv.her_onset_potential_v is not None else "N/A"
-                    st.metric(tr("lsv_her_onset"), her_str)
+                    st.metric(tr("lsv_her_onset"), _fmt_metric(lsv.her_onset_potential_v, ".3f", " V"))
 
-                # Isolate active linear sweep from pre-sweep settling / OCP points
-                v_arr = np.array(d.voltage_v, dtype=float)
-                j_arr = np.array(d.current_density_ma_cm2, dtype=float)
-                if len(v_arr) > 10:
-                    if v_arr[-1] >= v_arr[0]:
-                        start_idx = int(np.argmin(v_arr[: min(50, len(v_arr))]))
-                    else:
-                        start_idx = int(np.argmax(v_arr[: min(50, len(v_arr))]))
-                    v_clean = v_arr[start_idx:].tolist()
-                    j_clean = j_arr[start_idx:].tolist()
-                else:
-                    v_clean = d.voltage_v
-                    j_clean = d.current_density_ma_cm2
-
-                col_plot1, col_plot2 = st.columns(2)
-
-                with col_plot1:
-                    fig_lsv = go.Figure()
-                    fig_lsv.add_trace(go.Scatter(
-                        x=v_clean,
-                        y=j_clean,
-                        mode="lines",
-                        name="j (mA/cm²)",
-                        line=dict(color="#d62728", width=2),
-                    ))
-                    if lsv.corrosion_potential_ecorr_v is not None:
-                        fig_lsv.add_vline(
-                            x=lsv.corrosion_potential_ecorr_v,
-                            line_dash="dash",
-                            line_color="#1f77b4",
-                            annotation_text=f"E_corr: {lsv.corrosion_potential_ecorr_v:.3f} V",
-                            annotation_position="top left",
-                        )
-                    if lsv.her_onset_potential_v is not None:
-                        fig_lsv.add_vline(
-                            x=lsv.her_onset_potential_v,
-                            line_dash="dot",
-                            line_color="#9467bd",
-                            annotation_text=f"HER: {lsv.her_onset_potential_v:.3f} V",
-                            annotation_position="bottom right",
-                        )
+                # Delegate LSV & Tafel plotting to theme-agnostic factory analysis.visualization.create_lsv_figures
+                if d is not None:
+                    fig_lsv, fig_tafel = create_lsv_figures(active_report)
                     fig_lsv.update_layout(
-                        title=dict(text=tr("chart_lsv_title"), x=0.5, xanchor="center"),
+                        title=dict(text=escape_html(tr("chart_lsv_title")), x=0.5, xanchor="center"),
                         xaxis=dict(title=tr("chart_cv_x"), automargin=True),
                         yaxis=dict(title=tr("chart_lsv_y"), automargin=True),
-                        template="plotly_white",
                         height=390,
-                        margin=dict(l=55, r=25, t=55, b=60),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
-                    st.plotly_chart(
-                        fig_lsv,
-                        use_container_width=True,
-                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_lsv_polarization"}},
-                    )
-
-                with col_plot2:
-                    j_abs_arr = np.abs(np.array(j_clean, dtype=float))
-                    safe_j = np.where(j_abs_arr < 1e-8, 1e-8, j_abs_arr)
-                    log_j = np.log10(safe_j)
-
-                    fig_tafel = go.Figure()
-                    fig_tafel.add_trace(go.Scatter(
-                        x=v_clean,
-                        y=log_j.tolist(),
-                        mode="lines",
-                        name="log₁₀|j|",
-                        line=dict(color="#9467bd", width=2),
-                    ))
-                    if lsv.corrosion_potential_ecorr_v is not None:
-                        fig_tafel.add_vline(
-                            x=lsv.corrosion_potential_ecorr_v,
-                            line_dash="dash",
-                            line_color="#1f77b4",
-                            annotation_text=f"E_corr: {lsv.corrosion_potential_ecorr_v:.3f} V",
-                            annotation_position="top left",
-                        )
                     fig_tafel.update_layout(
-                        title=dict(text=tr("chart_tafel_title"), x=0.5, xanchor="center"),
+                        title=dict(text=escape_html(tr("chart_tafel_title")), x=0.5, xanchor="center"),
                         xaxis=dict(title=tr("chart_cv_x"), automargin=True),
                         yaxis=dict(title=tr("chart_tafel_y"), automargin=True),
-                        template="plotly_white",
                         height=390,
-                        margin=dict(l=55, r=25, t=55, b=60),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
-                    st.plotly_chart(
-                        fig_tafel,
-                        use_container_width=True,
-                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_tafel_slope"}},
-                    )
+                    col_plot1, col_plot2 = st.columns(2)
+                    with col_plot1:
+                        st.plotly_chart(
+                            fig_lsv,
+                            width="stretch",
+                            config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_lsv_polarization"}},
+                            alt=f"Linear sweep voltammetry polarization curve for {active_report.file_source}",
+                        )
+                    with col_plot2:
+                        st.plotly_chart(
+                            fig_tafel,
+                            width="stretch",
+                            config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_tafel_slope"}},
+                            alt=f"Tafel slope log current density vs potential curve for {active_report.file_source}",
+                        )
+                else:
+                    st.warning("Processed LSV polarization trace data is unavailable.")
 
             elif active_report.eis:
                 eis = active_report.eis
-                d = active_report.processed_data
 
-                st.markdown(f'<div class="section-title">{tr("sec_eis_metrics")}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_eis_metrics"))}</div>', unsafe_allow_html=True)
                 col_eis1, col_eis2, col_eis3, col_eis4 = st.columns(4)
                 with col_eis1:
-                    rs_str = f"{eis.solution_resistance_rs_ohm:.2f} Ω" if eis.solution_resistance_rs_ohm is not None else "N/A"
-                    st.metric(tr("eis_rs"), rs_str)
+                    st.metric(tr("eis_rs"), _fmt_metric(eis.solution_resistance_rs_ohm, ".2f", " Ω"))
                 with col_eis2:
-                    rct_str = f"{eis.charge_transfer_resistance_rct_ohm:.2f} Ω" if eis.charge_transfer_resistance_rct_ohm is not None else "N/A"
-                    st.metric(tr("eis_rct"), rct_str)
+                    st.metric(tr("eis_rct"), _fmt_metric(eis.charge_transfer_resistance_rct_ohm, ".2f", " Ω"))
                 with col_eis3:
-                    f_str = f"{eis.characteristic_frequency_hz:.1f} Hz" if eis.characteristic_frequency_hz is not None else "N/A"
-                    st.metric(tr("eis_f_apex"), f_str)
+                    st.metric(tr("eis_f_apex"), _fmt_metric(eis.characteristic_frequency_hz, ".1f", " Hz"))
                 with col_eis4:
                     ckt_str = eis.equivalent_circuit or "R_s + R_ct // CPE"
                     st.metric(tr("eis_circuit"), ckt_str)
 
-                zr = (d.metadata.get("z_real_ohm") if (hasattr(d, "metadata") and d.metadata) else None) or []
-                zi = (d.metadata.get("z_imag_ohm") if (hasattr(d, "metadata") and d.metadata) else None) or []
-                neg_zi = ([-z if np.mean(zi) < 0 else z for z in zi]) if len(zi) > 0 else []
-
-                fig_nyquist = go.Figure()
-                if zr and neg_zi:
-                    fig_nyquist.add_trace(go.Scatter(
-                        x=zr,
-                        y=neg_zi,
-                        mode="lines+markers",
-                        name="Nyquist (-Z'' vs Z')",
-                        line=dict(color="#1f77b4", width=2),
-                        marker=dict(size=7, color="#1f77b4"),
-                    ))
-
-                    if eis.solution_resistance_rs_ohm is not None:
-                        fig_nyquist.add_annotation(
-                            x=eis.solution_resistance_rs_ohm,
-                            y=0,
-                            text=f"R_s ({eis.solution_resistance_rs_ohm:.1f} Ω)",
-                            showarrow=True,
-                            arrowhead=2,
-                            arrowcolor="#2ca02c",
-                            ax=0,
-                            ay=-30,
-                            font=dict(color="#2ca02c", size=11),
-                        )
-
-                    if eis.charge_transfer_resistance_rct_ohm is not None and neg_zi:
-                        apex_idx = int(np.argmax(neg_zi))
-                        apex_x = zr[apex_idx] if apex_idx < len(zr) else 0.0
-                        apex_y = neg_zi[apex_idx]
-                        freq_text = f"f_apex: {eis.characteristic_frequency_hz:.1f} Hz" if eis.characteristic_frequency_hz else "Apex"
-                        fig_nyquist.add_annotation(
-                            x=apex_x,
-                            y=apex_y,
-                            text=freq_text,
-                            showarrow=True,
-                            arrowhead=2,
-                            arrowcolor="#d62728",
-                            ax=30,
-                            ay=-25,
-                            font=dict(color="#d62728", size=11),
-                        )
-                else:
-                    st.warning("Raw impedance spectrum data (z_real_ohm, z_imag_ohm) is missing from report metadata.")
-                    fig_nyquist.add_annotation(
-                        text="⚠️ Raw impedance spectrum data (z_real_ohm / z_imag_ohm) not available",
-                        xref="paper",
-                        yref="paper",
-                        x=0.5,
-                        y=0.5,
-                        showarrow=False,
-                        font=dict(color="#d97706", size=14),
-                    )
-
-                fig_nyquist.update_layout(
-                    title=dict(text=f"{tr('chart_nyquist_title')} ({active_report.file_source})", x=0.5, xanchor="center"),
-                    xaxis=dict(title=tr("chart_nyquist_x"), automargin=True),
-                    yaxis=dict(
-                        title=tr("chart_nyquist_y"),
-                        scaleanchor="x",
-                        scaleratio=1,
-                        automargin=True,
-                    ),
-                    template="plotly_white",
-                    height=480,
-                    margin=dict(l=55, r=25, t=55, b=60),
-                )
-                st.plotly_chart(
-                    fig_nyquist,
-                    use_container_width=True,
-                    config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_eis_nyquist"}},
-                )
-
-            else:
-                d = active_report.processed_data
-                v_arr = np.array(d.voltage_v) if d.voltage_v else np.array([0.0])
-
-                st.markdown(f'<div class="section-title">{tr("sec_general_cycling_metrics")}</div>', unsafe_allow_html=True)
-                col_g1, col_g2, col_g3, col_g4 = st.columns(4)
-                with col_g1:
-                    st.metric(tr("general_duration"), f"{max(d.display_time, default=0.0):.1f} {d.time_unit}")
-                with col_g2:
-                    st.metric(tr("general_data_points"), f"{len(d.voltage_v):,}")
-                with col_g3:
-                    st.metric(tr("general_max_v"), f"{float(np.max(v_arr)):.4f} V")
-                with col_g4:
-                    st.metric(tr("general_min_v"), f"{float(np.min(v_arr)):.4f} V")
-
-                fig_gen = go.Figure()
-                fig_gen.add_trace(go.Scatter(
-                    x=d.display_time,
-                    y=d.voltage_v,
-                    mode="lines",
-                    name="Potential (V)",
-                    line=dict(color="#1f77b4", width=1.5),
-                ))
-                fig_gen.update_layout(
-                    title=dict(text=f"Electrochemical Potential vs Time ({active_report.file_source})", x=0.5, xanchor="center"),
-                    xaxis=dict(title=f"Time ({d.time_unit})", rangeslider=dict(visible=True), automargin=True),
-                    yaxis=dict(title="Cell Potential vs Zn/Zn²⁺ (V)", automargin=True),
-                    template="plotly_white",
-                    height=400,
-                    margin=dict(l=55, r=25, t=55, b=60),
-                )
-                st.plotly_chart(
-                    fig_gen,
-                    use_container_width=True,
-                    config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_potential"}},
-                )
-
-                if len(d.current_ma) > 0 and any(abs(x) > 0.001 for x in d.current_ma):
-                    fig_i = go.Figure()
-                    fig_i.add_trace(go.Scatter(
-                        x=d.display_time,
-                        y=d.current_ma,
-                        mode="lines",
-                        name="Current (mA)",
-                        line=dict(color="#ff7f0e", width=1.5),
-                    ))
-                    fig_i.update_layout(
-                        title=dict(text=f"Applied Current vs Time ({active_report.file_source})", x=0.5, xanchor="center"),
-                        xaxis=dict(title=f"Time ({d.time_unit})", automargin=True),
-                        yaxis=dict(title="Current (mA)", automargin=True),
-                        template="plotly_white",
-                        height=300,
-                        margin=dict(l=55, r=25, t=55, b=60),
+                # Delegate EIS Nyquist plotting to theme-agnostic factory analysis.visualization.create_eis_figure
+                if d is not None:
+                    meta = d.metadata if isinstance(getattr(d, "metadata", None), dict) else {}
+                    if not (meta.get("z_real_ohm") and meta.get("z_imag_ohm")):
+                        st.warning("Raw impedance spectrum data (z_real_ohm, z_imag_ohm) is missing from report metadata.")
+                    fig_nyquist = create_eis_figure(active_report)
+                    fig_nyquist.update_layout(
+                        title=dict(text=f"{escape_html(tr('chart_nyquist_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
+                        xaxis=dict(title=tr("chart_nyquist_x"), automargin=True),
+                        yaxis=dict(
+                            title=tr("chart_nyquist_y"),
+                            scaleanchor="x",
+                            scaleratio=1,
+                            automargin=True,
+                        ),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(
-                        fig_i,
-                        use_container_width=True,
-                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_current"}},
+                        fig_nyquist,
+                        width="stretch",
+                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_eis_nyquist"}},
+                        alt=f"EIS Nyquist impedance spectrum (-Z'' vs Z') for {active_report.file_source}",
+                    )
+                else:
+                    st.warning("Raw impedance spectrum data (z_real_ohm, z_imag_ohm) is missing from report metadata.")
+
+            else:
+                if d is not None:
+                    fin_v = [float(v) for v in (d.voltage_v or []) if _safe_float_or_none(v) is not None]
+                    fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
+                    t_unit = d.time_unit or "h"
+
+                    st.markdown(f'<div class="section-title">{escape_html(tr("sec_general_cycling_metrics"))}</div>', unsafe_allow_html=True)
+                    col_g1, col_g2, col_g3, col_g4 = st.columns(4)
+                    with col_g1:
+                        st.metric(tr("general_duration"), f"{max(fin_t):.1f} {t_unit}" if fin_t else "N/A")
+                    with col_g2:
+                        st.metric(tr("general_data_points"), f"{len(d.voltage_v or []):,}")
+                    with col_g3:
+                        st.metric(tr("general_max_v"), f"{max(fin_v):.4f} V" if fin_v else "N/A")
+                    with col_g4:
+                        st.metric(tr("general_min_v"), f"{min(fin_v):.4f} V" if fin_v else "N/A")
+
+                    fig_gen = go.Figure()
+                    fig_gen.add_trace(go.Scatter(
+                        x=d.display_time,
+                        y=d.voltage_v,
+                        mode="lines",
+                        name="Potential (V)",
+                        line=dict(color="#1f77b4", width=1.5),
+                    ))
+                    fig_gen.update_layout(
+                        title=dict(text=f"Electrochemical Potential vs Time ({safe_file_src_html})", x=0.5, xanchor="center"),
+                        xaxis=dict(title=f"Time ({escape_html(t_unit)})", rangeslider=dict(visible=True), automargin=True),
+                        yaxis=dict(title="Cell Potential vs Zn/Zn²⁺ (V)", automargin=True),
+                        height=400,
+                        margin=dict(l=55, r=25, t=55, b=60),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(
+                        fig_gen,
+                        width="stretch",
+                        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_potential"}},
+                        alt=f"General electrochemical potential vs time profile for {active_report.file_source}",
                     )
 
+                    if d.current_ma and any(abs(x) > 0.001 for x in d.current_ma if _safe_float_or_none(x) is not None):
+                        fig_i = go.Figure()
+                        fig_i.add_trace(go.Scatter(
+                            x=d.display_time,
+                            y=d.current_ma,
+                            mode="lines",
+                            name="Current (mA)",
+                            line=dict(color="#ff7f0e", width=1.5),
+                        ))
+                        fig_i.update_layout(
+                            title=dict(text=f"Applied Current vs Time ({safe_file_src_html})", x=0.5, xanchor="center"),
+                            xaxis=dict(title=f"Time ({escape_html(t_unit)})", automargin=True),
+                            yaxis=dict(title="Current (mA)", automargin=True),
+                            height=300,
+                            margin=dict(l=55, r=25, t=55, b=60),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)",
+                        )
+                        st.plotly_chart(
+                            fig_i,
+                            width="stretch",
+                            config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_current"}},
+                            alt=f"Applied current vs time profile for {active_report.file_source}",
+                        )
+                else:
+                    st.warning("Processed electrochemical trace data is unavailable.")
+
+            # Feed Analyzed Result into BO Campaign Ledger (Tell) Panel
+            _render_tab4_bo_tell_panel(
+                active_report=active_report,
+                active_filename=active_filename,
+                active_sha256=active_sha256,
+                parsed_batch=parsed_batch,
+            )
+
             # Clean Dataset Exporters (OriginLab / GraphPad Prism)
-            st.markdown(f'<div class="section-title">{tr("sec_dataset_export")}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="section-title">{escape_html(tr("sec_dataset_export"))}</div>', unsafe_allow_html=True)
             col_dl_ds1, col_dl_ds2 = st.columns(2)
             with col_dl_ds1:
                 st.download_button(
@@ -7476,7 +8837,7 @@ if tab_step3 is not None and tab_step3.open:
                     data=cached_generate_electrochemical_dataset_xlsx(active_report),
                     file_name=f"{active_report.sample_id}_Clean_Dataset.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
+                    width="stretch",
                     key="step3_btn_dl_dataset_xlsx",
                     help=tr("help_dl_dataset_xlsx"),
                 )
@@ -7486,28 +8847,29 @@ if tab_step3 is not None and tab_step3.open:
                     data=cached_generate_electrochemical_dataset_csv(active_report),
                     file_name=f"{active_report.sample_id}_Clean_Timeseries.csv",
                     mime="text/csv",
-                    use_container_width=True,
+                    width="stretch",
                     key="step3_btn_dl_dataset_csv",
                     help=tr("help_dl_dataset_csv"),
                 )
 
 
 # =============================================================================
-# TAB 5: EXPERIMENT SUMMARY & EXPORT
+# TAB 5: EXPERIMENT SUMMARY & EXPORT (UNIFIED DEMO & CUSTOM BO DOSSIER)
 # =============================================================================
 if tab_summary is not None and tab_summary.open:
     with tab_summary:
-        st.markdown(f"### **{tr('tab5_title')}**")
-        st.markdown(tr("tab5_desc"))
-
         if is_demo:
+            st.markdown(f"### **{tr('tab5_title')}**")
+            st.markdown(tr("tab5_desc"))
             campaign: Optional[CampaignResult] = st.session_state.campaign_result
         else:
-            campaign: Optional[CampaignResult] = st.session_state.get("custom_campaign_result")
+            st.markdown(f"### **{tr('tab5_custom_bo_title')}**")
+            st.markdown(tr("tab5_custom_bo_desc"))
+            campaign = _build_custom_bo_campaign_result(st.session_state)
 
         if campaign:
             best = campaign.best_candidate
-            best_report_html = cached_render_analysis_report_html(best.analysis_report) if (best and best.analysis_report) else None
+            anchor_c = campaign.formulation_plan.anchor
             summary_col1, summary_col2 = st.columns(2)
 
             with summary_col1:
@@ -7520,23 +8882,34 @@ if tab_summary is not None and tab_summary.open:
                     "candidate_count": len(campaign.cell_results),
                     "optimal_balance_candidates_count": len(campaign.pareto_optimal_candidates),
                     "best_sample_id": best.sample_id if best else "N/A",
-                    "best_performance_score": best.performance_score if best else 0.0,
+                    "best_performance_score": (
+                        round(float(best.performance_score), 3)
+                        if (best and _safe_float_or_none(best.performance_score) is not None)
+                        else None
+                    ),
                 })
 
             with summary_col2:
                 st.markdown(f"#### **{tr('sec_audit_trail')}**")
+                if anchor_c.solubility_ceiling_mM is None:
+                    esol_status_txt = "Not Applied (Outside ESOL Domain / No SMILES)"
+                elif anchor_c.is_capped_by_solubility:
+                    esol_status_txt = f"Active (Enforced 80% Saturation Ceiling: {format_solubility_conc(anchor_c.solubility_ceiling_mM)})"
+                else:
+                    esol_status_txt = f"Uncapped (High Solubility Margin: {format_solubility_conc(anchor_c.solubility_ceiling_mM)})"
+
                 st.markdown(f"""
-                - **Reported Literature Baseline:** {campaign.formulation_plan.additive_name} in {format_chem_formula(campaign.formulation_plan.anchor.parent_salt)}
+                - **Reported Literature Baseline:** {campaign.formulation_plan.additive_name} in {format_chem_formula(anchor_c.parent_salt)}
                 - **Target Electrolyte Salt:** {format_chem_formula(campaign.target_salt)}
-                - **Concentration Scaling Factor:** {campaign.formulation_plan.anchor.scaling_factor:.2f}x
+                - **Concentration Scaling Factor:** {anchor_c.scaling_factor:.2f}x
                 - **Optimization Rounds Executed:** {campaign.total_iterations} Round(s)
                 - **Total Formulations Evaluated:** {len(campaign.cell_results)} Candidates
                 - **Robotic Rack Format:** {campaign.dispensing_schedule.rack_format} ({len(campaign.dispensing_schedule.vials)} vials allocated)
                 - **Deck Flow Rates:** {campaign.dispensing_schedule.default_aspiration_rate_ul_s} µL/s aspiration, {campaign.dispensing_schedule.default_dispense_rate_ul_s} µL/s dispense
-                - **Delaney ESOL Capping:** {'Active (Enforced 80% Saturation Ceiling)' if campaign.formulation_plan.anchor.is_capped_by_solubility else 'Uncapped (High Solubility Margin)'}
+                - **Delaney ESOL Capping:** {esol_status_txt}
                 """)
 
-            # Display Multi-Round Campaign History Table
+            # Multi-Round Campaign History Table
             if campaign.history:
                 st.markdown(f"#### **{tr('sec_seq_history')}**")
                 hist_df = pd.DataFrame(campaign.history)
@@ -7550,200 +8923,275 @@ if tab_summary is not None and tab_summary.open:
                         "best_score": st.column_config.NumberColumn("Champion Score", format="%.2f"),
                     },
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
+                    alt="Multi-round optimization history showing new samples, cumulative cells, and champion merit score per round",
                 )
 
-            with st.expander(f"📥 {tr('sec_download_center')}", expanded=False):
-                dl_c1, dl_c2, dl_c3, dl_c4 = st.columns(4)
+            # BO Convergence & Slim Cell Summary (Demo & Custom BO Dossier)
+            if campaign.observations or campaign.history:
+                st.markdown(f"#### **{tr('tab5_bo_trace_section')}**")
+                fig_tab5_conv = create_bo_convergence_figure(
+                    observations=campaign.observations,
+                    history=campaign.history,
+                    title=tr("bo_convergence_title"),
+                    height=380,
+                )
+                st.plotly_chart(
+                    fig_tab5_conv,
+                    width="stretch",
+                    alt=f"Bayesian optimization convergence chart for {campaign.campaign_id} tracking cumulative Pareto hypervolume and best viable score",
+                )
 
-                out_dir = Path(campaign.output_dir)
-
-                with dl_c1:
-                    st.markdown(
-                        f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{tr("sec_export_campaign")}</div>',
-                        unsafe_allow_html=True,
-                    )
-                    st.download_button(
-                        tr("btn_dl_campaign_xlsx"),
-                        data=cached_generate_campaign_summary_xlsx(campaign),
-                        file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                        key="tab5_btn_dl_campaign_xlsx",
-                        help=tr("help_dl_campaign_xlsx"),
-                    )
-                    st.download_button(
-                        tr("btn_dl_campaign_docx"),
-                        data=cached_generate_campaign_summary_docx(campaign),
-                        file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        use_container_width=True,
-                        key="tab5_btn_dl_campaign_docx",
-                        help=tr("help_dl_campaign_docx"),
-                    )
-                    st.download_button(
-                        tr("btn_dl_campaign_txt"),
-                        data=cached_generate_campaign_summary_txt(campaign),
-                        file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.txt",
-                        mime="text/plain",
-                        use_container_width=True,
-                        key="tab5_btn_dl_campaign_txt",
-                        help=tr("help_dl_campaign_txt"),
-                    )
-                    st.download_button(
-                        tr("btn_dl_campaign_summary"),
-                        data=cached_campaign_summary_json(campaign),
-                        file_name="Autonomous_Battery_Optimization_Experiment_Summary.json",
-                        mime="application/json",
-                        use_container_width=True,
-                        key="tab5_btn_dl_campaign_json",
-                        help=tr("help_dl_campaign_json"),
+                if not is_demo and campaign.observations:
+                    obs_rows: List[Dict[str, Any]] = []
+                    for o in campaign.observations:
+                        obs_rows.append({
+                            "Sample ID": o.sample_id,
+                            "Vial": o.vial_id or "—",
+                            "Round": f"R{o.iteration_round}",
+                            "Additive (mM)": round(float(o.additive_conc_mM), 3),
+                            "Salt (M)": round(float(o.salt_conc_M), 3),
+                            "Status": o.status,
+                            "Viable": "Yes" if o.is_viable else "No",
+                            "Right-Censored": "Yes" if o.is_censored else "No",
+                            "Merit Score": _fmt_metric(o.performance_score, ".2f"),
+                            "Source File": o.source_filename or "Manual / Ledger",
+                        })
+                    st.dataframe(
+                        pd.DataFrame(obs_rows),
+                        hide_index=True,
+                        width="stretch",
+                        alt="Recorded wet-lab BO campaign observations with status, viability, censoring flags, and source file provenance",
                     )
 
-                with dl_c2:
-                    st.markdown(
-                        f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{tr("sec_export_protocol")}</div>',
-                        unsafe_allow_html=True,
-                    )
-                    st.download_button(
-                        tr("btn_dl_dispensing_xlsx"),
-                        data=cached_generate_dispensing_schedule_xlsx(campaign.dispensing_schedule),
-                        file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                        key="tab5_btn_dl_dispensing_xlsx",
-                        help="Microsoft Excel spreadsheet of Opentrons OT-2 robotic dispensing schedule.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_dispensing_docx"),
-                        data=cached_generate_dispensing_schedule_docx(campaign.dispensing_schedule),
-                        file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        use_container_width=True,
-                        key="tab5_btn_dl_dispensing_docx",
-                        help="Microsoft Word lab protocol for Opentrons OT-2 robot execution.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_dispensing_txt"),
-                        data=cached_generate_dispensing_schedule_txt(campaign.dispensing_schedule),
-                        file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.txt",
-                        mime="text/plain",
-                        use_container_width=True,
-                        key="tab5_btn_dl_dispensing_txt",
-                        help="Plain text robotic dispensing schedule.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_dispensing"),
-                        data=cached_dispensing_schedule_json(campaign.dispensing_schedule),
-                        file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.json",
-                        mime="application/json",
-                        use_container_width=True,
-                        key="tab5_btn_dl_dispensing_json",
-                        help="Standard JSON file for automated OT-2 robot execution.",
-                    )
-                    # Check for round 1 schedule
-                    r1_sched = out_dir / "dispensing_schedule_round_1.json"
-                    if r1_sched.exists():
-                        st.download_button(
-                            "💾 Round 1 Schedule (.json)",
-                            data=r1_sched.read_text(encoding="utf-8"),
-                            file_name="Opentrons_OT2_Robotic_Dispensing_Schedule_Round_1.json",
-                            mime="application/json",
-                            use_container_width=True,
-                            key="tab5_btn_dl_dispensing_r1_json",
-                        )
+            # Lazy Download Center gated behind persistent_expander + .open (A8-03, A8-06)
+            st.caption(tr("tab5_download_lazy_hint"))
+            exp_dl_center = persistent_expander(
+                f"📥 {tr('sec_download_center')}",
+                state_key="tab5_download_center",
+                default_expanded=False,
+            )
+            if exp_dl_center.open:
+                with exp_dl_center:
+                    dl_c1, dl_c2, dl_c3, dl_c4 = st.columns(4)
 
-                with dl_c3:
-                    st.markdown(
-                        f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{tr("sec_export_formulation")}</div>',
-                        unsafe_allow_html=True,
-                    )
-                    st.download_button(
-                        tr("btn_dl_doe_xlsx"),
-                        data=cached_generate_doe_plan_xlsx(campaign.formulation_plan),
-                        file_name="Electrolyte_Formulation_DoE_Plan.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                        key="tab5_btn_dl_doe_xlsx",
-                        help="Microsoft Excel spreadsheet of formulation DoE design points.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_doe_docx"),
-                        data=cached_generate_doe_plan_docx(campaign.formulation_plan),
-                        file_name="Electrolyte_Formulation_DoE_Plan.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        use_container_width=True,
-                        key="tab5_btn_dl_doe_docx",
-                        help="Microsoft Word document of formulation DoE plan.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_doe_txt"),
-                        data=cached_generate_doe_plan_txt(campaign.formulation_plan),
-                        file_name="Electrolyte_Formulation_DoE_Plan.txt",
-                        mime="text/plain",
-                        use_container_width=True,
-                        key="tab5_btn_dl_doe_txt",
-                        help="Plain text formulation DoE plan.",
-                    )
-                    st.download_button(
-                        tr("btn_dl_doe"),
-                        data=cached_doe_plan_json(campaign.formulation_plan),
-                        file_name="Electrolyte_Formulation_DoE_Plan.json",
-                        mime="application/json",
-                        use_container_width=True,
-                        key="tab5_btn_dl_doe_json",
-                        help="Machine JSON data of formulation DoE plan.",
-                    )
-                    # Check for round 1 plan
-                    r1_plan = out_dir / "doe_plan_round_1.json"
-                    if r1_plan.exists():
-                        st.download_button(
-                            "💾 Round 1 Plan (.json)",
-                            data=r1_plan.read_text(encoding="utf-8"),
-                            file_name="Electrolyte_Formulation_DoE_Plan_Round_1.json",
-                            mime="application/json",
-                            use_container_width=True,
-                            key="tab5_btn_dl_doe_r1_json",
-                        )
-
-                with dl_c4:
-                    st.markdown(
-                        f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{tr("sec_export_interactive")}</div>',
-                        unsafe_allow_html=True,
-                    )
-                    if best and best.analysis_report and best_report_html:
-                        st.download_button(
-                            tr("btn_dl_html_dashboard"),
-                            data=best_report_html,
-                            file_name="Zinc_Battery_Electrochemical_Analysis_Dashboard.html",
-                            mime="text/html",
-                            use_container_width=True,
-                            key="tab5_btn_dl_html_dashboard",
-                            help="Interactive Plotly HTML standalone dashboard viewable in any web browser.",
+                    with dl_c1:
+                        st.markdown(
+                            f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{escape_html(tr("sec_export_campaign"))}</div>',
+                            unsafe_allow_html=True,
                         )
                         st.download_button(
-                            tr("btn_dl_dataset_xlsx"),
-                            data=cached_generate_electrochemical_dataset_xlsx(best.analysis_report),
-                            file_name=f"{best.sample_id}_Champion_Clean_Dataset.xlsx",
+                            tr("btn_dl_campaign_xlsx"),
+                            data=cached_generate_campaign_summary_xlsx(campaign),
+                            file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
-                            key="tab5_btn_dl_dataset_xlsx",
-                            help=tr("help_dl_dataset_xlsx"),
+                            width="stretch",
+                            key="tab5_btn_dl_campaign_xlsx",
+                            help=tr("help_dl_campaign_xlsx"),
                         )
                         st.download_button(
-                            tr("btn_dl_dataset_csv"),
-                            data=cached_generate_electrochemical_dataset_csv(best.analysis_report),
-                            file_name=f"{best.sample_id}_Champion_Clean_Timeseries.csv",
-                            mime="text/csv",
-                            use_container_width=True,
-                            key="tab5_btn_dl_dataset_csv",
-                            help=tr("help_dl_dataset_csv"),
+                            tr("btn_dl_campaign_docx"),
+                            data=cached_generate_campaign_summary_docx(campaign),
+                            file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.docx",
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            width="stretch",
+                            key="tab5_btn_dl_campaign_docx",
+                            help=tr("help_dl_campaign_docx"),
+                        )
+                        st.download_button(
+                            tr("btn_dl_campaign_txt"),
+                            data=cached_generate_campaign_summary_txt(campaign),
+                            file_name="Autonomous_Battery_Optimization_Laboratory_Experiment_Dossier.txt",
+                            mime="text/plain",
+                            width="stretch",
+                            key="tab5_btn_dl_campaign_txt",
+                            help=tr("help_dl_campaign_txt"),
+                        )
+                        st.download_button(
+                            tr("btn_dl_campaign_summary"),
+                            data=cached_campaign_summary_json(campaign),
+                            file_name="Autonomous_Battery_Optimization_Experiment_Summary.json",
+                            mime="application/json",
+                            width="stretch",
+                            key="tab5_btn_dl_campaign_json",
+                            help=tr("help_dl_campaign_json"),
                         )
 
-            # Embedded standalone HTML preview
-            st.markdown(f'<div class="section-title">{tr("sec_html_preview")}</div>', unsafe_allow_html=True)
-            if best and best.analysis_report and best_report_html:
-                st.components.v1.html(best_report_html, height=650, scrolling=True)
+                    with dl_c2:
+                        st.markdown(
+                            f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{escape_html(tr("sec_export_protocol"))}</div>',
+                            unsafe_allow_html=True,
+                        )
+                        st.download_button(
+                            tr("btn_dl_dispensing_xlsx"),
+                            data=cached_generate_dispensing_schedule_xlsx(campaign.dispensing_schedule),
+                            file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                            key="tab5_btn_dl_dispensing_xlsx",
+                            help="Microsoft Excel spreadsheet of Opentrons OT-2 robotic dispensing schedule.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_dispensing_docx"),
+                            data=cached_generate_dispensing_schedule_docx(campaign.dispensing_schedule),
+                            file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.docx",
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            width="stretch",
+                            key="tab5_btn_dl_dispensing_docx",
+                            help="Microsoft Word lab protocol for Opentrons OT-2 robot execution.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_dispensing_txt"),
+                            data=cached_generate_dispensing_schedule_txt(campaign.dispensing_schedule),
+                            file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.txt",
+                            mime="text/plain",
+                            width="stretch",
+                            key="tab5_btn_dl_dispensing_txt",
+                            help="Plain text robotic dispensing schedule.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_dispensing"),
+                            data=cached_dispensing_schedule_json(campaign.dispensing_schedule),
+                            file_name="Opentrons_OT2_Robotic_Dispensing_Schedule.json",
+                            mime="application/json",
+                            width="stretch",
+                            key="tab5_btn_dl_dispensing_json",
+                            help="Standard JSON file for automated OT-2 robot execution.",
+                        )
+                        # Export per-round OT-2 schedules strictly from in-memory campaign state (zero stale round_1.json reads)
+                        if len(campaign.dispensing_schedules) > 1:
+                            for r_idx, r_sched in enumerate(campaign.dispensing_schedules):
+                                r_num = int(getattr(r_sched, "iteration_round", r_idx))
+                                st.download_button(
+                                    f"💾 Round {r_num} Schedule (.json)",
+                                    data=cached_dispensing_schedule_json(r_sched),
+                                    file_name=f"Opentrons_OT2_Robotic_Dispensing_Schedule_Round_{r_num}.json",
+                                    mime="application/json",
+                                    width="stretch",
+                                    key=f"tab5_btn_dl_dispensing_r{r_num}_{r_idx}_json",
+                                )
+
+                    with dl_c3:
+                        st.markdown(
+                            f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{escape_html(tr("sec_export_formulation"))}</div>',
+                            unsafe_allow_html=True,
+                        )
+                        st.download_button(
+                            tr("btn_dl_doe_xlsx"),
+                            data=cached_generate_doe_plan_xlsx(campaign.formulation_plan),
+                            file_name="Electrolyte_Formulation_DoE_Plan.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                            key="tab5_btn_dl_doe_xlsx",
+                            help="Microsoft Excel spreadsheet of formulation DoE design points.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_doe_docx"),
+                            data=cached_generate_doe_plan_docx(campaign.formulation_plan),
+                            file_name="Electrolyte_Formulation_DoE_Plan.docx",
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            width="stretch",
+                            key="tab5_btn_dl_doe_docx",
+                            help="Microsoft Word document of formulation DoE plan.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_doe_txt"),
+                            data=cached_generate_doe_plan_txt(campaign.formulation_plan),
+                            file_name="Electrolyte_Formulation_DoE_Plan.txt",
+                            mime="text/plain",
+                            width="stretch",
+                            key="tab5_btn_dl_doe_txt",
+                            help="Plain text formulation DoE plan.",
+                        )
+                        st.download_button(
+                            tr("btn_dl_doe"),
+                            data=cached_doe_plan_json(campaign.formulation_plan),
+                            file_name="Electrolyte_Formulation_DoE_Plan.json",
+                            mime="application/json",
+                            width="stretch",
+                            key="tab5_btn_dl_doe_json",
+                            help="Machine JSON data of formulation DoE plan.",
+                        )
+                        # Export per-round formulation plans strictly from in-memory campaign state (zero stale disk reads)
+                        if len(campaign.formulation_plans) > 1:
+                            for r_idx, r_plan in enumerate(campaign.formulation_plans):
+                                r_num = int(getattr(r_plan, "iteration_round", r_idx))
+                                st.download_button(
+                                    f"💾 Round {r_num} Plan (.json)",
+                                    data=cached_doe_plan_json(r_plan),
+                                    file_name=f"Electrolyte_Formulation_DoE_Plan_Round_{r_num}.json",
+                                    mime="application/json",
+                                    width="stretch",
+                                    key=f"tab5_btn_dl_doe_r{r_num}_{r_idx}_json",
+                                )
+                        if not is_demo:
+                            snap_dict_t5 = MAPOrchestrator().export_campaign_snapshot(
+                                anchor=campaign.formulation_plans[0].anchor,
+                                observations=campaign.observations,
+                                constraints=campaign.constraints,
+                                round_plans=campaign.formulation_plans,
+                                round_schedules=campaign.dispensing_schedules,
+                                target_salt=campaign.target_salt,
+                                objectives=get_default_objectives(str(st.session_state.get("bo_objective_profile", "Zn||Zn"))),
+                                al_strategy=str(st.session_state.get("al_strategy_code", "balanced")),
+                                metadata=campaign.metadata,
+                            )
+                            st.download_button(
+                                f"💾 {tr('tab3_btn_save_snapshot')}",
+                                data=json.dumps(snap_dict_t5, indent=2),
+                                file_name=f"{campaign.campaign_id}_snapshot.json",
+                                mime="application/json",
+                                width="stretch",
+                                key="tab5_btn_dl_wetlab_snapshot_json",
+                            )
+
+                    with dl_c4:
+                        st.markdown(
+                            f'<div class="dl-center-col-header" style="min-height: 2.75rem; display: flex; align-items: flex-end; font-weight: 700; margin-bottom: 6px; line-height: 1.25;">{escape_html(tr("sec_export_interactive"))}</div>',
+                            unsafe_allow_html=True,
+                        )
+                        if best and best.analysis_report:
+                            best_html_dl = cached_render_analysis_report_html(best.analysis_report)
+                            st.download_button(
+                                tr("btn_dl_html_dashboard"),
+                                data=best_html_dl,
+                                file_name="Zinc_Battery_Electrochemical_Analysis_Dashboard.html",
+                                mime="text/html",
+                                width="stretch",
+                                key="tab5_btn_dl_html_dashboard",
+                                help="Interactive Plotly HTML standalone dashboard viewable in any web browser.",
+                            )
+                            st.download_button(
+                                tr("btn_dl_dataset_xlsx"),
+                                data=cached_generate_electrochemical_dataset_xlsx(best.analysis_report),
+                                file_name=f"{best.sample_id}_Champion_Clean_Dataset.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                width="stretch",
+                                key="tab5_btn_dl_dataset_xlsx",
+                                help=tr("help_dl_dataset_xlsx"),
+                            )
+                            st.download_button(
+                                tr("btn_dl_dataset_csv"),
+                                data=cached_generate_electrochemical_dataset_csv(best.analysis_report),
+                                file_name=f"{best.sample_id}_Champion_Clean_Timeseries.csv",
+                                mime="text/csv",
+                                width="stretch",
+                                key="tab5_btn_dl_dataset_csv",
+                                help=tr("help_dl_dataset_csv"),
+                            )
+                        else:
+                            st.caption("Upload and commit a raw cycler file for the champion sample in Tab 4 to enable its standalone HTML dashboard and timeseries dataset exports.")
+
+            # Embedded standalone HTML preview via modern Streamlit 1.68 st.iframe (with accessible alt=)
+            if best and best.analysis_report:
+                best_report_html = cached_render_analysis_report_html(best.analysis_report)
+                st.markdown(f'<div class="section-title">{escape_html(tr("sec_html_preview"))}</div>', unsafe_allow_html=True)
+                st.iframe(
+                    best_report_html,
+                    height=650,
+                    width="stretch",
+                    alt=f"Interactive standalone electrochemical characterization report for champion sample {best.sample_id}",
+                )
         else:
             if is_demo:
                 st.info("Run an automated experiment in Tab 1 to generate executive reports and download artifacts.")

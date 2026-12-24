@@ -1157,6 +1157,39 @@ def _extract_cell_summary_columns(c: FormulatedCellResult) -> Tuple[Any, Any, st
     fail_mode = "None"
     rep = c.analysis_report
     if rep is None:
+        meta = getattr(c, "metadata", None) or {}
+        if isinstance(meta, dict):
+            objs = meta.get("objectives") if isinstance(meta.get("objectives"), dict) else {}
+            if "active_lifespan_hours" in objs or "mean_overpotential_mv" in objs:
+                act_h = _round_or_na(objs.get("active_lifespan_hours"), 1)
+                overpot = _round_or_na(objs.get("mean_overpotential_mv"), 1)
+            elif "average_ce_percent" in objs or "mean_nucleation_overpotential_mv" in objs:
+                act_h = _fmt_num(objs.get("average_ce_percent"), ".1f", "% CE")
+                overpot = _round_or_na(objs.get("mean_nucleation_overpotential_mv"), 1)
+            elif "capacity_retention_percent" in objs:
+                act_h = _fmt_num(objs.get("capacity_retention_percent"), ".1f", "% ret")
+                overpot = _fmt_num(objs.get("average_energy_efficiency_percent"), ".1f", "% EE")
+            elif "asr_rct_ohm_cm2" in objs or "charge_transfer_resistance_rct_ohm" in objs:
+                rs_v = (
+                    objs.get("asr_rs_ohm_cm2")
+                    if objs.get("asr_rs_ohm_cm2") is not None
+                    else objs.get("solution_resistance_rs_ohm")
+                )
+                rct_v = (
+                    objs.get("asr_rct_ohm_cm2")
+                    if objs.get("asr_rct_ohm_cm2") is not None
+                    else objs.get("charge_transfer_resistance_rct_ohm")
+                )
+                act_h = _fmt_num(rs_v, ".2f", " Ω Rs")
+                overpot = _fmt_num(rct_v, ".2f", " Ω Rct")
+            elif "electrochemical_stability_window_v" in objs:
+                act_h = _fmt_num(objs.get("electrochemical_stability_window_v"), ".2f", " V ESW")
+                overpot = _fmt_num(objs.get("corrosion_current_jcorr_ma_cm2"), ".4f", " mA/cm²")
+            elif "peak_separation_delta_ep_mv" in objs or "nucleation_overpotential_mv" in objs:
+                act_h = _fmt_num(objs.get("peak_separation_delta_ep_mv"), ".1f", " mV ΔEp")
+                overpot = _fmt_num(objs.get("nucleation_overpotential_mv"), ".1f", " mV η_nuc")
+            if meta.get("failure_mode"):
+                fail_mode = _format_failure_mode(meta.get("failure_mode"))
         return act_h, overpot, fail_mode
 
     if rep.symmetric_cell is not None:
