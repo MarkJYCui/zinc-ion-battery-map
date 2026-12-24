@@ -550,11 +550,11 @@ def _render_post_extraction_reminder_dialog(is_demo_mode: bool = True):
     _dialog_content()
 
 
-def _render_upload_popover(key_suffix: str = "t1", use_container_width: bool = True):
+def _render_upload_popover(key_suffix: str = "t1", width: str = "stretch"):
     """Render the Standalone Custom Additive List Upload popover with multi-format parsing and template downloads."""
     with st.popover(
         f"📤 {tr('btn_upload_additives')}",
-        width="stretch" if use_container_width else "content",
+        width=width,
         key=f"upload_additives_popover_{key_suffix}",
         help="Import up to 5,000 additives from .csv, .tsv, .xlsx, .txt, .json, or .sdf with auto-deduplication"
     ):
@@ -1573,7 +1573,7 @@ def render_two_tier_card_deck(
                         st.session_state["ai_suggested_additives"] = t2_c
                         st.session_state["suggested_candidates"] = t2_c
                         st.rerun()
-            _render_upload_popover(key_suffix="t1_empty", use_container_width=False)
+            _render_upload_popover(key_suffix="t1_empty", width="content")
         else:
             # 1. Quick Dropdown Menu (Prominent & Visible by Default at Top)
             cur_active_name = st.session_state.get("selected_tier1_name") or st.session_state.get("selected_additive_name", "")
@@ -1946,7 +1946,7 @@ def render_two_tier_card_deck(
 
             # 📤 Upload Additives Popover
             with col_t1_up:
-                _render_upload_popover(key_suffix="t1", use_container_width=True)
+                _render_upload_popover(key_suffix="t1", width="stretch")
 
             picked_cand_t1 = tier1_candidates[t1_choice]
             with st.container(key="tier1_exploratory_notice_slot"):

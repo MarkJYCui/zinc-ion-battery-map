@@ -340,15 +340,39 @@ def test_full_campaign_end_to_end_orchestration(tmp_path):
     assert result.best_candidate.performance_score >= max(c.performance_score for c in result.cell_results)
 
 
-def test_full_campaign_with_live_query_discovery(tmp_path):
+def test_full_campaign_with_live_query_discovery(tmp_path, monkeypatch):
     """
-    Verify complete closed-loop Phase 1 -> Phase 2 -> Phase 3 starting from a natural-language query:
-    - Runs Phase 1 discovery with query="sorbitol".
+    Verify complete offline closed-loop Phase 1 -> Phase 2 -> Phase 3 starting from a query:
+    - Mocks LiteratureDiscoveryEngine with isolated synthetic fixtures (zero live network egress).
     - Flows directly into Phase 2 formulation and robotic dispensing.
     - Flows directly into Phase 3 characterization, failure-aware windowing, and Pareto selection.
     - Asserts full campaign completion with Pareto frontier candidate identified.
     """
-    output_dir = tmp_path / "campaign_query_live"
+    from discovery.literature_engine import LiteratureDiscoveryEngine
+    from tests.fixtures.synthetic_literature import (
+        make_synthetic_extraction,
+        query_synthetic_test_papers,
+    )
+
+    syn_ext = make_synthetic_extraction(
+        additive_name="D-Sorbitol",
+        smiles="O[C@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO",
+        conc_value=15.0,
+        conc_unit="mM",
+        baseline_electrolyte="2 M ZnSO4",
+    )
+    monkeypatch.setattr(
+        LiteratureDiscoveryEngine,
+        "search_literature",
+        lambda self, query, limit=5: query_synthetic_test_papers(query=query, limit=limit),
+    )
+    monkeypatch.setattr(
+        LiteratureDiscoveryEngine,
+        "process_paper_text",
+        lambda self, paper_metadata, text: syn_ext,
+    )
+
+    output_dir = tmp_path / "campaign_query_offline"
     orchestrator = MAPOrchestrator(output_dir=output_dir)
 
     result = orchestrator.run_full_campaign(
@@ -357,6 +381,7 @@ def test_full_campaign_with_live_query_discovery(tmp_path):
         doe_method="lhs",
         num_samples=5,
         use_benchmark=True,
+        no_html=True,
         seed=42,
     )
 
@@ -1245,5 +1270,494 @@ def test_t9_a1_13_parent_electrolyte_override_and_slugified_campaign_id(tmp_path
     assert "(" not in camp_override.campaign_id
     assert "/" not in camp_override.campaign_id
     assert " " not in camp_override.campaign_id
+
+
+# ==============================================================================
+# 7. Stage 3 Micro-Task T14 Comprehensive End-to-End Coverage
+#    (CCD + Sobol + 3-Round Constrained BO, All 6 Techniques, Cycle-1 None Shorts,
+#     Right-Censored Survivors, Multi-Round Wet-Lab Ask/Tell Snapshot Round-Trips)
+# ==============================================================================
+
+@pytest.mark.parametrize(
+    "doe_method,al_strategy",
+    [
+        ("ccd", "exploration"),
+        ("sobol", "balanced"),
+        ("sobol", "refine"),
+    ],
+)
+def test_t14_ccd_and_sobol_3round_constrained_bo_zero_oversaturated_warnings(
+    tmp_path, doe_method, al_strategy
+):
+    """
+    Verify CCD + Sobol initial designs feeding into a 3-round constrained BO closed loop
+    across exploration/balanced/refine strategies with locked stocks & 5.0 uL floor:
+    - Zero OversaturatedFormulationWarning warnings.
+    - All Round 0/1/2 vials physically feasible with conserved volume & >= 5.0 uL floor.
+    - Non-colliding OT-2 coordinates across all 3 rounds and BO diagnostics recorded on R1 & R2.
+    """
+    import warnings
+    from core.exceptions import OversaturatedFormulationWarning
+    from core.formulation_utils import is_point_feasible
+    from tests.fixtures.synthetic_literature import make_synthetic_extraction
+
+    ext_file = tmp_path / f"syn_{doe_method}_{al_strategy}.json"
+    ext_file.write_text(make_synthetic_extraction().model_dump_json(indent=2), encoding="utf-8")
+
+    orchestrator = MAPOrchestrator(output_dir=tmp_path / f"bo3_{doe_method}_{al_strategy}")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        campaign = orchestrator.run_closed_loop_campaign(
+            from_extraction=ext_file,
+            target_salt="Zn(OTf)2",
+            doe_method=doe_method,
+            initial_samples=4,
+            max_iterations=3,
+            samples_per_iteration=3,
+            al_strategy=al_strategy,
+            additive_stock_conc_mM=100.0,
+            salt_stock_conc_M=3.0,
+            total_volume_uL=2000.0,
+            enforce_stock_balance=True,
+            enforce_min_pipette=True,
+            use_benchmark=True,
+            no_html=True,
+            seed=42,
+        )
+
+    oversat = [w for w in caught if issubclass(w.category, OversaturatedFormulationWarning)]
+    assert len(oversat) == 0, f"Unexpected OversaturatedFormulationWarning: {[str(w.message) for w in oversat]}"
+
+    assert campaign.total_iterations == 3
+    assert len(campaign.formulation_plans) == 3
+    assert len(campaign.dispensing_schedules) == 3
+    assert campaign.formulation_plans[0].method == doe_method
+    assert campaign.formulation_plans[1].method == "bayesian"
+    assert campaign.formulation_plans[2].method == "bayesian"
+    assert "bo_diagnostics" in (campaign.formulation_plans[1].metadata or {})
+    assert "bo_diagnostics" in (campaign.formulation_plans[2].metadata or {})
+
+    # Zero coordinate collisions across all 3 rounds
+    all_vials = campaign.dispensing_schedule.vials
+    vial_ids = [v.vial_id for v in all_vials]
+    assert len(vial_ids) == len(set(vial_ids))
+    assert len(all_vials) == len(campaign.cell_results)
+
+    # Every BO-proposed vial (Rounds 1 & 2) obeys locked-stock & 5.0 uL feasibility
+    r0_count = len(campaign.formulation_plans[0].formulations)
+    for v in all_vials[r0_count:]:
+        assert v.is_feasible is True
+        assert is_point_feasible(v.additive_conc_mM, v.salt_conc_M, campaign.constraints)
+        assert v.additive_stock_uL + v.salt_stock_uL + v.water_uL == pytest.approx(2000.0, abs=0.5)
+        for vol in (v.additive_stock_uL, v.salt_stock_uL, v.water_uL):
+            assert vol == 0.0 or vol >= 5.0 - 1e-6
+
+    assert campaign.best_candidate is not None
+    assert len(campaign.pareto_optimal_candidates) >= 1
+
+
+def test_t14_solubility_capping_enforced_inside_3round_adaptive_bo_loop(tmp_path):
+    """Verify sparingly soluble additive (4-Phenylphenol) stays strictly below Delaney ESOL 80% cap across all 3 BO rounds."""
+    import warnings
+    from core.exceptions import OversaturatedFormulationWarning
+
+    orchestrator = MAPOrchestrator(output_dir=tmp_path / "esol_capped_bo3")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        campaign = orchestrator.run_closed_loop_campaign(
+            additive_name="4-Phenylphenol",
+            published_conc_mM=10.0,
+            smiles="Oc1ccc(-c2ccccc2)cc1",
+            parent_electrolyte="2 M ZnSO4",
+            target_salt="ZnSO4",
+            doe_method="sobol",
+            initial_samples=4,
+            max_iterations=3,
+            samples_per_iteration=2,
+            use_benchmark=True,
+            no_html=True,
+            seed=7,
+        )
+
+    oversat = [w for w in caught if issubclass(w.category, OversaturatedFormulationWarning)]
+    assert len(oversat) == 0
+
+    anchor = campaign.formulation_plans[0].anchor
+    assert anchor.is_capped_by_solubility is True
+    assert anchor.solubility_ceiling_mM is not None
+    for cell in campaign.cell_results:
+        assert cell.additive_conc_mM <= anchor.solubility_ceiling_mM + 1e-4
+
+
+def test_t14_all_six_electrochemical_techniques_end_to_end(tmp_path):
+    """
+    Verify MAPOrchestrator.run_analysis end-to-end across ALL 6 supported techniques:
+    Symmetric, Asymmetric (Zn||Cu), Full Cell, LSV, EIS, and CV (with no_html=True).
+    """
+    orchestrator = MAPOrchestrator(output_dir=tmp_path / "all_6_techs")
+
+    # 1. Galvanostatic Symmetric (Zn||Zn)
+    symm_csv = tmp_path / "symm_cell.csv"
+    create_benchmark_cycler_file(
+        symm_csv, duration_hours=60.0, short_at_hour=40.0, plateau_voltage_v=0.032, current_ma=1.131
+    )
+    rep_symm = orchestrator.run_analysis(symm_csv, technique="galvanostatic_symmetric", sample_id="T_SYMM", no_html=True)
+    assert rep_symm.symmetric_cell is not None
+    assert rep_symm.symmetric_cell.short_circuit_detected is True
+    assert rep_symm.visualization_html_path is None
+
+    # 2. Galvanostatic Asymmetric (Zn||Cu)
+    asymm_rows = ["Time(s),Voltage(V),Current(mA),Cycle_Index"]
+    t_cur = 0.0
+    for cyc in range(1, 4):
+        # Plating half-cycle (negative current, 600 s, nucleation dip then plateau)
+        for step in range(10):
+            v = -0.085 if step == 0 else -0.038
+            asymm_rows.append(f"{t_cur:.1f},{v:.4f},-1.0000,{cyc}")
+            t_cur += 60.0
+        # Stripping half-cycle (positive current, ~588 s -> ~98% CE, climbs to 0.5 V cutoff)
+        for step in range(10):
+            v = 0.035 if step < 8 else (0.20 if step == 8 else 0.50)
+            asymm_rows.append(f"{t_cur:.1f},{v:.4f},0.9800,{cyc}")
+            t_cur += 60.0
+    asymm_csv = tmp_path / "asymm_zncu.csv"
+    asymm_csv.write_text("\n".join(asymm_rows) + "\n", encoding="utf-8")
+    rep_asymm = orchestrator.run_analysis(asymm_csv, technique="galvanostatic_asymmetric", sample_id="T_ASYMM", no_html=True)
+    assert rep_asymm.asymmetric_cell is not None
+    assert rep_asymm.asymmetric_cell.total_cycles >= 2
+    assert rep_asymm.asymmetric_cell.average_ce_percent is not None
+    assert 90.0 <= rep_asymm.asymmetric_cell.average_ce_percent <= 101.0
+
+    # 3. Galvanostatic Full Cell (Zn||Cathode)
+    fc_rows = ["Time(s),Voltage(V),Current(mA),Capacity(mAh),Cycle_Index"]
+    t_fc = 0.0
+    for cyc in range(1, 4):
+        for step, v in enumerate(np.linspace(1.10, 1.80, 12)):
+            fc_rows.append(f"{t_fc:.1f},{v:.4f},1.0000,{step * 0.02:.4f},{cyc}")
+            t_fc += 60.0
+        for step, v in enumerate(np.linspace(1.80, 0.85, 12)):
+            fc_rows.append(f"{t_fc:.1f},{v:.4f},-0.9800,{step * 0.0195:.4f},{cyc}")
+            t_fc += 60.0
+    fc_csv = tmp_path / "full_cell.csv"
+    fc_csv.write_text("\n".join(fc_rows) + "\n", encoding="utf-8")
+    rep_fc = orchestrator.run_analysis(fc_csv, technique="galvanostatic_full_cell", sample_id="T_FC", no_html=True)
+    assert rep_fc.full_cell is not None
+    assert rep_fc.full_cell.total_cycles >= 2
+    assert rep_fc.full_cell.capacity_retention_percent is not None
+
+    # 4. Linear Sweep Voltammetry (LSV)
+    v_lsv = np.linspace(-0.40, 0.25, 80)
+    i_lsv = 0.02 * (np.exp((v_lsv + 0.08) * 14.0) - np.exp(-(v_lsv + 0.08) * 14.0))
+    lsv_csv = tmp_path / "lsv_scan.csv"
+    lsv_csv.write_text(
+        "Time(s),Voltage(V),Current(mA)\n"
+        + "\n".join(f"{k:.1f},{v:.5f},{c:.6f}" for k, (v, c) in enumerate(zip(v_lsv, i_lsv)))
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_lsv = orchestrator.run_analysis(lsv_csv, technique="lsv", sample_id="T_LSV", no_html=True)
+    assert rep_lsv.lsv is not None
+    assert rep_lsv.lsv.corrosion_potential_ecorr_v is not None
+
+    # 5. Electrochemical Impedance Spectroscopy (EIS — Gamry .DTA semicircle)
+    freqs = np.logspace(5, 0, 25)
+    rs, rct, c_dl = 3.0, 25.0, 1e-5
+    omega = 2.0 * np.pi * freqs
+    z_complex = rs + rct / (1.0 + 1j * omega * rct * c_dl)
+    eis_lines = [
+        "EXPLAIN",
+        "TAG\tEISPOT",
+        "ZCURVE\tTABLE",
+        "Pt\tTime\tFreq\tZreal\tZimag\tZsig\tZmod\tZphz",
+        "#\ts\tHz\tohm\tohm\tV\tohm\tdeg",
+    ]
+    for idx, (f_hz, zc) in enumerate(zip(freqs, z_complex)):
+        eis_lines.append(
+            f"{idx}\t{idx * 0.5:.1f}\t{f_hz:.4f}\t{zc.real:.4f}\t{zc.imag:.4f}\t0.01\t{abs(zc):.4f}\t{np.angle(zc, deg=True):.2f}"
+        )
+    eis_dta = tmp_path / "eis_randles.dta"
+    eis_dta.write_text("\n".join(eis_lines) + "\n", encoding="utf-8")
+    rep_eis = orchestrator.run_analysis(eis_dta, technique="eis", sample_id="T_EIS", no_html=True)
+    assert rep_eis.eis is not None
+    assert rep_eis.eis.solution_resistance_rs_ohm == pytest.approx(rs, abs=1.0)
+    assert rep_eis.eis.charge_transfer_resistance_rct_ohm == pytest.approx(rct, abs=3.0)
+
+    # 6. Cyclic Voltammetry (CV)
+    v_fwd = np.linspace(0.45, -0.25, 60)
+    v_rev = np.linspace(-0.25, 0.45, 60)
+    v_cv = np.concatenate([v_fwd, v_rev])
+    i_fwd = -4.5 * np.exp(-((v_fwd + 0.14) / 0.05) ** 2)
+    i_rev = 4.2 * np.exp(-((v_rev - 0.12) / 0.05) ** 2)
+    i_cv = np.concatenate([i_fwd, i_rev])
+    cv_csv = tmp_path / "cv_zncu.csv"
+    cv_csv.write_text(
+        "Time(s),Voltage(V),Current(mA)\n"
+        + "\n".join(f"{k:.1f},{v:.5f},{c:.5f}" for k, (v, c) in enumerate(zip(v_cv, i_cv)))
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_cv = orchestrator.run_analysis(cv_csv, technique="cv", sample_id="T_CV", no_html=True)
+    assert rep_cv.cv is not None
+    assert rep_cv.cv.anodic_peak_potential_epa_v is not None
+    assert rep_cv.cv.cathodic_peak_potential_epc_v is not None
+
+
+def test_t14_cycle1_none_metric_short_and_right_censored_survivor_through_bo(tmp_path):
+    """
+    End-to-end verification of Cycle-1 immediate shorts (`mean_overpotential_mv=None`) and
+    right-censored survivors (`short_circuit_detected=False`) parsed from real cycler CSVs
+    and fed into constrained BO (`suggest_next_batch`) & `compute_pareto_frontier`.
+    """
+    from map_orchestrator import compute_cell_performance_score
+    from models import FormulationConstraints, OptimizationObservation
+    from tests.fixtures.synthetic_literature import make_synthetic_extraction
+
+    orchestrator = MAPOrchestrator(output_dir=tmp_path / "short_and_censored")
+
+    # 1. Real CSV with Cycle-1 immediate ohmic short (< 1 mV flatline from t=0)
+    short_csv = tmp_path / "S01_cycle1_short.csv"
+    short_rows = ["Time(s),Voltage(V),Current(mA),Cycle_Index"]
+    for step in range(120):
+        t_s = float(step * 60)
+        cyc = 1 if step < 60 else 2
+        curr = 1.131 if (step % 60) < 30 else -1.131
+        volt = 0.0005 if curr > 0 else -0.0005
+        short_rows.append(f"{t_s:.1f},{volt:.5f},{curr:.4f},{cyc}")
+    short_csv.write_text("\n".join(short_rows) + "\n", encoding="utf-8")
+
+    rep_short = orchestrator.run_analysis(
+        short_csv, technique="galvanostatic_symmetric", sample_id="S01", no_html=True
+    )
+    assert rep_short.symmetric_cell is not None
+    assert rep_short.symmetric_cell.short_circuit_detected is True
+    assert rep_short.symmetric_cell.active_cycling_metrics["active_cycles"] == 0
+    assert rep_short.symmetric_cell.active_cycling_metrics["active_lifespan_hours"] == 0.0
+    assert rep_short.symmetric_cell.active_cycling_metrics["mean_overpotential_mv"] is None
+    assert compute_cell_performance_score(rep_short) == 0.0
+
+    # 2. Real CSV with healthy right-censored survivor (100 h stable cycling, no short)
+    surv_csv = tmp_path / "S02_survivor.csv"
+    create_benchmark_cycler_file(
+        surv_csv, duration_hours=100.0, short_at_hour=None, plateau_voltage_v=0.028, current_ma=1.131
+    )
+    rep_surv = orchestrator.run_analysis(
+        surv_csv, technique="galvanostatic_symmetric", sample_id="S02", no_html=True
+    )
+    assert rep_surv.symmetric_cell is not None
+    assert rep_surv.symmetric_cell.short_circuit_detected is False
+    assert rep_surv.symmetric_cell.active_cycling_metrics["active_lifespan_hours"] >= 95.0
+    assert rep_surv.symmetric_cell.active_cycling_metrics["mean_overpotential_mv"] == pytest.approx(28.0, abs=3.0)
+    assert compute_cell_performance_score(rep_surv) > 50.0
+
+    # 3. Real CSV with mid-run viable failure (65 h) + second viable cell (45 h)
+    mid_csv = tmp_path / "S03_mid.csv"
+    create_benchmark_cycler_file(
+        mid_csv, duration_hours=100.0, short_at_hour=65.0, plateau_voltage_v=0.036, current_ma=1.131
+    )
+    rep_mid = orchestrator.run_analysis(
+        mid_csv, technique="galvanostatic_symmetric", sample_id="S03", no_html=True
+    )
+
+    plan0, sched0 = orchestrator.run_formulation(
+        extraction=make_synthetic_extraction(),
+        target_salt="Zn(OTf)2",
+        method="sobol",
+        num_samples=4,
+        additive_stock_conc_mM=100.0,
+        salt_stock_conc_M=3.0,
+        seed=42,
+    )
+    constraints = FormulationConstraints.from_anchor(
+        anchor=plan0.anchor,
+        salt_range=tuple(plan0.target_salt_molarity_range),
+        additive_stock_conc_mM=sched0.additive_stock_conc_mM,
+        salt_stock_conc_M=sched0.salt_stock_conc_M,
+        total_volume_uL=sched0.total_volume_per_vial_uL,
+    )
+
+    # Verify Cycle-1 None-metric short is excluded from Pareto frontier
+    cells = [
+        FormulatedCellResult(
+            sample_id="S01", vial_id="A1", additive_conc_mM=plan0.formulations[0].additive_conc_mM,
+            salt_conc_M=plan0.formulations[0].salt_conc_M, analysis_report=rep_short,
+            performance_score=compute_cell_performance_score(rep_short), status="completed",
+        ),
+        FormulatedCellResult(
+            sample_id="S02", vial_id="A2", additive_conc_mM=plan0.formulations[1].additive_conc_mM,
+            salt_conc_M=plan0.formulations[1].salt_conc_M, analysis_report=rep_surv,
+            performance_score=compute_cell_performance_score(rep_surv), status="completed",
+        ),
+        FormulatedCellResult(
+            sample_id="S03", vial_id="A3", additive_conc_mM=plan0.formulations[2].additive_conc_mM,
+            salt_conc_M=plan0.formulations[2].salt_conc_M, analysis_report=rep_mid,
+            performance_score=compute_cell_performance_score(rep_mid), status="completed",
+        ),
+    ]
+    pareto, best = orchestrator.compute_pareto_frontier(cells)
+    assert all(c.sample_id != "S01" for c in pareto)
+    assert best is not None and best.sample_id == "S02"
+
+    # Build Observations directly from reports (Cycle-1 short None-metric + right-censored survivor)
+    obs = [
+        OptimizationObservation.from_cell_result(cells[0]),
+        OptimizationObservation.from_cell_result(cells[1]).model_copy(
+            update={"is_censored": True, "censor_bound_hours": 100.0, "status": "censored"}
+        ),
+        OptimizationObservation.from_cell_result(cells[2]),
+        OptimizationObservation(
+            sample_id="S04", vial_id="A4", iteration_round=0,
+            additive_conc_mM=plan0.formulations[3].additive_conc_mM,
+            salt_conc_M=plan0.formulations[3].salt_conc_M,
+            objectives={"active_lifespan_hours": 80.0, "mean_overpotential_mv": 31.0},
+            performance_score=49.38, status="viable", is_viable=True, data_origin="wet_lab",
+        ),
+    ]
+    assert obs[0].is_viable is False and obs[0].objectives["mean_overpotential_mv"] is None
+    assert obs[1].is_censored is True
+
+    # Ask next batch through constrained BO with Tobit-EM censoring + GP viability gate
+    plan1, sched1, diag1 = orchestrator.suggest_next_batch(
+        anchor=plan0.anchor,
+        observations=obs,
+        constraints=constraints,
+        batch_size=3,
+        al_strategy="balanced",
+        existing_vials=sched0.vials,
+        seed=42,
+    )
+    assert len(plan1.formulations) == 3
+    assert all(v.is_feasible for v in sched1.vials)
+    assert len(diag1.candidates) == 3
+
+
+def test_t14_multiround_wetlab_ask_tell_snapshot_roundtrip_sobol_to_bo(tmp_path):
+    """
+    Verify 3-round multi-session wet-lab Ask/Tell workflow with portable JSON snapshots:
+    Round 0 (Sobol) -> Tell mixed viable/short/censored -> export/import snapshot ->
+    Round 1 Ask (exploration) -> Tell -> export/import snapshot -> Round 2 Ask (refine).
+    """
+    import warnings
+    from core.exceptions import OversaturatedFormulationWarning
+    from models import FormulationConstraints, OptimizationObservation, WetLabCampaignSnapshot
+    from tests.fixtures.synthetic_literature import make_synthetic_extraction
+
+    orchestrator = MAPOrchestrator(output_dir=tmp_path / "wetlab_3round")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        plan0, sched0 = orchestrator.run_formulation(
+            extraction=make_synthetic_extraction(),
+            target_salt="Zn(OTf)2",
+            method="sobol",
+            num_samples=4,
+            additive_stock_conc_mM=100.0,
+            salt_stock_conc_M=3.0,
+            total_volume_uL=2000.0,
+            seed=42,
+        )
+        constraints = FormulationConstraints.from_anchor(
+            anchor=plan0.anchor,
+            salt_range=tuple(plan0.target_salt_molarity_range),
+            additive_stock_conc_mM=sched0.additive_stock_conc_mM,
+            salt_stock_conc_M=sched0.salt_stock_conc_M,
+            total_volume_uL=sched0.total_volume_per_vial_uL,
+        )
+        obs_r0 = [
+            OptimizationObservation(
+                sample_id=pt.sample_id,
+                vial_id=sched0.vials[i].vial_id,
+                iteration_round=0,
+                additive_conc_mM=pt.additive_conc_mM,
+                salt_conc_M=pt.salt_conc_M,
+                objectives={
+                    "active_lifespan_hours": [0.0, 85.0, 120.0, 150.0][i],
+                    "mean_overpotential_mv": [None, 34.0, 28.0, 25.0][i],
+                },
+                performance_score=[0.0, 50.6, 76.9, 100.0][i],
+                status=["shorted", "viable", "viable", "censored"][i],
+                is_viable=[False, True, True, True][i],
+                is_censored=[False, False, False, True][i],
+                censor_bound_hours=[None, None, None, 150.0][i],
+                data_origin="wet_lab",
+            )
+            for i, pt in enumerate(plan0.formulations)
+        ]
+
+        # Round 1 Ask (exploration) + snapshot export/import
+        plan1, sched1, _ = orchestrator.suggest_next_batch(
+            anchor=plan0.anchor,
+            observations=obs_r0,
+            constraints=constraints,
+            batch_size=2,
+            al_strategy="exploration",
+            existing_vials=sched0.vials,
+            iteration_round=1,
+            seed=101,
+        )
+        snap1_path = tmp_path / "wetlab_3round" / "week1_snapshot.json"
+        orchestrator.export_campaign_snapshot(
+            filepath=snap1_path,
+            anchor=plan0.anchor,
+            observations=obs_r0,
+            constraints=constraints,
+            round_plans=[plan0, plan1],
+            round_schedules=[sched0, sched1],
+            al_strategy="exploration",
+        )
+        snap1 = orchestrator.import_campaign_snapshot(snap1_path)
+        assert isinstance(snap1, WetLabCampaignSnapshot)
+        assert len(snap1.existing_vials) == 6
+
+        # Tell Round 1 results -> Round 2 Ask (refine) + snapshot export/import from string
+        obs_r1 = [
+            OptimizationObservation(
+                sample_id=pt.sample_id,
+                vial_id=sched1.vials[i].vial_id,
+                iteration_round=1,
+                additive_conc_mM=pt.additive_conc_mM,
+                salt_conc_M=pt.salt_conc_M,
+                objectives={"active_lifespan_hours": [135.0, 160.0][i], "mean_overpotential_mv": [27.0, 24.0][i]},
+                performance_score=[87.7, 108.1][i],
+                status="viable",
+                is_viable=True,
+                data_origin="wet_lab",
+            )
+            for i, pt in enumerate(plan1.formulations)
+        ]
+        all_obs = list(snap1.observations) + obs_r1
+        plan2, sched2, diag2 = orchestrator.suggest_next_batch(
+            anchor=snap1.anchor,
+            observations=all_obs,
+            constraints=snap1.constraints,
+            batch_size=2,
+            al_strategy="refine",
+            existing_vials=snap1.existing_vials,
+            iteration_round=2,
+            seed=202,
+        )
+        snap2_path = tmp_path / "wetlab_3round" / "week2_snapshot.json"
+        orchestrator.export_campaign_snapshot(
+            filepath=snap2_path,
+            anchor=snap1.anchor,
+            observations=all_obs,
+            constraints=snap1.constraints,
+            round_plans=[*snap1.round_plans, plan2],
+            round_schedules=[*snap1.round_schedules, sched2],
+            al_strategy="refine",
+        )
+        raw_snap2 = snap2_path.read_text(encoding="utf-8")
+        assert "processed_data" not in raw_snap2 and "voltage_v" not in raw_snap2
+        snap2 = orchestrator.import_campaign_snapshot(raw_snap2)
+
+    oversat = [w for w in caught if issubclass(w.category, OversaturatedFormulationWarning)]
+    assert len(oversat) == 0
+    assert len(snap2.round_plans) == 3
+    assert len(snap2.round_schedules) == 3
+    assert len(snap2.existing_vials) == 8
+    all_vial_ids = [v.vial_id for v in snap2.existing_vials]
+    assert len(all_vial_ids) == len(set(all_vial_ids))
+    assert [pt.sample_id for pt in plan2.formulations] == ["S07", "S08"]
+    assert all(v.is_feasible for v in sched2.vials)
+    assert len(diag2.candidates) == 2
+
 
 
