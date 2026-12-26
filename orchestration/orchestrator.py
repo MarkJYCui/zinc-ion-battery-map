@@ -244,6 +244,9 @@ class MAPOrchestrator:
         time_window: Optional[List[float]] = None,
         trim_post_failure: bool = False,
         *,
+        polarization_cutoff_v: Optional[float] = None,
+        short_circuit_threshold_mv: Optional[float] = None,
+        plating_polarity: Optional[int] = None,
         config: Optional[AnalysisConfig] = None,
     ) -> ElectrochemicalAnalysisReport:
         """
@@ -270,6 +273,9 @@ class MAPOrchestrator:
                 max_cycles=max_cycles,
                 time_window=time_window,
                 trim_post_failure=trim_post_failure,
+                polarization_cutoff_v=polarization_cutoff_v,
+                short_circuit_threshold_mv=short_circuit_threshold_mv,
+                plating_polarity=plating_polarity,
             )
         )
 
@@ -295,6 +301,9 @@ class MAPOrchestrator:
             trim_post_failure=cfg.trim_post_failure,
             sample_id=cfg.sample_id,
             file_source=cfg.file_source,
+            polarization_cutoff_v=cfg.polarization_cutoff_v,
+            short_circuit_threshold_mv=cfg.short_circuit_threshold_mv,
+            plating_polarity=cfg.plating_polarity,
         )
 
         if cfg.sample_id:

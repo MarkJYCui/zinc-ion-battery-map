@@ -26,7 +26,10 @@ from models import (
 )
 from optimization.synthetic_oracle import OracleEvaluation, SyntheticElectrolyteOracle
 from orchestration.configs import ProgressCallback
-from orchestration.scoring import compute_cell_performance_score
+from orchestration.scoring import (
+    DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS,
+    compute_cell_performance_score,
+)
 
 logger = logging.getLogger("MAPOrchestrator")
 
@@ -329,6 +332,7 @@ def evaluate_batch(
     active_mass_mg: Optional[float] = None,
     drop_rest_min: Optional[float] = None,
     no_html: bool = False,
+    censor_threshold_hours: Optional[float] = None,
     progress_callback: Optional[ProgressCallback] = None,
     total_rounds: int = 1,
 ) -> Tuple[List[FormulatedCellResult], List[OptimizationObservation]]:
@@ -452,11 +456,12 @@ def evaluate_batch(
             metadata=cell_meta,
         )
 
-        censor_thresh = (
-            oracle.protocol_max_hours * 0.95
-            if (oracle is not None and data_origin == "synthetic_oracle")
-            else None
-        )
+        if censor_threshold_hours is not None:
+            censor_thresh: Optional[float] = float(censor_threshold_hours)
+        elif oracle is not None and data_origin == "synthetic_oracle":
+            censor_thresh = oracle.protocol_max_hours * 0.95
+        else:
+            censor_thresh = DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS
         obs = OptimizationObservation.from_cell_result(
             cell,
             data_origin=data_origin,
@@ -467,6 +472,7 @@ def evaluate_batch(
         cell.metadata["is_viable"] = obs.is_viable
         cell.metadata["is_censored"] = obs.is_censored
         cell.metadata["failure_mode"] = obs.failure_mode
+        cell.metadata["observation_status"] = obs.status
 
         cell_results.append(cell)
         observations.append(obs)

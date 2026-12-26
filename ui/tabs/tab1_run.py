@@ -17,6 +17,7 @@ from analysis.visualization import (
 )
 from discovery.formula_utils import format_chem_formula
 from models import CampaignResult, FormulatedCellResult
+from orchestration.observation_builder import extract_report_observation_fields
 from orchestration.scoring import resolve_active_symmetric_metric
 from ui.helpers import escape_html, fmt_metric as _fmt_metric
 from ui.i18n import format_failure_mode, tr
@@ -386,50 +387,85 @@ def _render_top_formulation_section(campaign: CampaignResult) -> None:
         )
 
 
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _resolve_cell_failure_mode_and_status(
+    cell: FormulatedCellResult,
+    obs: Any,
+) -> tuple[str, str]:
+    """Resolve canonical failure mode and display status for an evaluated campaign cell."""
+    rep = cell.analysis_report
+    symm = rep.symmetric_cell if rep else None
+    tot = symm.total_test_summary if symm else None
+    meta = cell.metadata or {}
+    rep_fields = (
+        extract_report_observation_fields(rep, min_viable_cycles=1)
+        if (rep is not None and obs is None)
+        else None
+    )
+
+    if tot is not None and tot.get("failure_mode") is not None:
+        raw_fm = str(tot["failure_mode"])
+    elif symm is not None:
+        raw_fm = str(symm.failure_mode)
+    elif obs is not None and getattr(obs, "failure_mode", None):
+        raw_fm = str(obs.failure_mode)
+    elif meta.get("failure_mode"):
+        raw_fm = str(meta["failure_mode"])
+    elif rep_fields is not None:
+        raw_fm = str(rep_fields.failure_mode)
+    else:
+        raw_fm = "unknown"
+
+    if obs is not None and getattr(obs, "status", None):
+        display_status = str(obs.status)
+    elif meta.get("observation_status"):
+        display_status = str(meta["observation_status"])
+    elif rep_fields is not None:
+        display_status = str(rep_fields.status)
+    else:
+        display_status = str(cell.status)
+
+    return raw_fm, display_status
+
+
 def _build_evaluated_cells_df(campaign: CampaignResult) -> pd.DataFrame:
+    obs_by_sid = {
+        str(o.sample_id): o
+        for o in (campaign.observations or [])
+        if getattr(o, "sample_id", None)
+    }
     cell_rows: List[Dict[str, Any]] = []
     for cell in campaign.cell_results:
-        rep = cell.analysis_report
-        symm = rep.symmetric_cell if rep else None
-        tot = symm.total_test_summary if symm else None
-        is_pareto = bool(getattr(cell, "is_pareto_optimal", False))
-        rnd = int(getattr(cell, "iteration_round", 0) or 0)
-
+        symm = cell.analysis_report.symmetric_cell if cell.analysis_report else None
+        obs = obs_by_sid.get(str(cell.sample_id))
+        raw_fm, display_status = _resolve_cell_failure_mode_and_status(cell, obs)
         raw_life = resolve_active_symmetric_metric(
             symm, "active_lifespan_hours", "total_lifespan_hours"
         )
         raw_overpot = resolve_active_symmetric_metric(
             symm, "mean_overpotential_mv", "mean_overpotential_mv"
         )
-        raw_fm = (
-            tot["failure_mode"]
-            if (tot is not None and "failure_mode" in tot and tot["failure_mode"] is not None)
-            else (symm.failure_mode if symm else "unknown")
-        )
-        score_val = (
-            float(cell.performance_score)
-            if (cell.performance_score is not None and math.isfinite(float(cell.performance_score)))
-            else None
-        )
+        is_pareto = bool(getattr(cell, "is_pareto_optimal", False))
+        rnd = int(getattr(cell, "iteration_round", 0) or 0)
         cell_rows.append(
             {
                 "Sample ID": cell.sample_id,
                 "Vial": cell.vial_id,
                 "Optimization Round": f"Round {rnd}",
                 "Frontier Status": tr("frontier_top") if is_pareto else tr("frontier_dominated"),
-                "Additive Conc (mM)": float(cell.additive_conc_mM) if cell.additive_conc_mM is not None else None,
-                "Salt Conc (M)": float(cell.salt_conc_M) if cell.salt_conc_M is not None else None,
-                "Stable Lifespan (h)": (
-                    float(raw_life) if (raw_life is not None and math.isfinite(float(raw_life))) else None
-                ),
-                "Mean Overpot (mV)": (
-                    float(raw_overpot)
-                    if (raw_overpot is not None and math.isfinite(float(raw_overpot)))
-                    else None
-                ),
+                "Additive Conc (mM)": _finite_float_or_none(cell.additive_conc_mM),
+                "Salt Conc (M)": _finite_float_or_none(cell.salt_conc_M),
+                "Stable Lifespan (h)": _finite_float_or_none(raw_life),
+                "Mean Overpot (mV)": _finite_float_or_none(raw_overpot),
                 "Failure Mode": format_failure_mode(raw_fm),
-                "Performance Score": score_val,
-                "Status": cell.status,
+                "Performance Score": _finite_float_or_none(cell.performance_score),
+                "Status": display_status,
             }
         )
     return pd.DataFrame(cell_rows)

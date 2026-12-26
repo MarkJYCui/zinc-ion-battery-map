@@ -905,13 +905,21 @@ def build_linear_stock_constraint(
 def _coerce_cell_result_to_observation(cell: FormulatedCellResult) -> OptimizationObservation:
     """Convert a FormulatedCellResult to a slim OptimizationObservation, upgrading scalar-only fixtures."""
     obs = OptimizationObservation.from_cell_result(cell)
+    raw_score = cell.performance_score
     if (
         cell.analysis_report is None
         and obs.status == "pending_cycling"
-        and obs.performance_score is not None
-        and math.isfinite(obs.performance_score)
+        and raw_score is not None
+        and not isinstance(raw_score, bool)
+        and math.isfinite(float(raw_score))
     ):
-        obs = obs.model_copy(update={"status": "viable", "is_viable": True})
+        obs = obs.model_copy(
+            update={
+                "status": "viable",
+                "is_viable": True,
+                "performance_score": float(raw_score),
+            }
+        )
     return obs
 
 

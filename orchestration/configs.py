@@ -81,6 +81,9 @@ class AnalysisConfig:
     max_cycles: Optional[int] = None
     time_window: Optional[Sequence[float]] = None
     trim_post_failure: bool = False
+    polarization_cutoff_v: Optional[float] = None
+    short_circuit_threshold_mv: Optional[float] = None
+    plating_polarity: Optional[int] = None
 
 
 @dataclass(frozen=True)

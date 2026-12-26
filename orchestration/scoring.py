@@ -39,6 +39,14 @@ logger = logging.getLogger(__name__)
 _SHORT_FAILURE_MODES = frozenset({"dendritic_short", "soft_short", "short_circuit"})
 _PASSIVATION_FAILURE_MODES = frozenset({"polarization_cut_off", "passivation"})
 
+# Default wet-lab right-censoring floor for symmetric Zn||Zn traces when no explicit
+# censor_threshold_hours override is supplied (avoids auto-censoring short <24 h runs).
+DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS: float = 24.0
+
+# Canonical asymmetric Zn||Cu hard CE anomaly thresholds shared across analyzer, builder, and scorer.
+ASYMMETRIC_CE_HARD_CYCLE_PERCENT: float = 105.0
+ASYMMETRIC_CE_HARD_AVG_PERCENT: float = 102.0
+
 _PROFILE_ALIASES: Dict[str, str] = {
     "zn||zn": "Zn||Zn",
     "zn-zn": "Zn||Zn",
@@ -179,6 +187,7 @@ def extract_symmetric_failure_state(
 
     tot_fm = _mapping_or_attr_get(tot, "failure_mode")
     failure_mode = str(tot_fm or getattr(symm, "failure_mode", None) or "none")
+    fm_lower = failure_mode.strip().lower()
 
     tot_fc = _mapping_or_attr_get(tot, "failure_cycle")
     raw_fc = tot_fc if tot_fc is not None else getattr(symm, "failure_cycle", None)
@@ -189,12 +198,12 @@ def extract_symmetric_failure_state(
         getattr(symm, "short_circuit_detected", False)
         or getattr(symm, "soft_short_detected", False)
         or bool(_mapping_or_attr_get(tot, "short_circuit_detected"))
-        or failure_mode in _SHORT_FAILURE_MODES
+        or fm_lower in _SHORT_FAILURE_MODES
     )
-    is_passivated = failure_mode in _PASSIVATION_FAILURE_MODES
+    is_passivated = fm_lower in _PASSIVATION_FAILURE_MODES
     is_cycle1_failure = (failure_cycle == 1) and (short_detected or is_passivated)
     is_zero_active_failure = (active_cycles < min_viable_cycles) and (
-        short_detected or is_passivated or failure_mode != "none"
+        short_detected or is_passivated or fm_lower != "none"
     )
     is_instant_failure = is_cycle1_failure or is_zero_active_failure
 
@@ -208,23 +217,28 @@ def extract_symmetric_failure_state(
         hyst_mv = None
         overpotential_masked = True
         is_viable = False
-        status = "passivated" if is_passivated else "shorted"
+        status = "passivated" if is_passivated else ("shorted" if short_detected else "failed")
+    elif is_passivated:
+        is_viable = active_cycles >= min_viable_cycles and active_h is not None and active_h > 0.0
+        status = "passivated"
     elif short_detected:
         is_viable = active_cycles >= min_viable_cycles and active_h is not None and active_h > 0.0
         overpotential_masked = overpot_mv is None
         status = "shorted"
-    elif is_passivated:
-        is_viable = active_cycles >= min_viable_cycles and active_h is not None and active_h > 0.0
-        status = "passivated"
-    elif failure_mode != "none":
+    elif fm_lower != "none":
         is_viable = False
         status = "failed"
     else:
         is_viable = active_cycles >= min_viable_cycles and active_h is not None and active_h > 0.0
+        eff_censor_threshold = (
+            float(censor_threshold_hours)
+            if censor_threshold_hours is not None
+            else DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS
+        )
         meets_censor = (
             active_h is not None
             and active_h > 0.0
-            and (censor_threshold_hours is None or active_h >= censor_threshold_hours)
+            and active_h >= eff_censor_threshold
         )
         is_censored = bool(is_viable and meets_censor)
         censor_bound = active_h if is_censored else None
@@ -256,6 +270,29 @@ def extract_symmetric_failure_state(
         nominal_duration_hours=nominal_h,
         failure_time_hours=failure_time_h,
     )
+
+
+def is_asymmetric_anomalous_ce(asym: Any) -> bool:
+    """Return True if an AsymmetricHalfCellAnalysis exceeds hard CE anomaly bounds."""
+    if asym is None:
+        return False
+    if bool(getattr(asym, "anomalous_ce_detected", False)):
+        return True
+    asym_fm = str(getattr(asym, "failure_mode", "none") or "none").strip().lower()
+    if asym_fm == "anomalous_ce":
+        return True
+    avg_ce = _safe_finite_float(getattr(asym, "average_ce_percent", None))
+    if avg_ce is not None and avg_ce > ASYMMETRIC_CE_HARD_AVG_PERCENT:
+        return True
+    short_det = bool(getattr(asym, "short_circuit_detected", False))
+    fail_cyc = _safe_finite_float(getattr(asym, "failure_cycle", None))
+    for metric in getattr(asym, "cycle_metrics", None) or ():
+        if short_det and fail_cyc is not None and getattr(metric, "cycle_number", 0) >= int(fail_cyc):
+            continue
+        ce_val = _safe_finite_float(getattr(metric, "coulombic_efficiency_percent", None))
+        if ce_val is not None and ce_val > ASYMMETRIC_CE_HARD_CYCLE_PERCENT:
+            return True
+    return False
 
 
 def resolve_full_cell_ee(source: Any) -> Optional[float]:
@@ -351,7 +388,7 @@ def compute_observation_score(
         nuc = _lookup_metric(objectives, extra_metrics, "mean_nucleation_overpotential_mv")
         if ce is None or nuc is None:
             return None
-        if ce > 105.0:
+        if ce > ASYMMETRIC_CE_HARD_AVG_PERCENT:
             return 0.0
         return _score_zn_cu(ce, nuc)
 
@@ -429,7 +466,8 @@ def compute_cell_performance_score(
     if report.symmetric_cell is not None:
         state = extract_symmetric_failure_state(report.symmetric_cell, report=report, min_viable_cycles=1)
         if (
-            state.is_instant_failure
+            not state.is_viable
+            or state.is_instant_failure
             or state.active_lifespan_hours is None
             or state.mean_overpotential_mv is None
         ):
@@ -444,10 +482,10 @@ def compute_cell_performance_score(
         if (
             asym.total_cycles < 1
             or getattr(asym, "short_circuit_detected", False)
+            or is_asymmetric_anomalous_ce(asym)
             or asym_fm != "none"
             or ce is None
             or nuc is None
-            or ce > 105.0
         ):
             return 0.0
         return _score_zn_cu(ce, nuc)

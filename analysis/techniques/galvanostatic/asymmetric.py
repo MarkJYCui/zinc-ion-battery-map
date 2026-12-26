@@ -20,6 +20,13 @@ from models import (
     NormalizedElectrochemicalData,
 )
 
+# Unified Zn||Cu CE anomaly thresholds:
+# - 100.5% < cycle CE <= 105.0% (with avg <= 102.0%): soft single-cycle jitter warning (still viable)
+# - max cycle CE > 105.0% OR average CE > 102.0%: hard anomaly (non-viable, failure_mode="anomalous_ce")
+ASYMMETRIC_CE_SOFT_WARN_PERCENT: float = 100.5
+ASYMMETRIC_CE_HARD_CYCLE_PERCENT: float = 105.0
+ASYMMETRIC_CE_HARD_AVG_PERCENT: float = 102.0
+
 
 @dataclass(frozen=True)
 class _AsymmetricCycleDiag:
@@ -282,7 +289,6 @@ class AsymmetricCellAnalyzer:
 
         metrics: List[AsymmetricHalfCellCycleMetric] = []
         cycle_diags: List[_AsymmetricCycleDiag] = []
-        anomalous_ce_cycles: List[int] = []
         healthy_plate_mvs: List[float] = []
         healthy_strip_end_mvs: List[float] = []
         healthy_strip_mid_mvs: List[float] = []
@@ -363,9 +369,6 @@ class AsymmetricCellAnalyzer:
                 if mean_j > 0.0:
                     healthy_js.append(mean_j)
 
-            if ce_rounded > 100.0:
-                anomalous_ce_cycles.append(cycle_idx)
-
             plate_dur_s = max(0.0, float(t_arr[end1 - 1] - t_arr[start1]))
             strip_dur_s = max(0.0, float(t_arr[end2 - 1] - t_arr[start2]))
             is_final_seg = (i_half + 2) == len(half_cycles)
@@ -438,7 +441,6 @@ class AsymmetricCellAnalyzer:
                         dropped_cyc = last_d.cycle_number
                         metrics = metrics[:-1]
                         cycle_diags = cycle_diags[:-1]
-                        anomalous_ce_cycles = [c for c in anomalous_ce_cycles if c != dropped_cyc]
                         warnings.append(
                             f"Excluded truncated/incomplete final stripping half-cycle "
                             f"(Cycle {dropped_cyc}, CE={last_d.ce_percent:.2f}%) from CE summaries."
@@ -458,27 +460,56 @@ class AsymmetricCellAnalyzer:
             if (short_circuit_detected and first_short_cycle is not None)
             else metrics
         )
-        anomalous_summary_cycles = (
-            [c for c in anomalous_ce_cycles if c < first_short_cycle]
-            if (short_circuit_detected and first_short_cycle is not None)
-            else anomalous_ce_cycles
-        )
-        anomalous_ce_detected = len(anomalous_summary_cycles) > 0
-        if anomalous_ce_detected:
-            max_ce = max(m.coulombic_efficiency_percent for m in summary_metrics)
-            warnings.append(
-                format_anomalous_ce_warning(
-                    anomalous_summary_cycles,
-                    max_ce=max_ce,
-                    detail="check substrate corrosion, parasitic side reactions, or inverted cycler lead polarity.",
-                )
-            )
 
         avg_ce = (
             round(float(np.mean([m.coulombic_efficiency_percent for m in summary_metrics])), 2)
             if summary_metrics
             else 0.0
         )
+        hard_anomalous_cycles = [
+            m.cycle_number
+            for m in summary_metrics
+            if m.coulombic_efficiency_percent > ASYMMETRIC_CE_HARD_CYCLE_PERCENT
+        ]
+        soft_jitter_cycles = [
+            m.cycle_number
+            for m in summary_metrics
+            if ASYMMETRIC_CE_SOFT_WARN_PERCENT
+            < m.coulombic_efficiency_percent
+            <= ASYMMETRIC_CE_HARD_CYCLE_PERCENT
+        ]
+        anomalous_ce_detected = bool(
+            summary_metrics
+            and (len(hard_anomalous_cycles) > 0 or avg_ce > ASYMMETRIC_CE_HARD_AVG_PERCENT)
+        )
+        if anomalous_ce_detected:
+            if not short_circuit_detected:
+                failure_mode = "anomalous_ce"
+            max_ce = max(m.coulombic_efficiency_percent for m in summary_metrics)
+            flagged_cycles = (
+                hard_anomalous_cycles
+                or soft_jitter_cycles
+                or [m.cycle_number for m in summary_metrics if m.coulombic_efficiency_percent > 100.0]
+            )
+            warnings.append(
+                format_anomalous_ce_warning(
+                    flagged_cycles,
+                    max_ce=max_ce,
+                    detail="check substrate corrosion, parasitic side reactions, or inverted cycler lead polarity.",
+                )
+            )
+        elif soft_jitter_cycles:
+            max_soft_ce = max(
+                m.coulombic_efficiency_percent
+                for m in summary_metrics
+                if m.cycle_number in soft_jitter_cycles
+            )
+            warnings.append(
+                f"Mild CE jitter (100.5%–105%) on {len(soft_jitter_cycles)} cycle(s) "
+                f"(max {max_soft_ce:.2f}%, first at Cycle {soft_jitter_cycles[0]}): "
+                f"cell remains viable; verify capacity integration or residual Zn stripping."
+            )
+
         final_ce = round(summary_metrics[-1].coulombic_efficiency_percent, 2) if summary_metrics else 0.0
         cum_cap = (
             round(float(np.sum([m.plating_capacity_mah_cm2 for m in summary_metrics])), 4)

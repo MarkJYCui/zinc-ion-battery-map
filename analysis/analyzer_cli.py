@@ -13,6 +13,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import math
 from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
@@ -67,6 +68,9 @@ class AnalysisOptions:
     trim_post_failure: bool = False
     sample_id: Optional[str] = None
     file_source: Optional[str] = None
+    polarization_cutoff_v: Optional[float] = None
+    short_circuit_threshold_mv: Optional[float] = None
+    plating_polarity: Optional[int] = None
 
     @classmethod
     def from_namespace(
@@ -89,6 +93,9 @@ class AnalysisOptions:
             max_cycles=getattr(parsed, "max_cycles", None),
             time_window=getattr(parsed, "time_window", None),
             trim_post_failure=bool(getattr(parsed, "trim_post_failure", False)),
+            polarization_cutoff_v=getattr(parsed, "polarization_cutoff_v", None),
+            short_circuit_threshold_mv=getattr(parsed, "short_circuit_threshold_mv", None),
+            plating_polarity=getattr(parsed, "plating_polarity", None),
         )
 
 
@@ -367,9 +374,17 @@ def _dispatch_technique_analysis(
     normalized_data: NormalizedElectrochemicalData,
     *,
     trim_post_failure: bool,
+    polarization_cutoff_v: Optional[float] = None,
+    short_circuit_threshold_mv: Optional[float] = None,
+    plating_polarity: Optional[int] = None,
 ) -> _TechniqueDispatchResult:
     if technique == ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC:
-        symm_res = SymmetricCellAnalyzer().analyze(normalized_data)
+        symm_kwargs: Dict[str, Any] = {}
+        if short_circuit_threshold_mv is not None:
+            symm_kwargs["short_circuit_threshold_mv"] = float(short_circuit_threshold_mv)
+        if polarization_cutoff_v is not None:
+            symm_kwargs["polarization_cutoff_v"] = float(polarization_cutoff_v)
+        symm_res = SymmetricCellAnalyzer(**symm_kwargs).analyze(normalized_data)
         active_lifespan_h = resolve_active_symmetric_metric(
             symm_res, "active_lifespan_hours", "total_lifespan_hours"
         )
@@ -412,7 +427,12 @@ def _dispatch_technique_analysis(
         )
 
     if technique == ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC:
-        asymm_res = AsymmetricCellAnalyzer().analyze(normalized_data)
+        asym_kwargs: Dict[str, Any] = {}
+        if plating_polarity is not None:
+            asym_kwargs["plating_polarity"] = int(plating_polarity)
+        if short_circuit_threshold_mv is not None:
+            asym_kwargs["short_circuit_threshold_mv"] = float(short_circuit_threshold_mv)
+        asymm_res = AsymmetricCellAnalyzer(**asym_kwargs).analyze(normalized_data)
         return _TechniqueDispatchResult(
             asymmetric_cell=asymm_res,
             summary_metrics={
@@ -421,6 +441,8 @@ def _dispatch_technique_analysis(
                 "final_ce_percent": asymm_res.final_ce_percent,
                 "mean_nucleation_overpotential_mv": asymm_res.mean_nucleation_overpotential_mv,
                 "anomalous_ce_detected": asymm_res.anomalous_ce_detected,
+                "short_circuit_detected": asymm_res.short_circuit_detected,
+                "failure_mode": asymm_res.failure_mode,
             },
         )
 
@@ -488,6 +510,9 @@ def run_analysis(
     sample_id: Optional[str] = None,
     file_source: Optional[str] = None,
     *,
+    polarization_cutoff_v: Optional[float] = None,
+    short_circuit_threshold_mv: Optional[float] = None,
+    plating_polarity: Optional[int] = None,
     options: Optional[AnalysisOptions] = None,
 ) -> ElectrochemicalAnalysisReport:
     """Execute end-to-end ingestion, normalization, analysis, and dashboard generation."""
@@ -507,6 +532,21 @@ def run_analysis(
             trim_post_failure=options.trim_post_failure,
             sample_id=options.sample_id,
             file_source=options.file_source,
+            polarization_cutoff_v=(
+                options.polarization_cutoff_v
+                if options.polarization_cutoff_v is not None
+                else polarization_cutoff_v
+            ),
+            short_circuit_threshold_mv=(
+                options.short_circuit_threshold_mv
+                if options.short_circuit_threshold_mv is not None
+                else short_circuit_threshold_mv
+            ),
+            plating_polarity=(
+                options.plating_polarity
+                if options.plating_polarity is not None
+                else plating_polarity
+            ),
         )
     else:
         opts = AnalysisOptions(
@@ -524,7 +564,33 @@ def run_analysis(
             trim_post_failure=trim_post_failure,
             sample_id=sample_id,
             file_source=file_source,
+            polarization_cutoff_v=polarization_cutoff_v,
+            short_circuit_threshold_mv=short_circuit_threshold_mv,
+            plating_polarity=plating_polarity,
         )
+
+    if opts.polarization_cutoff_v is not None:
+        if (
+            isinstance(opts.polarization_cutoff_v, bool)
+            or not math.isfinite(float(opts.polarization_cutoff_v))
+            or float(opts.polarization_cutoff_v) <= 0.0
+        ):
+            raise ValueError(
+                f"polarization_cutoff_v must be a finite positive number, got {opts.polarization_cutoff_v!r}"
+            )
+    if opts.short_circuit_threshold_mv is not None:
+        if (
+            isinstance(opts.short_circuit_threshold_mv, bool)
+            or not math.isfinite(float(opts.short_circuit_threshold_mv))
+            or float(opts.short_circuit_threshold_mv) < 0.0
+        ):
+            raise ValueError(
+                f"short_circuit_threshold_mv must be a finite non-negative number, "
+                f"got {opts.short_circuit_threshold_mv!r}"
+            )
+    if opts.plating_polarity is not None:
+        if isinstance(opts.plating_polarity, bool) or opts.plating_polarity not in (-1, 1):
+            raise ValueError(f"plating_polarity must be -1 or +1, got {opts.plating_polarity!r}")
 
     req_technique = str(opts.technique_str or "auto").strip().lower()
     if req_technique == "eis":
@@ -582,6 +648,9 @@ def run_analysis(
         raw_data,
         normalized_data,
         trim_post_failure=opts.trim_post_failure,
+        polarization_cutoff_v=opts.polarization_cutoff_v,
+        short_circuit_threshold_mv=opts.short_circuit_threshold_mv,
+        plating_polarity=opts.plating_polarity,
     )
 
     resolved_sample_id = (
@@ -750,6 +819,25 @@ def add_analysis_arguments(
         action="store_true",
         help="Strictly crop exported time-series to pre-failure data.",
     )
+    parser.add_argument(
+        "--polarization-cutoff-v",
+        type=float,
+        default=None,
+        help="Optional symmetric-cell polarization cutoff voltage in V (default: 1.0 V).",
+    )
+    parser.add_argument(
+        "--short-circuit-threshold-mv",
+        type=float,
+        default=None,
+        help="Optional hard short-circuit voltage threshold in mV for symmetric/asymmetric cells (default: 5.0 mV).",
+    )
+    parser.add_argument(
+        "--plating-polarity",
+        type=int,
+        choices=(-1, 1),
+        default=None,
+        help="Optional asymmetric Zn||Cu plating current polarity: -1 (cathodic, default) or 1 (inverted leads).",
+    )
     return parser
 
 
@@ -796,6 +884,9 @@ def _build_watch_callback(parsed: argparse.Namespace) -> Callable[[Path], Electr
             max_cycles=parsed.max_cycles,
             time_window=parsed.time_window,
             trim_post_failure=parsed.trim_post_failure,
+            polarization_cutoff_v=getattr(parsed, "polarization_cutoff_v", None),
+            short_circuit_threshold_mv=getattr(parsed, "short_circuit_threshold_mv", None),
+            plating_polarity=getattr(parsed, "plating_polarity", None),
         )
 
     return _callback
@@ -833,6 +924,9 @@ def main() -> None:
         max_cycles=parsed.max_cycles,
         time_window=parsed.time_window,
         trim_post_failure=parsed.trim_post_failure,
+        polarization_cutoff_v=getattr(parsed, "polarization_cutoff_v", None),
+        short_circuit_threshold_mv=getattr(parsed, "short_circuit_threshold_mv", None),
+        plating_polarity=getattr(parsed, "plating_polarity", None),
     )
 
     if parsed.json:

@@ -562,7 +562,7 @@
   "tab4_tell_btn_return_tab3": "返回电解液配方并推荐下一批 →",
   "tab4_tell_committed_toast": "已将 {sample_id} 写入 BO 台账（已观测 {observed} / 可行 {viable}）。",
   "tab4_batch_qa_title": "多文件批次导入 — 质量审核",
-  "tab4_cycle1_short_masked_note": "检测到首圈瞬时短路：过电位已掩蔽为 N/A，且该电池在 BO 训练中标记为不可行。",
+  "tab4_cycle1_short_masked_note": "检测到首圈瞬时失效：过电位已掩蔽为 N/A，且该电池在 BO 训练中标记为不可行。",
   "tab_summary_custom": "📋 BO 实验档案与导出",
   "tab5_custom_bo_title": "湿实验贝叶斯优化完整档案",
   "tab5_custom_bo_desc": "基于内存会话状态汇总所有 DoE/BO 轮次计划、OT-2 移液方案、代理模型校准轨迹及已记录的湿实验电池数据。",

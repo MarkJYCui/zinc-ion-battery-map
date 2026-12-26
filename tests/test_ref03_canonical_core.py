@@ -674,3 +674,418 @@ def test_openxml_writer_and_xlsx_reader_roundtrip_and_security():
                 imported_modules.add(node.module)
         assert "export_engine" not in imported_modules, f"{rel_path} still imports export_engine!"
         assert "exports.openxml" in imported_modules
+
+
+# =====================================================================
+# 5. FIX-06 (D3-07, D3-08): Downstream Failure-State/Score Propagation
+#    & >= 24 h Wet-Lab Symmetric Right-Censoring Floor
+# =====================================================================
+
+
+def test_fix06_d3_07_passivation_priority_custom_failure_and_score_zeroing():
+    """D3-07: Passivation never flips to shorted, C1 passivation emits passivation warning, custom failure scores 0.0."""
+    from orchestration.observation_builder import (
+        build_observation_from_cell_result,
+        extract_report_observation_fields,
+    )
+
+    # 1. Mid-test passivated cell with residual soft_short_detected=True stays status="passivated"
+    symm_pass_noise = SymmetricCellAnalysis(
+        total_cycles=20,
+        total_lifespan_hours=40.0,
+        mean_overpotential_mv=65.0,
+        mean_hysteresis_mv=130.0,
+        short_circuit_detected=False,
+        soft_short_detected=True,
+        failure_cycle=12,
+        failure_time_hours=24.0,
+        failure_mode="polarization_cut_off",
+        active_cycling_metrics=ActiveCyclingMetrics(
+            active_lifespan_hours=24.0,
+            mean_overpotential_mv=45.0,
+            mean_hysteresis_mv=90.0,
+            active_cycles=11,
+            data_points=240,
+        ),
+        total_test_summary=TotalTestSummary(
+            nominal_duration_hours=40.0,
+            total_data_points=400,
+            failure_mode="polarization_cut_off",
+            failure_cycle=12,
+            failure_time_hours=24.0,
+            short_circuit_detected=False,
+        ),
+    )
+    st_pass = extract_symmetric_failure_state(symm_pass_noise)
+    assert st_pass.is_passivated is True
+    assert st_pass.status == "passivated"
+    assert st_pass.is_viable is True
+
+    # 2. Cycle-1 instant passivation -> status="passivated", masked overpotential, passivation QA warning (never "instant short")
+    symm_c1_pass = SymmetricCellAnalysis(
+        total_cycles=2,
+        total_lifespan_hours=4.0,
+        mean_overpotential_mv=550.0,
+        mean_hysteresis_mv=1100.0,
+        short_circuit_detected=False,
+        soft_short_detected=True,
+        failure_cycle=1,
+        failure_time_hours=0.2,
+        failure_mode="polarization_cut_off",
+        active_cycling_metrics=ActiveCyclingMetrics(
+            active_lifespan_hours=0.0,
+            mean_overpotential_mv=None,
+            mean_hysteresis_mv=None,
+            active_cycles=0,
+            data_points=0,
+        ),
+    )
+    rep_c1_pass = ElectrochemicalAnalysisReport(
+        sample_id="S_C1_PASS",
+        file_source="c1_pass.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.13097),
+        processed_data=_blank_norm(),
+        symmetric_cell=symm_c1_pass,
+    )
+    fields_c1_pass = extract_report_observation_fields(rep_c1_pass)
+    assert fields_c1_pass.status == "passivated"
+    assert fields_c1_pass.is_viable is False
+    assert fields_c1_pass.overpotential_masked is True
+    assert fields_c1_pass.objectives["mean_overpotential_mv"] is None
+    assert any("Cycle-1 instant passivation" in w for w in fields_c1_pass.qa_warnings)
+    assert all("instant short" not in w.lower() for w in fields_c1_pass.qa_warnings)
+    assert compute_cell_performance_score(rep_c1_pass) == 0.0
+
+    # Stale positive cell.performance_score MUST be forced to 0.0 on non-viable observation
+    obs_c1_pass = build_observation_from_cell_result(
+        FormulatedCellResult(
+            sample_id="S_C1_PASS",
+            vial_id="A1",
+            additive_conc_mM=10.0,
+            salt_conc_M=2.0,
+            analysis_report=rep_c1_pass,
+            performance_score=71.179,
+            status="completed",
+        )
+    )
+    assert obs_c1_pass.is_viable is False
+    assert obs_c1_pass.status == "passivated"
+    assert obs_c1_pass.performance_score == 0.0
+
+    # pending_cycling MUST keep performance_score=None even if cell carried a stale value
+    obs_pend = build_observation_from_cell_result(
+        FormulatedCellResult(
+            sample_id="S_PEND",
+            vial_id="A2",
+            additive_conc_mM=5.0,
+            salt_conc_M=2.0,
+            performance_score=50.0,
+            status="pending_cycling",
+        )
+    )
+    assert obs_pend.status == "pending_cycling"
+    assert obs_pend.performance_score is None
+
+    # 3. Custom non-short/non-passivation symmetric failure_mode scores 0.0 in BOTH scorers
+    rep_custom_fail = ElectrochemicalAnalysisReport(
+        sample_id="S_CUSTOM_FAIL",
+        file_source="custom_fail.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.13097),
+        processed_data=_blank_norm(),
+        symmetric_cell=SymmetricCellAnalysis(
+            total_cycles=15,
+            total_lifespan_hours=30.0,
+            mean_overpotential_mv=35.0,
+            mean_hysteresis_mv=70.0,
+            failure_mode="electrolyte_dryout",
+            active_cycling_metrics=ActiveCyclingMetrics(
+                active_lifespan_hours=30.0,
+                mean_overpotential_mv=35.0,
+                mean_hysteresis_mv=70.0,
+                active_cycles=15,
+                data_points=300,
+            ),
+        ),
+    )
+    st_custom = extract_symmetric_failure_state(rep_custom_fail.symmetric_cell, report=rep_custom_fail)
+    assert st_custom.is_viable is False
+    assert st_custom.status == "failed"
+    assert compute_cell_performance_score(rep_custom_fail) == 0.0
+    fields_custom = extract_report_observation_fields(rep_custom_fail)
+    assert compute_observation_score(
+        "Zn||Zn", fields_custom.objectives, fields_custom.is_viable, fields_custom.status
+    ) == 0.0
+
+
+def test_fix06_d3_07_asymmetric_ce_thresholds_unified_across_analyzer_builder_and_scorer():
+    """D3-07: Unified Zn||Cu CE thresholds (100.05% benign, 100.5-105% soft warn, >105% or avg>102% hard fail)."""
+    from analysis.processing.normalizer import ElectrochemicalNormalizer
+    from analysis.techniques.galvanostatic import AsymmetricCellAnalyzer
+    from models import CyclerRawData
+    from orchestration.observation_builder import (
+        build_observation_from_cell_result,
+        extract_report_observation_fields,
+    )
+
+    def _run_asym_ces(cycle_ces: list[float]) -> ElectrochemicalAnalysisReport:
+        t_list: list[float] = []
+        v_list: list[float] = []
+        i_list: list[float] = []
+        t_cur = 0.0
+        for ce_pct in cycle_ces:
+            # 1.0 h cathodic plating (-1 mA, nucleation dip -0.075 V -> plateau -0.040 V)
+            n_p = 20
+            tp = np.linspace(t_cur, t_cur + 3600.0, n_p, endpoint=False)
+            vp = np.array([-0.075] * 4 + [-0.040] * (n_p - 4))
+            t_list.extend(tp.tolist())
+            v_list.extend(vp.tolist())
+            i_list.extend([-1.0] * n_p)
+            t_cur += 3600.0
+
+            # Stripping duration proportional to target CE% (+1 mA, hits +0.50 V cutoff)
+            strip_dur_s = 3600.0 * (ce_pct / 100.0)
+            n_s = 20
+            ts = np.linspace(t_cur, t_cur + strip_dur_s, n_s, endpoint=False)
+            vs = np.concatenate([np.full(n_s - 4, 0.040), np.linspace(0.08, 0.50, 4)])
+            t_list.extend(ts.tolist())
+            v_list.extend(vs.tolist())
+            i_list.extend([1.0] * n_s)
+            t_cur += strip_dur_s
+
+        raw = CyclerRawData(time_s=t_list, voltage_v=v_list, current_ma=i_list)
+        norm = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+            raw, auto_trim_rest=False
+        )
+        asym = AsymmetricCellAnalyzer().analyze(norm)
+        return ElectrochemicalAnalysisReport(
+            sample_id="ASYM_CE_TEST",
+            file_source="asym_ce.csv",
+            technique=ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC,
+            geometry=ElectrodeGeometry(area_cm2=1.0),
+            processed_data=norm,
+            asymmetric_cell=asym,
+        )
+
+    # 1. Probe 9b: single-cycle 100.05% jitter stays viable with positive matching score
+    rep_jitter_tiny = _run_asym_ces([99.0, 100.05, 99.1, 99.2, 99.0])
+    assert rep_jitter_tiny.asymmetric_cell is not None
+    assert rep_jitter_tiny.asymmetric_cell.anomalous_ce_detected is False
+    assert rep_jitter_tiny.asymmetric_cell.failure_mode == "none"
+    f_tiny = extract_report_observation_fields(rep_jitter_tiny)
+    assert f_tiny.is_viable is True
+    assert f_tiny.status == "viable"
+    sc_tiny_rep = compute_cell_performance_score(rep_jitter_tiny)
+    sc_tiny_obs = compute_observation_score("Zn||Cu", f_tiny.objectives, f_tiny.is_viable, f_tiny.status)
+    assert sc_tiny_rep is not None and sc_tiny_rep > 50.0
+    assert sc_tiny_obs == sc_tiny_rep
+
+    # 2. Soft single-cycle jitter (102.0% inside (100.5%, 105%], avg=99.6% <= 102%): viable + soft warning
+    rep_soft = _run_asym_ces([99.0, 102.0, 99.0, 99.0, 99.0])
+    assert rep_soft.asymmetric_cell is not None
+    assert rep_soft.asymmetric_cell.anomalous_ce_detected is False
+    assert rep_soft.asymmetric_cell.failure_mode == "none"
+    assert any("mild ce jitter" in w.lower() for w in rep_soft.asymmetric_cell.warnings)
+    f_soft = extract_report_observation_fields(rep_soft)
+    assert f_soft.is_viable is True
+    assert f_soft.status == "viable"
+    assert any("mild ce jitter" in w.lower() for w in f_soft.qa_warnings)
+    sc_soft_rep = compute_cell_performance_score(rep_soft)
+    sc_soft_obs = compute_observation_score("Zn||Cu", f_soft.objectives, f_soft.is_viable, f_soft.status)
+    assert sc_soft_rep is not None and sc_soft_rep > 50.0
+    assert sc_soft_obs == sc_soft_rep
+
+    # 3. Single cycle > 105% (avg=100.0% <= 102% but max=108.0% > 105%): hard fail, score=0.0 everywhere
+    rep_spike = _run_asym_ces([98.0, 108.0, 98.0, 98.0, 98.0])
+    assert rep_spike.asymmetric_cell is not None
+    assert rep_spike.asymmetric_cell.anomalous_ce_detected is True
+    assert rep_spike.asymmetric_cell.failure_mode == "anomalous_ce"
+    f_spike = extract_report_observation_fields(rep_spike)
+    assert f_spike.is_viable is False
+    assert f_spike.status == "failed"
+    assert f_spike.failure_mode == "anomalous_ce"
+    assert compute_cell_performance_score(rep_spike) == 0.0
+    assert compute_observation_score("Zn||Cu", f_spike.objectives, f_spike.is_viable, f_spike.status) == 0.0
+    obs_spike = build_observation_from_cell_result(
+        FormulatedCellResult(
+            sample_id="S_SPIKE",
+            vial_id="A3",
+            additive_conc_mM=10.0,
+            salt_conc_M=2.0,
+            analysis_report=rep_spike,
+            performance_score=71.179,  # stale positive score must be zeroed!
+            status="completed",
+        )
+    )
+    assert obs_spike.is_viable is False
+    assert obs_spike.performance_score == 0.0
+
+    # 4. Sustained average CE > 102% (all cycles 103.0% <= 105%): hard fail, score=0.0 everywhere
+    rep_avg = _run_asym_ces([103.0, 103.0, 103.0, 103.0])
+    assert rep_avg.asymmetric_cell is not None
+    assert rep_avg.asymmetric_cell.anomalous_ce_detected is True
+    assert rep_avg.asymmetric_cell.failure_mode == "anomalous_ce"
+    f_avg = extract_report_observation_fields(rep_avg)
+    assert f_avg.is_viable is False
+    assert f_avg.status == "failed"
+    assert compute_cell_performance_score(rep_avg) == 0.0
+    assert compute_observation_score("Zn||Cu", f_avg.objectives, True, "viable") == 0.0
+    obs_avg = build_observation_from_cell_result(
+        FormulatedCellResult(
+            sample_id="S_AVG_HI",
+            vial_id="A4",
+            additive_conc_mM=10.0,
+            salt_conc_M=2.0,
+            analysis_report=rep_avg,
+            performance_score=80.0,
+            status="completed",
+        )
+    )
+    assert obs_avg.performance_score == 0.0
+
+
+def test_fix06_d3_08_symmetric_24h_censor_floor_and_explicit_overrides(tmp_path):
+    """D3-08: Default wet-lab right-censoring requires >= 24 h active lifespan while honoring explicit overrides."""
+    from analysis.analyzer_cli import run_analysis
+    from models import ConcentrationAnchor, DispensingSchedule, DoEPlan, FormulationPoint, RoboticVial
+    from orchestration.batch_evaluator import evaluate_batch
+    from orchestration.scoring import DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS
+    from ui.services.bo_ledger import _extract_tell_preview_from_report
+
+    assert DEFAULT_SYMMETRIC_CENSOR_FLOOR_HOURS == 24.0
+
+    # 1. Bundled 3-cycle 5.98 h benchmark defaults to viable (uncensored), NOT right-censored
+    bench_csv = ROOT_DIR / "samples" / "benchmark_zn_symmetric_cell.csv"
+    rep_bench = run_analysis(bench_csv, technique_str="galvanostatic_symmetric", no_html=True)
+    assert rep_bench.symmetric_cell is not None
+    st_default = extract_symmetric_failure_state(rep_bench.symmetric_cell, report=rep_bench)
+    assert st_default.active_lifespan_hours is not None and st_default.active_lifespan_hours < 24.0
+    assert st_default.is_viable is True
+    assert st_default.status == "viable"
+    assert st_default.is_censored is False
+    assert st_default.censor_bound_hours is None
+
+    prev_bench = _extract_tell_preview_from_report(rep_bench)
+    assert prev_bench["status"] == "viable"
+    assert prev_bench["default_right_censored"] is False
+
+    # Explicit override censor_threshold_hours=5.0 still censors the 5.98 h trace
+    st_override = extract_symmetric_failure_state(
+        rep_bench.symmetric_cell, report=rep_bench, censor_threshold_hours=5.0
+    )
+    assert st_override.status == "censored"
+    assert st_override.is_censored is True
+    assert st_override.censor_bound_hours == pytest.approx(st_default.active_lifespan_hours)
+
+    # 2. Boundary checks: 23.9 h -> viable; 24.0 h -> censored; explicit 60.0 h override on 48.0 h -> viable
+    def _make_healthy_symm(hours: float) -> SymmetricCellAnalysis:
+        return SymmetricCellAnalysis(
+            total_cycles=max(1, int(hours // 2)),
+            total_lifespan_hours=hours,
+            mean_overpotential_mv=30.0,
+            mean_hysteresis_mv=60.0,
+            failure_mode="none",
+            active_cycling_metrics=ActiveCyclingMetrics(
+                active_lifespan_hours=hours,
+                mean_overpotential_mv=30.0,
+                mean_hysteresis_mv=60.0,
+                active_cycles=max(1, int(hours // 2)),
+                data_points=200,
+            ),
+        )
+
+    st_23_9 = extract_symmetric_failure_state(_make_healthy_symm(23.9))
+    assert st_23_9.status == "viable" and st_23_9.is_censored is False
+
+    st_24_0 = extract_symmetric_failure_state(_make_healthy_symm(24.0))
+    assert st_24_0.status == "censored" and st_24_0.is_censored is True and st_24_0.censor_bound_hours == 24.0
+
+    st_48_hi_thresh = extract_symmetric_failure_state(_make_healthy_symm(48.0), censor_threshold_hours=60.0)
+    assert st_48_hi_thresh.status == "viable" and st_48_hi_thresh.is_censored is False
+
+    # 3. batch_evaluator respects 24 h wet-lab floor by default, honors override, & records observation_status
+    anchor = ConcentrationAnchor(
+        additive_name="Sorbitol",
+        published_concentration=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        parent_salt="ZnSO4",
+        parent_molarity=2.0,
+        target_electrolyte="2 M ZnSO4",
+        target_electrolyte_salt="ZnSO4",
+        target_salt_molarity=2.0,
+        scaling_factor=1.0,
+        shifted_anchor_conc=10.0,
+        min_conc=5.0,
+        max_conc=20.0,
+        electrolyte_adjustment_rationale="Test.",
+    )
+    plan = DoEPlan(
+        plan_id="P1",
+        additive_name="Sorbitol",
+        target_electrolyte_salt="ZnSO4",
+        target_salt_default_molarity=2.0,
+        target_salt_molarity_range=[1.0, 3.0],
+        method="lhs",
+        anchor=anchor,
+        parameters=[],
+        formulations=[FormulationPoint(sample_id="S01", additive_conc_mM=10.0, salt_conc_M=2.0)],
+        electrolyte_adjustment_rationale="Test.",
+    )
+    sched = DispensingSchedule(
+        schedule_id="SCH1",
+        target_electrolyte_salt="ZnSO4",
+        electrolyte_adjustment_rationale="Test.",
+        rack_format="24-vial rack",
+        total_vials=1,
+        total_volume_per_vial_uL=2000.0,
+        additive_stock_conc_mM=100.0,
+        salt_stock_name="3 M ZnSO4",
+        salt_stock_conc_M=3.0,
+        vials=[
+            RoboticVial(
+                vial_id="A1",
+                sample_id="S01",
+                rack_format="24-vial rack",
+                row="A",
+                col=1,
+                additive_conc_mM=10.0,
+                salt_conc_M=2.0,
+                additive_stock_uL=200.0,
+                salt_stock_uL=1333.3,
+                water_uL=466.7,
+                target_volume_uL=2000.0,
+            )
+        ],
+    )
+
+    def _analyze_adapter(data_source, **kw):
+        return run_analysis(
+            filepath=data_source,
+            technique_str=kw.get("technique", "galvanostatic_symmetric"),
+            area_cm2=kw.get("area_cm2", 1.13097),
+            no_html=True,
+            sample_id=kw.get("sample_id"),
+            file_source=kw.get("file_source"),
+        )
+
+    cells_def, obs_def = evaluate_batch(
+        plan, sched, analyze_fn=_analyze_adapter, iteration_round=0, target_dir=tmp_path, cycler_data=bench_csv, no_html=True
+    )
+    assert obs_def[0].status == "viable"
+    assert obs_def[0].is_censored is False
+    assert cells_def[0].metadata["observation_status"] == "viable"
+
+    cells_ovr, obs_ovr = evaluate_batch(
+        plan,
+        sched,
+        analyze_fn=_analyze_adapter,
+        iteration_round=0,
+        target_dir=tmp_path,
+        cycler_data=bench_csv,
+        no_html=True,
+        censor_threshold_hours=5.0,
+    )
+    assert obs_ovr[0].status == "censored"
+    assert obs_ovr[0].is_censored is True
+    assert cells_ovr[0].metadata["observation_status"] == "censored"

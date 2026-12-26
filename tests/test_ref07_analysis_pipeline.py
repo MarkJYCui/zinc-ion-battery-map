@@ -361,6 +361,9 @@ def test_ref07_analysis_options_parity_and_cli_flag_alignment(tmp_path):
         "--max-cycles", "15",
         "--time-window", "1.0", "20.0",
         "--trim-post-failure",
+        "--polarization-cutoff-v", "0.5",
+        "--short-circuit-threshold-mv", "10.0",
+        "--plating-polarity", "1",
         "--output-dir", str(tmp_path / "out"),
         "--output-json", str(tmp_path / "out" / "rep.json"),
         "--output-html", str(tmp_path / "out" / "rep.html"),
@@ -380,6 +383,9 @@ def test_ref07_analysis_options_parity_and_cli_flag_alignment(tmp_path):
         "max_cycles",
         "time_window",
         "trim_post_failure",
+        "polarization_cutoff_v",
+        "short_circuit_threshold_mv",
+        "plating_polarity",
         "output_dir",
         "output_json",
         "output_html",
@@ -422,3 +428,133 @@ def test_ref07_analyzer_cli_rejects_explicit_eis_and_keeps_auto_detect_guard(tmp
     assert report.technique == ElectrochemicalTechnique.EIS
     assert report.summary_metrics == {}
     assert report.visualization_html_path is None
+
+
+def test_fix06_d3_08_run_analysis_configurable_thresholds_and_plating_polarity(tmp_path, capsys):
+    """D3-08: run_analysis(), AnalysisOptions, MAPOrchestrator, and main.py honor threshold & polarity kwargs."""
+    import json
+    from map_orchestrator import MAPOrchestrator
+
+    # 1. Symmetric trace rising from 0.15 V to 0.60 V (4x growth -> below 5x runaway & 1.0 V default cutoff)
+    lines_pass = ["time/s,Ewe/V,I/mA\n"]
+    t_s = 0.0
+    for cyc, amp_v in enumerate((0.15, 0.16, 0.60, 0.62)):
+        for pol in (1.0, -1.0):
+            for _ in range(15):
+                lines_pass.append(f"{t_s:.1f},{pol * amp_v:.4f},{pol * 2.0:.3f}\n")
+                t_s += 120.0
+    pass_csv = tmp_path / "symm_06v_passivation.csv"
+    pass_csv.write_text("".join(lines_pass), encoding="utf-8")
+
+    rep_default_cut = run_analysis(pass_csv, technique_str="galvanostatic_symmetric", no_html=True)
+    assert rep_default_cut.symmetric_cell is not None
+    assert rep_default_cut.symmetric_cell.failure_mode == "none"
+
+    rep_05v_cut = run_analysis(
+        pass_csv,
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+        polarization_cutoff_v=0.5,
+    )
+    assert rep_05v_cut.symmetric_cell is not None
+    assert rep_05v_cut.symmetric_cell.failure_mode == "polarization_cut_off"
+
+    # 2. Symmetric trace with 8 mV plateau: healthy at default 5 mV, dendritic_short at 10 mV override
+    lines_lowv = ["time/s,Ewe/V,I/mA\n"]
+    t_s = 0.0
+    for _ in range(4):
+        for pol in (1.0, -1.0):
+            for _ in range(15):
+                lines_lowv.append(f"{t_s:.1f},{pol * 0.008:.5f},{pol * 2.0:.3f}\n")
+                t_s += 120.0
+    lowv_csv = tmp_path / "symm_8mv.csv"
+    lowv_csv.write_text("".join(lines_lowv), encoding="utf-8")
+
+    rep_5mv = run_analysis(lowv_csv, technique_str="galvanostatic_symmetric", no_html=True)
+    assert rep_5mv.symmetric_cell is not None
+    assert rep_5mv.symmetric_cell.short_circuit_detected is False
+    assert rep_5mv.symmetric_cell.failure_mode == "none"
+
+    rep_10mv = run_analysis(
+        lowv_csv,
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+        short_circuit_threshold_mv=10.0,
+    )
+    assert rep_10mv.symmetric_cell is not None
+    assert rep_10mv.symmetric_cell.short_circuit_detected is True
+    assert rep_10mv.symmetric_cell.failure_mode == "dendritic_short"
+
+    # 3. Asymmetric inverted-lead trace (plating_polarity=+1, NOP=40 mV, CE=95%)
+    lines_asym = ["time/s,Ewe/V,I/mA\n"]
+    t_s = 0.0
+    for _ in range(3):
+        # Positive-current plating: +0.080 V dip -> +0.040 V growth plateau (1.0 h)
+        for k in range(20):
+            v = 0.080 if k < 4 else 0.040
+            lines_asym.append(f"{t_s:.1f},{v:.4f},1.000\n")
+            t_s += 180.0
+        # Negative-current stripping: -0.040 V -> -0.500 V cutoff (0.95 h)
+        dt_strip = (0.95 * 3600.0) / 20.0
+        for k in range(20):
+            v = -0.040 if k < 16 else (-0.080 - 0.14 * (k - 16))
+            lines_asym.append(f"{t_s:.1f},{v:.4f},-1.000\n")
+            t_s += dt_strip
+    asym_csv = tmp_path / "asym_inverted.csv"
+    asym_csv.write_text("".join(lines_asym), encoding="utf-8")
+
+    rep_inv_kw = run_analysis(
+        asym_csv,
+        technique_str="galvanostatic_asymmetric",
+        area_cm2=1.0,
+        no_html=True,
+        plating_polarity=1,
+    )
+    assert rep_inv_kw.asymmetric_cell is not None
+    assert rep_inv_kw.asymmetric_cell.mean_nucleation_overpotential_mv == pytest.approx(40.0, abs=1.5)
+    assert rep_inv_kw.asymmetric_cell.average_ce_percent == pytest.approx(95.0, abs=2.5)
+
+    rep_inv_opts = run_analysis(
+        asym_csv,
+        options=AnalysisOptions(
+            technique_str="galvanostatic_asymmetric",
+            area_cm2=1.0,
+            no_html=True,
+            plating_polarity=1,
+        ),
+    )
+    assert rep_inv_opts.asymmetric_cell is not None
+    assert rep_inv_opts.asymmetric_cell.mean_nucleation_overpotential_mv == pytest.approx(40.0, abs=1.5)
+
+    rep_orch = MAPOrchestrator(output_dir=tmp_path).run_analysis(
+        asym_csv,
+        technique="galvanostatic_asymmetric",
+        area_cm2=1.0,
+        no_html=True,
+        plating_polarity=1,
+    )
+    assert rep_orch.asymmetric_cell is not None
+    assert rep_orch.asymmetric_cell.mean_nucleation_overpotential_mv == pytest.approx(40.0, abs=1.5)
+
+    rc = top_cli.main([
+        "run-analysis",
+        "--file", str(asym_csv),
+        "--technique", "galvanostatic_asymmetric",
+        "--area-cm2", "1.0",
+        "--plating-polarity", "1",
+        "--no-html",
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["asymmetric_cell"]["mean_nucleation_overpotential_mv"] == pytest.approx(40.0, abs=1.5)
+
+    # 4. Invalid kwargs rejected cleanly
+    with pytest.raises(ValueError, match="polarization_cutoff_v"):
+        run_analysis(pass_csv, no_html=True, polarization_cutoff_v=0.0)
+    with pytest.raises(ValueError, match="short_circuit_threshold_mv"):
+        run_analysis(pass_csv, no_html=True, short_circuit_threshold_mv=-1.0)
+    with pytest.raises(ValueError, match="plating_polarity"):
+        run_analysis(asym_csv, no_html=True, plating_polarity=0)
+    with pytest.raises(ValueError, match="plating_polarity"):
+        run_analysis(asym_csv, no_html=True, plating_polarity=True)

@@ -1306,9 +1306,14 @@ def _extract_tell_preview_from_report(
     report: ElectrochemicalAnalysisReport,
     *,
     lang: str = "en",
+    censor_threshold_hours: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Extract technique-aware BO objectives, censoring defaults, and QA warnings."""
-    fields = extract_report_observation_fields(report, min_viable_cycles=1)
+    fields = extract_report_observation_fields(
+        report,
+        min_viable_cycles=1,
+        censor_threshold_hours=censor_threshold_hours,
+    )
     qa_warnings: List[str] = []
     pts_count, _, _ = _count_report_data_points(report)
     if pts_count == 0:

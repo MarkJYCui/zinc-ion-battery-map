@@ -27,7 +27,7 @@ from models import (
     ElectrochemicalAnalysisReport,
     OptimizationObservation,
 )
-from orchestration.scoring import resolve_full_cell_ee
+from orchestration.scoring import extract_symmetric_failure_state, resolve_full_cell_ee
 from ui.helpers import (
     escape_html,
     fmt_metric as _fmt_metric,
@@ -42,7 +42,6 @@ from ui.services.bo_ledger import (
     _extract_tell_preview_from_report,
     _match_filename_to_vial,
     _parse_cycler_bytes_in_temp,
-    _resolve_symm_active_metric,
     _upsert_observations_into_ledger,
     build_batch_tell_rows,
     build_tell_vial_choices,
@@ -251,7 +250,20 @@ def _render_tab4_tell_inputs_and_preview(
                 st.metric(p_lbl, p_val)
 
     if preview["overpotential_masked"]:
-        st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
+        is_passivated_mask = (
+            str(preview.get("status") or "").strip().lower() == "passivated"
+            or str(preview.get("failure_mode") or "").strip().lower() in {"polarization_cut_off", "passivation"}
+        )
+        if is_passivated_mask:
+            pass_warn = next(
+                (str(w) for w in (preview.get("qa_warnings") or []) if "passivation" in str(w).lower()),
+                None,
+            )
+            st.warning(
+                f"⚠️ {pass_warn or 'Cycle-1 instant passivation: overpotential masked (None)'}"
+            )
+        else:
+            st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
     elif preview["qa_warnings"]:
         st.warning("⚠️ **QA Review Flags:** " + " • ".join(preview["qa_warnings"]))
 
@@ -731,34 +743,23 @@ def _render_demo_benchmark_switcher() -> None:
 
 def _extract_symmetric_stage_metrics(symm: Any) -> Dict[str, Any]:
     """Extract Stage 1 (active) and Stage 2 (total/failure) display metrics for a symmetric cell."""
-    tot_m = symm.total_test_summary
+    state = extract_symmetric_failure_state(symm)
     tot_dur = (
-        tot_m.get("nominal_duration_hours")
-        if (tot_m is not None and tot_m.get("nominal_duration_hours") is not None)
+        state.nominal_duration_hours
+        if state.nominal_duration_hours is not None
         else symm.total_lifespan_hours
     )
-    fail_mode_raw = (
-        (tot_m.get("failure_mode") if (tot_m is not None and tot_m.get("failure_mode")) else None)
-        or symm.failure_mode
-    )
-    fail_t = (
-        tot_m.get("failure_time_hours")
-        if (tot_m is not None and tot_m.get("failure_time_hours") is not None)
-        else symm.failure_time_hours
-    )
-    short_det = (
-        tot_m.get("short_circuit_detected")
-        if (tot_m is not None and tot_m.get("short_circuit_detected") is not None)
-        else symm.short_circuit_detected
-    )
+    # Keep Short-Circuit Detected consistent with soft_short_detected & canonical state,
+    # while never flagging a passivated cell as shorted.
+    short_det = bool(state.short_detected and not state.is_passivated)
     return {
-        "act_lifespan": _resolve_symm_active_metric(symm, "active_lifespan_hours", "total_lifespan_hours"),
-        "act_cycles": _resolve_symm_active_metric(symm, "active_cycles", "total_cycles"),
-        "act_overpot": _resolve_symm_active_metric(symm, "mean_overpotential_mv", "mean_overpotential_mv"),
-        "act_hyst": _resolve_symm_active_metric(symm, "mean_hysteresis_mv", "mean_hysteresis_mv"),
+        "act_lifespan": state.active_lifespan_hours,
+        "act_cycles": state.active_cycles,
+        "act_overpot": state.mean_overpotential_mv,
+        "act_hyst": state.mean_hysteresis_mv,
         "tot_dur": tot_dur,
-        "fail_mode_raw": fail_mode_raw,
-        "fail_t": fail_t,
+        "fail_mode_raw": state.failure_mode,
+        "fail_t": state.failure_time_hours,
         "short_det": short_det,
     }
 

@@ -876,3 +876,284 @@ def test_cq1a_01_build_custom_bo_campaign_result_uses_generate_schedule_and_surf
     with patch.object(RoboticDispenserEngine, "generate_schedule", side_effect=RuntimeError("unexpected boom")):
         with pytest.raises(RuntimeError, match="unexpected boom"):
             build_fn(ss_valid)
+
+
+# ---------------------------------------------------------------------------
+# 6. FIX-06 (D3-07, D3-08): Tab 4 Soft-Short / Passivation / <24 h Censor Toggle
+#    & Tab 1 Canonical Evaluated-Formulations Status/Failure-Mode Alignment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.ui
+def test_fix06_d3_07_tab4_soft_short_passivation_and_tab1_canonical_status():
+    from streamlit.testing.v1 import AppTest
+    from analysis.analyzer_cli import run_analysis
+    from models import (
+        ActiveCyclingMetrics,
+        AsymmetricHalfCellAnalysis,
+        CampaignResult,
+        ConcentrationAnchor,
+        DispensingSchedule,
+        DoEPlan,
+        ElectrochemicalAnalysisReport,
+        ElectrochemicalTechnique,
+        ElectrodeGeometry,
+        FormulatedCellResult,
+        FormulationPoint,
+        NormalizedElectrochemicalData,
+        OptimizationObservation,
+        RoboticVial,
+        SymmetricCellAnalysis,
+        TotalTestSummary,
+    )
+    from ui.tabs.tab1_run import _build_evaluated_cells_df
+    from ui.tabs.tab4_analysis import _extract_symmetric_stage_metrics
+
+    # 1. Tab 4 stage-metric helper: soft-short -> short_det=True; passivated with noise -> short_det=False
+    symm_soft = SymmetricCellAnalysis(
+        total_cycles=20,
+        total_lifespan_hours=40.0,
+        mean_overpotential_mv=30.0,
+        mean_hysteresis_mv=60.0,
+        short_circuit_detected=False,
+        soft_short_detected=True,
+        failure_cycle=10,
+        failure_time_hours=20.0,
+        failure_mode="soft_short",
+        active_cycling_metrics=ActiveCyclingMetrics(
+            active_lifespan_hours=20.0,
+            active_cycles=9,
+            mean_overpotential_mv=32.0,
+            mean_hysteresis_mv=64.0,
+        ),
+        total_test_summary=TotalTestSummary(
+            nominal_duration_hours=40.0,
+            failure_mode="soft_short",
+            failure_time_hours=20.0,
+            failure_cycle=10,
+            short_circuit_detected=False,
+        ),
+    )
+    stage_soft = _extract_symmetric_stage_metrics(symm_soft)
+    assert stage_soft["fail_mode_raw"] == "soft_short"
+    assert stage_soft["short_det"] is True
+
+    symm_pass_c1 = SymmetricCellAnalysis(
+        total_cycles=2,
+        total_lifespan_hours=4.0,
+        mean_overpotential_mv=600.0,
+        mean_hysteresis_mv=1200.0,
+        short_circuit_detected=False,
+        soft_short_detected=True,
+        failure_cycle=1,
+        failure_time_hours=0.2,
+        failure_mode="polarization_cut_off",
+        active_cycling_metrics=ActiveCyclingMetrics(
+            active_lifespan_hours=0.0,
+            active_cycles=0,
+            mean_overpotential_mv=None,
+            mean_hysteresis_mv=None,
+        ),
+        total_test_summary=TotalTestSummary(
+            nominal_duration_hours=4.0,
+            failure_mode="polarization_cut_off",
+            failure_time_hours=0.2,
+            failure_cycle=1,
+            short_circuit_detected=False,
+        ),
+    )
+    stage_pass = _extract_symmetric_stage_metrics(symm_pass_c1)
+    assert stage_pass["fail_mode_raw"] == "polarization_cut_off"
+    assert stage_pass["short_det"] is False
+
+    # 2. Tab 4 AppTest: soft-short displays Short-Circuit Detected=True; C1 passivation emits passivation warning
+    norm_min = NormalizedElectrochemicalData(
+        time_s=[0.0, 3600.0, 7200.0, 10800.0],
+        display_time=[0.0, 1.0, 2.0, 3.0],
+        voltage_v=[0.03, -0.03, 0.03, -0.03],
+        current_ma=[1.0, -1.0, 1.0, -1.0],
+    )
+    rep_soft = ElectrochemicalAnalysisReport(
+        sample_id="S_SOFT",
+        file_source="soft_short.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.13),
+        processed_data=norm_min,
+        symmetric_cell=symm_soft,
+    )
+    at = AppTest.from_file(APP_PATH, default_timeout=40.0)
+    at.session_state["app_operating_mode"] = "custom"
+    at.session_state["_last_operating_mode"] = "custom"
+    at.session_state["_active_tab_id"] = "analysis"
+    at.session_state["custom_analysis_report"] = rep_soft
+    at.run()
+    assert not at.exception, f"Tab 4 soft-short render raised: {at.exception}"
+    metrics_soft = {m.label: m.value for m in at.metric}
+    assert metrics_soft["Short-Circuit Detected"] == "True"
+    assert "Soft" in metrics_soft["Failure Mode"]
+
+    rep_pass_c1 = ElectrochemicalAnalysisReport(
+        sample_id="S_PASS_C1",
+        file_source="pass_c1.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.13),
+        processed_data=norm_min,
+        symmetric_cell=symm_pass_c1,
+    )
+    at.session_state["custom_analysis_report"] = rep_pass_c1
+    at.run()
+    assert not at.exception, f"Tab 4 Cycle-1 passivation render raised: {at.exception}"
+    warn_texts = [str(w.value) for w in at.warning]
+    assert any("passivation" in t.lower() for t in warn_texts)
+    assert all("instant short" not in t.lower() for t in warn_texts)
+    metrics_pass = {m.label: m.value for m in at.metric}
+    assert metrics_pass["Short-Circuit Detected"] == "False"
+
+    # 3. Tab 4 AppTest on 5.98 h benchmark_zn_symmetric_cell.csv: right-censor toggle defaults OFF (D3-08)
+    bench_rep = run_analysis(
+        ROOT_DIR / "samples" / "benchmark_zn_symmetric_cell.csv",
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+        sample_id="benchmark_zn_symmetric_cell",
+        file_source="benchmark_zn_symmetric_cell.csv",
+    )
+    at.session_state["custom_analysis_report"] = bench_rep
+    at.run()
+    assert not at.exception, f"Tab 4 short benchmark render raised: {at.exception}"
+    assert at.toggle(key="tab4_tell_censor_toggle").value is False
+
+    # 4. Tab 1 _build_evaluated_cells_df: canonical status (not "completed" on C1 short) & non-symmetric failure_mode
+    anchor = ConcentrationAnchor(
+        additive_name="Sorbitol",
+        published_concentration=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        parent_salt="ZnSO4",
+        parent_molarity=2.0,
+        target_electrolyte="2 M ZnSO4",
+        target_electrolyte_salt="ZnSO4",
+        target_salt_molarity=2.0,
+        scaling_factor=1.0,
+        shifted_anchor_conc=10.0,
+        min_conc=5.0,
+        max_conc=20.0,
+        electrolyte_adjustment_rationale="Test.",
+    )
+    plan = DoEPlan(
+        plan_id="P_TAB1",
+        additive_name="Sorbitol",
+        target_electrolyte_salt="ZnSO4",
+        target_salt_default_molarity=2.0,
+        target_salt_molarity_range=[1.0, 3.0],
+        method="lhs",
+        anchor=anchor,
+        parameters=[],
+        formulations=[
+            FormulationPoint(sample_id="S01", additive_conc_mM=10.0, salt_conc_M=2.0),
+            FormulationPoint(sample_id="S02", additive_conc_mM=15.0, salt_conc_M=2.0),
+        ],
+        electrolyte_adjustment_rationale="Test.",
+    )
+    sched = DispensingSchedule(
+        schedule_id="SCH_TAB1",
+        target_electrolyte_salt="ZnSO4",
+        electrolyte_adjustment_rationale="Test.",
+        rack_format="24-vial rack",
+        total_vials=2,
+        total_volume_per_vial_uL=2000.0,
+        additive_stock_conc_mM=100.0,
+        salt_stock_name="3 M ZnSO4",
+        salt_stock_conc_M=3.0,
+        vials=[
+            RoboticVial(
+                vial_id="A1", sample_id="S01", rack_format="24-vial rack", row="A", col=1,
+                additive_conc_mM=10.0, salt_conc_M=2.0, additive_stock_uL=200.0,
+                salt_stock_uL=1333.3, water_uL=466.7, target_volume_uL=2000.0,
+            ),
+            RoboticVial(
+                vial_id="A2", sample_id="S02", rack_format="24-vial rack", row="A", col=2,
+                additive_conc_mM=15.0, salt_conc_M=2.0, additive_stock_uL=300.0,
+                salt_stock_uL=1333.3, water_uL=366.7, target_volume_uL=2000.0,
+            ),
+        ],
+    )
+    rep_c1_short = ElectrochemicalAnalysisReport(
+        sample_id="S01",
+        file_source="s01_short.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_SYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.13),
+        processed_data=norm_min,
+        symmetric_cell=SymmetricCellAnalysis(
+            total_cycles=1,
+            total_lifespan_hours=0.5,
+            mean_overpotential_mv=1.0,
+            mean_hysteresis_mv=2.0,
+            short_circuit_detected=True,
+            failure_cycle=1,
+            failure_time_hours=0.1,
+            failure_mode="dendritic_short",
+            active_cycling_metrics=ActiveCyclingMetrics(
+                active_lifespan_hours=0.0, active_cycles=0, mean_overpotential_mv=None, mean_hysteresis_mv=None
+            ),
+        ),
+    )
+    rep_asym_fail = ElectrochemicalAnalysisReport(
+        sample_id="S02",
+        file_source="s02_asym.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.0),
+        processed_data=norm_min,
+        asymmetric_cell=AsymmetricHalfCellAnalysis(
+            total_cycles=5,
+            average_ce_percent=112.0,
+            final_ce_percent=115.0,
+            cumulative_capacity_mah_cm2=5.0,
+            mean_nucleation_overpotential_mv=25.0,
+            anomalous_ce_detected=True,
+            failure_mode="anomalous_ce",
+        ),
+    )
+    cell_short = FormulatedCellResult(
+        sample_id="S01",
+        vial_id="A1",
+        additive_conc_mM=10.0,
+        salt_conc_M=2.0,
+        analysis_report=rep_c1_short,
+        performance_score=0.0,
+        status="completed",
+    )
+    cell_asym = FormulatedCellResult(
+        sample_id="S02",
+        vial_id="A2",
+        additive_conc_mM=15.0,
+        salt_conc_M=2.0,
+        analysis_report=rep_asym_fail,
+        performance_score=0.0,
+        status="completed",
+        metadata={"failure_mode": "anomalous_ce", "observation_status": "failed"},
+    )
+    camp_with_obs = CampaignResult(
+        campaign_id="CAMP_TAB1_STATUS",
+        target_salt="ZnSO4",
+        formulation_plan=plan,
+        formulation_plans=[plan],
+        dispensing_schedule=sched,
+        dispensing_schedules=[sched],
+        cell_results=[cell_short, cell_asym],
+        observations=[
+            OptimizationObservation.from_cell_result(cell_short),
+            OptimizationObservation.from_cell_result(cell_asym),
+        ],
+        output_dir="in-memory",
+    )
+    df_with_obs = _build_evaluated_cells_df(camp_with_obs).set_index("Sample ID")
+    assert df_with_obs.loc["S01", "Status"] == "shorted"
+    assert df_with_obs.loc["S02", "Status"] == "failed"
+    assert "unknown" not in str(df_with_obs.loc["S02", "Failure Mode"]).lower()
+    assert "anomalous" in str(df_with_obs.loc["S02", "Failure Mode"]).lower()
+
+    # Also without campaign.observations populated (falls back to report/metadata cleanly)
+    camp_no_obs = camp_with_obs.model_copy(update={"observations": []})
+    df_no_obs = _build_evaluated_cells_df(camp_no_obs).set_index("Sample ID")
+    assert df_no_obs.loc["S01", "Status"] == "shorted"
+    assert df_no_obs.loc["S02", "Status"] == "failed"
+    assert "anomalous" in str(df_no_obs.loc["S02", "Failure Mode"]).lower()

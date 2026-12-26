@@ -433,6 +433,9 @@ def handle_analysis(args: argparse.Namespace) -> int:
             max_cycles=getattr(args, "max_cycles", None),
             time_window=getattr(args, "time_window", None),
             trim_post_failure=bool(getattr(args, "trim_post_failure", False)),
+            polarization_cutoff_v=getattr(args, "polarization_cutoff_v", None),
+            short_circuit_threshold_mv=getattr(args, "short_circuit_threshold_mv", None),
+            plating_polarity=getattr(args, "plating_polarity", None),
         )
         report = orchestrator.run_analysis(data_source=args.file, config=ana_cfg)
         if args.json:

@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 from orchestration.scoring import (
     _safe_finite_float,
     extract_symmetric_failure_state,
+    is_asymmetric_anomalous_ce,
     resolve_full_cell_ee,
 )
 from schemas.campaign import FormulatedCellResult
@@ -64,11 +65,16 @@ def _extract_symmetric_fields(
     )
     qa_warnings: List[str] = []
     if state.is_instant_failure:
-        qa_warnings.append("Cycle-1 instant short: overpotential masked (None)")
-    elif state.short_detected and state.mean_overpotential_mv is None:
-        qa_warnings.append("Short detected with masked overpotential (None)")
+        if state.is_passivated:
+            qa_warnings.append("Cycle-1 instant passivation: overpotential masked (None)")
+        elif state.short_detected:
+            qa_warnings.append("Cycle-1 instant short: overpotential masked (None)")
+        else:
+            qa_warnings.append("Cycle-1 instant failure: overpotential masked (None)")
     elif state.is_passivated and state.mean_overpotential_mv is None:
         qa_warnings.append("Passivation detected with missing overpotential (None)")
+    elif state.short_detected and state.mean_overpotential_mv is None:
+        qa_warnings.append("Short detected with masked overpotential (None)")
 
     if state.active_lifespan_hours is None:
         qa_warnings.append("Missing Active Lifespan (None)")
@@ -149,11 +155,11 @@ def _extract_asymmetric_fields(
         overpotential_masked = nuc_op is None
         if overpotential_masked:
             qa_warnings.append("Short-circuit detected: nucleation overpotential masked (None)")
-    elif asym.anomalous_ce_detected or (avg_ce is not None and avg_ce > 105.0):
+    elif is_asymmetric_anomalous_ce(asym):
         is_viable = False
         status = "failed"
         failure_mode = "anomalous_ce"
-        qa_warnings.append("Anomalous CE (>105% or unit mismatch)")
+        qa_warnings.append("Anomalous CE (cycle >105% or average >102% / unit mismatch)")
     elif asym.total_cycles < min_viable_cycles:
         is_viable = False
         status = "failed"
@@ -484,7 +490,12 @@ def build_observation_from_cell_result(
             status = "viable"
             is_viable = True
 
-    perf_score = _safe_finite_float(cell.performance_score)
+    if status == "pending_cycling":
+        perf_score: Optional[float] = None
+    elif not is_viable:
+        perf_score = 0.0
+    else:
+        perf_score = _safe_finite_float(cell.performance_score)
 
     return OptimizationObservation(
         sample_id=cell.sample_id,
