@@ -15,9 +15,7 @@ Tests cover:
 import json
 import math
 import warnings
-import numpy as np
 import pytest
-from pydantic import ValidationError
 
 from models import (
     ConcentrationAnchor,
@@ -38,19 +36,15 @@ from models import (
 import optimization.concentration_anchor as anchor_mod
 from optimization.concentration_anchor import (
     ConcentrationAnchorEngine,
-    CANONICAL_ELECTROLYTE_PROFILES,
-    ELECTROLYTE_SCALING_RULES,
-    DEMAND_RATIOS,
     parse_salt_string,
 )
 from optimization.doe_engine import DoEEngine
 from optimization.dispenser import RoboticDispenserEngine, normalize_rack_format
-from optimization.planner_cli import run_planner, parse_args
+from optimization.planner_cli import run_planner
 from core.exceptions import OversaturatedFormulationWarning
 from core.formulation_utils import is_point_feasible
 
-
-
+pytestmark = pytest.mark.unit
 
 
 def test_concentration_anchor_schema():
@@ -1961,6 +1955,58 @@ def test_planner_cli_unit_conversion_override_precedence_and_candidate_fallback(
     assert "0.5 mM" in printed
     assert "Temp (C)" in printed
     assert "Sample" in printed
+
+
+def test_cq2_06_planner_cli_passes_stock_constraints_to_doe_engine(capsys):
+    """CQ2-06: planner_cli must pass stock & volume constraints into DoEEngine so all CLI vials are feasible."""
+    # Anchor bounds for 50 mM D-Sorbitol in 2 M ZnSO4 are [10, 150] mM x [1.0, 3.0] M.
+    # With 80 mM additive stock & 3.5 M salt stock, unconstrained LHS generates oversaturated vials;
+    # constrained DoE must keep every vial physically feasible with >= 5 uL pipetting floor.
+    code = run_planner([
+        "--additive", "D-Sorbitol",
+        "--published-conc", "50",
+        "--parent-electrolyte", "2 M ZnSO4",
+        "--target-electrolyte", "2 M ZnSO4",
+        "--method", "lhs",
+        "--samples", "6",
+        "--seed", "42",
+        "--additive-stock-conc", "80",
+        "--salt-stock-conc", "3.5",
+        "--total-volume-ul", "2000",
+        "--json",
+    ])
+    assert code == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["vials"]) == 6
+    for vial in data["vials"]:
+        assert vial["is_feasible"] is True, f"Infeasible CLI vial generated: {vial}"
+        total_disp = vial["additive_stock_uL"] + vial["salt_stock_uL"] + vial["water_uL"]
+        assert total_disp == pytest.approx(2000.0, abs=0.1)
+        assert vial["additive_stock_uL"] >= 5.0
+        assert vial["salt_stock_uL"] >= 5.0
+        assert vial["water_uL"] == 0.0 or vial["water_uL"] >= 5.0
+
+    # Also verify 96-well plate default volume (200 uL) is propagated when --total-volume-ul is omitted
+    code_96 = run_planner([
+        "--additive", "D-Sorbitol",
+        "--published-conc", "50",
+        "--parent-electrolyte", "2 M ZnSO4",
+        "--target-electrolyte", "2 M ZnSO4",
+        "--method", "sobol",
+        "--samples", "4",
+        "--rack-format", "96-well plate",
+        "--additive-stock-conc", "100",
+        "--salt-stock-conc", "3.5",
+        "--json",
+    ])
+    assert code_96 == 0
+    data_96 = json.loads(capsys.readouterr().out)
+    assert data_96["total_volume_per_vial_uL"] == pytest.approx(200.0)
+    assert all(v["is_feasible"] is True for v in data_96["vials"])
+    for v in data_96["vials"]:
+        assert v["additive_stock_uL"] >= 5.0
+        assert v["salt_stock_uL"] >= 5.0
+        assert v["water_uL"] == 0.0 or v["water_uL"] >= 5.0
 
 
 

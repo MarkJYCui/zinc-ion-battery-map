@@ -7,7 +7,6 @@ schemas, and authentic CC-BY 4.0 samples/ integrity (A6-01).
 from __future__ import annotations
 
 import json
-import math
 import re
 from pathlib import Path
 
@@ -24,7 +23,6 @@ from models import (
     Concentration,
     ConcentrationAnchor,
     CyclerRawData,
-    DispensingSchedule,
     DoEParameter,
     DoEPlan,
     EISAnalysis,
@@ -47,6 +45,8 @@ from models import (
     TotalTestSummary,
     _coerce_optional_float,
 )
+
+pytestmark = pytest.mark.unit
 
 
 # =====================================================================

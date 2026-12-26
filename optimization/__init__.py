@@ -2,27 +2,16 @@
 Phase 2: Autonomous Design of Experiments (DoE), Bayesian Optimization & Electrolyte-Aware
 Robotic Formulation Engine.
 Materials Acceleration Platform (MAP) for Zinc-Ion Batteries (ZIB).
-
-Exports:
-    - ConcentrationAnchorEngine: Dynamically shifts concentration anchors across electrolyte chemistries.
-    - CANONICAL_ELECTROLYTE_PROFILES: Standard operating parameters for all 6 major aqueous ZIB salts.
-    - ELECTROLYTE_SCALING_RULES: Mechanistic scaling coefficients and rationales.
-    - parse_salt_string: Electrolyte salt & molarity parser.
-    - resolve_concentration_to_mM: MW-aware concentration unit resolver.
-    - DoEEngine: Multi-factor sampling & BO engine supporting LHS, Sobol QMC, inscribed CCD, and Bayesian Optimization.
-    - BayesianOptimizationEngine: Constrained multi-objective GP BO engine (EHVI / UCB / ParEGO + Tobit-EM + viability GP).
-    - ObjectiveSpec, TECHNIQUE_OBJECTIVE_PRESETS, get_default_objectives, default_matern_kernel_factory,
-      compute_pareto_front, compute_pareto_hypervolume, exact_ehvi_2d.
-    - SyntheticElectrolyteOracle, OracleEvaluation: Stationary 2D physics-inspired electrochemical oracle.
-    - RoboticDispenserEngine: Generates physical pipetting schedules for robotic liquid handlers.
-    - normalize_rack_format: Canonical labware format normalizer.
-    - run_planner: Main orchestrator execution entry point.
 """
 
+from __future__ import annotations
+
+from typing import Any
+
 from .bo_engine import (
+    TECHNIQUE_OBJECTIVE_PRESETS,
     BayesianOptimizationEngine,
     ObjectiveSpec,
-    TECHNIQUE_OBJECTIVE_PRESETS,
     compute_pareto_front,
     compute_pareto_hypervolume,
     default_matern_kernel_factory,
@@ -32,20 +21,31 @@ from .bo_engine import (
 )
 from .concentration_anchor import (
     CANONICAL_ELECTROLYTE_PROFILES,
-    ConcentrationAnchorEngine,
     ELECTROLYTE_SCALING_RULES,
+    ConcentrationAnchorEngine,
     parse_salt_string,
     resolve_concentration_to_mM,
+    resolve_formulation_inputs,
 )
 from .dispenser import RoboticDispenserEngine, normalize_rack_format
 from .doe_engine import DoEEngine
-from .synthetic_oracle import OracleEvaluation, SyntheticElectrolyteOracle
+from .synthetic_oracle import (
+    OracleEvaluation,
+    SyntheticElectrolyteOracle,
+    create_benchmark_cycler_file,
+    write_symmetric_cycler_csv,
+)
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     if name == "run_planner":
         from .planner_cli import run_planner
+
         return run_planner
+    if name == "format_formulation_schedule":
+        from .planner_cli import format_formulation_schedule
+
+        return format_formulation_schedule
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
@@ -55,6 +55,7 @@ __all__ = [
     "ELECTROLYTE_SCALING_RULES",
     "parse_salt_string",
     "resolve_concentration_to_mM",
+    "resolve_formulation_inputs",
     "DoEEngine",
     "BayesianOptimizationEngine",
     "ObjectiveSpec",
@@ -67,7 +68,10 @@ __all__ = [
     "exact_ehvi_2d",
     "SyntheticElectrolyteOracle",
     "OracleEvaluation",
+    "create_benchmark_cycler_file",
+    "write_symmetric_cycler_csv",
     "RoboticDispenserEngine",
     "normalize_rack_format",
     "run_planner",
+    "format_formulation_schedule",
 ]

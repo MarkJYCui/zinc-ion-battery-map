@@ -27,7 +27,6 @@ from models import (
     ExtractedAdditive,
     Concentration,
     ZincIonBatteryContext,
-    ConcentrationAnchor,
     DoEPlan,
     DispensingSchedule,
     ElectrochemicalAnalysisReport,
@@ -38,8 +37,9 @@ from models import (
 from optimization.concentration_anchor import ConcentrationAnchorEngine
 from optimization.doe_engine import DoEEngine
 from optimization.dispenser import RoboticDispenserEngine
-from analysis.analyzer_cli import run_analysis
 from map_orchestrator import MAPOrchestrator, create_benchmark_cycler_file
+
+pytestmark = pytest.mark.unit
 
 
 # ==============================================================================
@@ -64,7 +64,6 @@ def test_phase1_to_phase2_handoff_with_extraction_result(tmp_path):
         data = json.load(f)
     extraction = ExtractionResult.model_validate(data)
     assert len(extraction.additives) > 0
-    additive = extraction.additives[0]
 
     orchestrator = MAPOrchestrator(output_dir=tmp_path)
     plan, schedule = orchestrator.run_formulation(
@@ -393,6 +392,7 @@ def test_full_campaign_with_live_query_discovery(tmp_path, monkeypatch):
     assert (output_dir / "campaign_summary.json").exists()
 
 
+@pytest.mark.slow
 def test_main_cli_run_pipeline_execution(tmp_path):
     """
     Verify top-level CLI main.py run-pipeline execution via subprocess:
@@ -533,6 +533,7 @@ def test_closed_loop_two_iteration_campaign(tmp_path):
 
 
 
+@pytest.mark.slow
 def test_main_cli_closed_loop_campaign_execution(tmp_path):
     """
     Verify top-level CLI execution for closed-loop active learning with --iterations 2:
@@ -1278,6 +1279,7 @@ def test_t9_a1_13_parent_electrolyte_override_and_slugified_campaign_id(tmp_path
 #     Right-Censored Survivors, Multi-Round Wet-Lab Ask/Tell Snapshot Round-Trips)
 # ==============================================================================
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "doe_method,al_strategy",
     [
@@ -1758,6 +1760,55 @@ def test_t14_multiround_wetlab_ask_tell_snapshot_roundtrip_sobol_to_bo(tmp_path)
     assert [pt.sample_id for pt in plan2.formulations] == ["S07", "S08"]
     assert all(v.is_feasible for v in sched2.vials)
     assert len(diag2.candidates) == 2
+
+
+def test_cq2_01_evaluate_batch_marks_analysis_crash_as_failed_not_pending(tmp_path):
+    """CQ2-01: analysis exception on an existing cycler file -> status='failed' (not 'pending_cycling')."""
+    orchestrator = MAPOrchestrator(output_dir=tmp_path)
+    anchor = orchestrator.anchor_engine.calculate_anchor(
+        additive_name="D-Sorbitol",
+        published_conc_mM=15.0,
+        parent_electrolyte="2 M ZnSO4",
+        target_electrolyte="2 M ZnSO4",
+        smiles="O[C@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO",
+    )
+    plan = orchestrator.doe_engine.create_plan(anchor=anchor, method="lhs", num_samples=2, seed=42)
+    schedule = orchestrator.dispenser_engine.generate_schedule(plan=plan, rack_format="24-vial rack")
+
+    # Provide a corrupt cycler file matching ONLY S01; leave S02 without a cycler file (genuinely pending)
+    cycler_dir = tmp_path / "incoming_cycler"
+    cycler_dir.mkdir()
+    corrupt_csv = cycler_dir / "S01_corrupt.csv"
+    corrupt_csv.write_text("not_a_valid_header_only_garbage\n###,@@@\n", encoding="utf-8")
+
+    cells, obs = orchestrator._evaluate_batch(
+        plan=plan,
+        schedule=schedule,
+        iteration_round=0,
+        target_dir=tmp_path,
+        cycler_data=cycler_dir,
+        use_benchmark=False,
+        technique="galvanostatic_symmetric",
+        no_html=True,
+    )
+    assert len(cells) == 2 and len(obs) == 2
+    by_cell = {c.sample_id: c for c in cells}
+    by_obs = {o.sample_id: o for o in obs}
+
+    # S01 had an experimental file that crashed analysis -> explicit failure status + error metadata
+    assert by_cell["S01"].status == "failed"
+    assert by_cell["S01"].analysis_report is None
+    assert "analysis_error" in by_cell["S01"].metadata
+    assert by_cell["S01"].metadata["failure_mode"] == "analysis_error"
+    assert by_obs["S01"].status == "failed"
+    assert by_obs["S01"].is_viable is False
+    assert by_obs["S01"].failure_mode == "analysis_error"
+
+    # S02 had NO cycler file -> valid pending_cycling status preserved
+    assert by_cell["S02"].status == "pending_cycling"
+    assert "analysis_error" not in by_cell["S02"].metadata
+    assert by_obs["S02"].status == "pending_cycling"
+    assert by_obs["S02"].is_viable is False
 
 
 

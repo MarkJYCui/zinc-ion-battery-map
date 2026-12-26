@@ -17,14 +17,10 @@ Tab 3 Formulation Fixes (`A7-01`, `A7-03`, `A7-04`, `A7-05`, `A7-07`):
 
 from __future__ import annotations
 
-import ast
-import hashlib
 import io
 import json
-import math
-import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, List
 
 import pandas as pd
 import pytest
@@ -45,122 +41,52 @@ def _all_markdown_text(at) -> str:
     return "\n".join(str(m.value) for m in at.markdown)
 
 
-def _extract_app_helpers(*names: str) -> Dict[str, Any]:
-    """Load selected pure helper functions from app.py via AST without executing Streamlit top-level UI."""
-    src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    from models import (
-        BODiagnostics,
-        CampaignResult,
-        ConcentrationAnchor,
-        DispensingSchedule,
-        DoEPlan,
-        FormulatedCellResult,
-        FormulationConstraints,
-        FormulationPoint,
-        OptimizationObservation,
-        RoboticVial,
-        WetLabCampaignSnapshot,
-    )
-    from map_orchestrator import MAPOrchestrator, _build_locked_constraints, sync_custom_formulation_pipeline
-    from optimization.bo_engine import BayesianOptimizationEngine, get_default_objectives
-    from optimization.concentration_anchor import CANONICAL_ELECTROLYTE_PROFILES
-    from ui.helpers import DEFAULT_DOE_SAMPLES
-
-    ns: Dict[str, Any] = {
-        "Any": Any,
-        "Dict": Dict,
-        "List": List,
-        "Optional": Any,
-        "Sequence": Any,
-        "Tuple": Any,
-        "Path": Path,
-        "io": io,
-        "re": re,
-        "math": math,
-        "json": json,
-        "hashlib": hashlib,
-        "pd": pd,
-        "BODiagnostics": BODiagnostics,
-        "CampaignResult": CampaignResult,
-        "ConcentrationAnchor": ConcentrationAnchor,
-        "DispensingSchedule": DispensingSchedule,
-        "DoEPlan": DoEPlan,
-        "FormulatedCellResult": FormulatedCellResult,
-        "FormulationConstraints": FormulationConstraints,
-        "FormulationPoint": FormulationPoint,
-        "OptimizationObservation": OptimizationObservation,
-        "RoboticVial": RoboticVial,
-        "WetLabCampaignSnapshot": WetLabCampaignSnapshot,
-        "MAPOrchestrator": MAPOrchestrator,
-        "_build_locked_constraints": _build_locked_constraints,
-        "sync_custom_formulation_pipeline": sync_custom_formulation_pipeline,
-        "BayesianOptimizationEngine": BayesianOptimizationEngine,
-        "get_default_objectives": get_default_objectives,
-        "CANONICAL_ELECTROLYTE_PROFILES": CANONICAL_ELECTROLYTE_PROFILES,
-        "DEFAULT_DOE_SAMPLES": DEFAULT_DOE_SAMPLES,
-        "_DOE_METHOD_OPTIONS": ["lhs", "ccd", "sobol", "bayesian"],
-        "_AL_STRATEGY_OPTIONS": ["exploration", "balanced", "refine"],
-        "_RACK_FORMAT_OPTIONS": ["24-vial rack", "96-well plate"],
-        "_OBJECTIVE_PROFILE_OPTIONS": ["Zn||Zn", "Zn||Cu", "Full Cell", "EIS", "LSV"],
-    }
-
-    target_set = set(names)
-    for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            t_id = None
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                t_id = node.targets[0].id
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                t_id = node.target.id
-            if t_id in target_set:
-                exec(compile(ast.get_source_segment(src, node), "app.py", "exec"), ns)
-        elif isinstance(node, ast.FunctionDef) and node.name in target_set:
-            exec(compile(ast.get_source_segment(src, node), "app.py", "exec"), ns)
-    return ns
-
-
 # ---------------------------------------------------------------------------
 # 1. Static Hygiene & Pure Helper Contracts (Cycle-1 Masking, CSV/XLSX Import, Guard)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.unit
 def test_tab3_static_hygiene_and_helper_contracts():
-    src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    tab4_marker = src.index("# TAB 4: STEP 3 ELECTROCHEMICAL ANALYSIS")
-    prefix_src = src[:tab4_marker]
-    tab3_marker = prefix_src.index("# TAB 3: STEP 2 FORMULATION & ROBOTIC DISPENSING")
-    tab3_src = prefix_src[tab3_marker:]
+    from analysis.visualization.technique_figures import _DOE_ROUND_COLORS
+    from ui.services.bo_ledger import (
+        _build_observation_from_row_fields,
+        _import_lab_results_to_ledger,
+    )
 
-    # Zero deprecated APIs, hardcoded white Plotly theme, or unguarded salt profile lookups in Core + Tabs 1-3
-    assert "use_container_width" not in prefix_src
-    assert "st.components.v1.html" not in prefix_src
-    assert "CANONICAL_ELECTROLYTE_PROFILES[selected_target_salt]" not in tab3_src
-    assert 'template="plotly_white"' not in tab3_src
+    ui_paths = [
+        ROOT_DIR / "app.py",
+        ROOT_DIR / "ui" / "state" / "session.py",
+        ROOT_DIR / "ui" / "state" / "caches.py",
+        ROOT_DIR / "ui" / "services" / "bo_ledger.py",
+        *sorted((ROOT_DIR / "ui" / "tabs").glob("*.py")),
+    ]
+    ui_sources = {p.name: p.read_text(encoding="utf-8") for p in ui_paths}
+    combined_src = "\n".join(ui_sources.values())
+    tech_figs_src = (ROOT_DIR / "analysis" / "visualization" / "technique_figures.py").read_text(encoding="utf-8")
 
-    # Key T13a architectural upgrades present
-    assert '"Round 3 (Adaptive DoE)"' in tab3_src
-    assert 'state_key="step2_demo_guide_exp"' in tab3_src
-    assert 'state_key="step2_downloads_exp"' in tab3_src
-    assert "def _render_tab3_wetlab_bo_studio" in prefix_src
-    assert "def _render_tab3_ot2_dispensing_section" in prefix_src
-    assert "suggest_next_batch" in prefix_src
-    assert "export_campaign_snapshot" in prefix_src
-    assert "import_campaign_snapshot" in prefix_src
+    # Zero deprecated APIs, hardcoded white Plotly theme, or unguarded salt profile lookups
+    for fname, src in ui_sources.items():
+        assert "use_container_width" not in src, f"Deprecated use_container_width in {fname}"
+        assert "st.components.v1.html" not in src, f"Deprecated components.v1.html in {fname}"
+        assert "CANONICAL_ELECTROLYTE_PROFILES[selected_target_salt]" not in src, f"Unguarded profile lookup in {fname}"
+        assert 'template="plotly_white"' not in src, f"Hardcoded plotly_white template in {fname}"
+
+    # Key T13a architectural upgrades present across app, extracted tabs/services, & Plotly builders
+    assert "create_doe_design_figure(" in ui_sources["tab3_formulation.py"]
+    assert "create_ot2_heatmap_figure(" in ui_sources["tab3_formulation.py"]
+    assert {0, 1, 2, 3}.issubset(_DOE_ROUND_COLORS.keys())
+    assert "Adaptive DoE" in tech_figs_src and '"Round 3"' in tech_figs_src
+    assert 'state_key="step2_demo_guide_exp"' in combined_src
+    assert 'state_key="step2_downloads_exp"' in combined_src
+    assert "def _render_tab3_wetlab_bo_studio" in combined_src
+    assert "def _render_tab3_ot2_dispensing_section" in combined_src
+    assert "suggest_next_batch" in combined_src
+    assert "export_campaign_snapshot" in combined_src
+    assert "import_campaign_snapshot" in combined_src
 
     # Test Cycle-1 short auto-masking & batch CSV/XLSX import directly on pure helpers
-    ns = _extract_app_helpers(
-        "_BO_LEDGER_STATUS_CHOICES",
-        "_BO_PROFILE_COLUMN_SPECS",
-        "_safe_float_or_none",
-        "_obs_to_ui_status",
-        "_compute_observation_score",
-        "_extract_profile_metric_value",
-        "_build_observation_from_row_fields",
-        "_import_lab_results_to_ledger",
-    )
-    build_obs = ns["_build_observation_from_row_fields"]
-    import_tbl = ns["_import_lab_results_to_ledger"]
+    build_obs = _build_observation_from_row_fields
+    import_tbl = _import_lab_results_to_ledger
 
     # Cycle-1 short must auto-mask bogus low overpotential (e.g. 2.4 mV) to None and mark non-viable
     obs_c1, masked_c1 = build_obs(
@@ -399,7 +325,6 @@ def test_tab3_esol_none_rationale_xss_and_custom_mode_ot2_unlock():
 @pytest.mark.ui
 def test_tab3_wetlab_ledger_suggest_next_batch_bo_and_snapshot_roundtrip():
     from streamlit.testing.v1 import AppTest
-    from models import OptimizationObservation
     from map_orchestrator import MAPOrchestrator
 
     pre_rep, pre_camp = _snapshot_output_dirs()
@@ -533,14 +458,7 @@ def test_tab3_wetlab_ledger_suggest_next_batch_bo_and_snapshot_roundtrip():
     snap_json = json.dumps(snap_dict, indent=2)
     assert "voltage_v" not in snap_json and "time_s" not in snap_json
 
-    ns_restore = _extract_app_helpers(
-        "_merge_round_plans",
-        "_merge_round_schedules",
-        "_build_tab3_active_constraints",
-        "_compute_wetlab_bo_surface",
-        "_restore_wetlab_snapshot_to_session",
-    )
-    restore_fn = ns_restore["_restore_wetlab_snapshot_to_session"]
+    from ui.services.bo_ledger import _restore_wetlab_snapshot_to_session
 
     at_fresh = AppTest.from_file(APP_PATH, default_timeout=40.0)
     at_fresh.session_state["app_operating_mode"] = "custom"
@@ -549,7 +467,7 @@ def test_tab3_wetlab_ledger_suggest_next_batch_bo_and_snapshot_roundtrip():
     at_fresh.run()
     assert not at_fresh.exception
 
-    restored = restore_fn(snap_json, at_fresh.session_state)
+    restored = _restore_wetlab_snapshot_to_session(snap_json, at_fresh.session_state)
     assert restored.anchor.additive_name == "Succinic acid"
     assert len(restored.observations) == 7
     at_fresh.run()

@@ -12,7 +12,6 @@ import math
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import Path
 
 import numpy as np
 import openpyxl
@@ -24,7 +23,6 @@ from analysis.visualization.plot_engine import (
     _decimate_xy_minmax,
     create_bo_convergence_figure,
     create_bo_surface_figure,
-    create_cv_figure,
     create_dqdv_figure,
     create_eis_figure,
     create_lsv_figures,
@@ -72,11 +70,12 @@ from models import (
     OptimizationObservation,
     RoboticVial,
     SymmetricCellAnalysis,
-    SymmetricCellCycleMetric,
     TotalTestSummary,
     ZincIonBatteryContext,
 )
 from optimization.bo_engine import BayesianOptimizationEngine, get_default_objectives
+
+pytestmark = pytest.mark.unit
 
 
 # -----------------------------------------------------------------------------
@@ -1357,3 +1356,204 @@ def test_campaign_dossier_bo_trace_sheet_and_calibration_audit():
     assert "BO_TRACE" in txt_out
     assert "285.00 ± 42.00" in txt_out
     assert "feasible_ehvi" in txt_out
+
+
+def test_cq3_01_bo_trace_non_symmetric_techniques_observed_and_predicted():
+    """CQ3-01: BO_Trace must resolve technique-adaptive observed/predicted metrics (no bogus N/A)."""
+    from export_engine import _extract_bo_trace_data
+
+    anchor = ConcentrationAnchor(
+        additive_name="Thiourea",
+        published_concentration=10.0,
+        parent_electrolyte="2 M ZnSO4",
+        parent_salt="ZnSO4",
+        parent_molarity=2.0,
+        target_electrolyte="2 M ZnSO4",
+        target_electrolyte_salt="ZnSO4",
+        target_salt_molarity=2.0,
+        scaling_factor=1.0,
+        shifted_anchor_conc=10.0,
+        min_conc=2.0,
+        max_conc=30.0,
+        solubility_ceiling_mM=150.0,
+        is_capped_by_solubility=False,
+        electrolyte_adjustment_rationale="Baseline",
+    )
+
+    def _build_non_symm_campaign(
+        *,
+        campaign_id: str,
+        profile: str,
+        active_objectives: list[str],
+        pred_means: dict[str, float],
+        pred_stds: dict[str, float],
+        r0_objs: dict[str, float],
+        r1_objs: dict[str, float],
+        r0_extra: dict[str, float] | None = None,
+        r1_extra: dict[str, float] | None = None,
+    ) -> CampaignResult:
+        plan_r0 = DoEPlan(
+            plan_id=f"{campaign_id}_R0",
+            additive_name="Thiourea",
+            target_electrolyte_salt="ZnSO4",
+            target_salt_default_molarity=2.0,
+            target_salt_molarity_range=[1.0, 3.0],
+            method="sobol",
+            anchor=anchor,
+            parameters=[],
+            formulations=[FormulationPoint(sample_id="S1", additive_conc_mM=5.0, salt_conc_M=2.0)],
+            electrolyte_adjustment_rationale="R0",
+            iteration_round=0,
+        )
+        diag_r1 = BODiagnostics(
+            iteration_round=1,
+            strategy="balanced",
+            acquisition_function="feasible_ehvi",
+            active_objectives=active_objectives,
+            candidates=[
+                BOCandidateSuggestion(
+                    sample_id="S2",
+                    additive_conc_mM=12.0,
+                    salt_conc_M=2.2,
+                    predicted_means=pred_means,
+                    predicted_stds=pred_stds,
+                    viability_probability=0.95,
+                    acquisition_value=0.31,
+                )
+            ],
+        )
+        plan_r1 = DoEPlan(
+            plan_id=f"{campaign_id}_R1",
+            additive_name="Thiourea",
+            target_electrolyte_salt="ZnSO4",
+            target_salt_default_molarity=2.0,
+            target_salt_molarity_range=[1.0, 3.0],
+            method="bayesian",
+            anchor=anchor,
+            parameters=[],
+            formulations=[FormulationPoint(sample_id="S2", additive_conc_mM=12.0, salt_conc_M=2.2, point_type="bo_candidate")],
+            electrolyte_adjustment_rationale="R1",
+            iteration_round=1,
+            metadata={"bo_diagnostics": diag_r1.model_dump()},
+        )
+        sched = DispensingSchedule(
+            schedule_id=f"SCHED_{campaign_id}",
+            target_electrolyte_salt="ZnSO4",
+            electrolyte_adjustment_rationale="BO",
+            rack_format="24-vial rack",
+            total_vials=2,
+            total_volume_per_vial_uL=2000.0,
+            additive_stock_conc_mM=100.0,
+            salt_stock_conc_M=3.5,
+            salt_stock_name="3.5 M ZnSO4",
+            vials=[
+                RoboticVial(
+                    vial_id="A1", sample_id="S1", rack_format="24-vial rack", row="A", col=1,
+                    additive_conc_mM=5.0, salt_conc_M=2.0, target_volume_uL=2000.0,
+                    additive_stock_uL=100.0, salt_stock_uL=1142.9, water_uL=757.1,
+                ),
+                RoboticVial(
+                    vial_id="A2", sample_id="S2", rack_format="24-vial rack", row="A", col=2,
+                    additive_conc_mM=12.0, salt_conc_M=2.2, target_volume_uL=2000.0,
+                    additive_stock_uL=240.0, salt_stock_uL=1257.1, water_uL=502.9,
+                ),
+            ],
+        )
+        obs = [
+            OptimizationObservation(
+                sample_id="S1", vial_id="A1", iteration_round=0,
+                additive_conc_mM=5.0, salt_conc_M=2.0,
+                objectives=r0_objs, extra_metrics=r0_extra or {},
+                performance_score=0.72, status="viable", is_viable=True,
+            ),
+            OptimizationObservation(
+                sample_id="S2", vial_id="A2", iteration_round=1,
+                additive_conc_mM=12.0, salt_conc_M=2.2,
+                objectives=r1_objs, extra_metrics=r1_extra or {},
+                performance_score=0.89, status="viable", is_viable=True,
+            ),
+        ]
+        cells = [
+            FormulatedCellResult(sample_id="S1", vial_id="A1", iteration_round=0, additive_conc_mM=5.0, salt_conc_M=2.0, performance_score=0.72),
+            FormulatedCellResult(sample_id="S2", vial_id="A2", iteration_round=1, additive_conc_mM=12.0, salt_conc_M=2.2, performance_score=0.89, is_pareto_optimal=True),
+        ]
+        return CampaignResult(
+            campaign_id=campaign_id,
+            target_salt="ZnSO4",
+            formulation_plan=plan_r1,
+            formulation_plans=[plan_r0, plan_r1],
+            dispensing_schedule=sched,
+            cell_results=cells,
+            observations=obs,
+            pareto_optimal_candidates=[cells[1]],
+            best_candidate=cells[1],
+            output_dir="",
+            iteration_round=1,
+            total_iterations=2,
+            metadata={"bo_objective_profile": profile},
+        )
+
+    # 1. Zn||Cu Asymmetric half-cell campaign
+    camp_asym = _build_non_symm_campaign(
+        campaign_id="BO_ASYM",
+        profile="Zn||Cu",
+        active_objectives=["average_ce_percent", "mean_nucleation_overpotential_mv"],
+        pred_means={"average_ce_percent": 2.35, "mean_nucleation_overpotential_mv": 26.4},
+        pred_stds={"average_ce_percent": 0.12, "mean_nucleation_overpotential_mv": 3.1},
+        r0_objs={"average_ce_percent": 98.4, "mean_nucleation_overpotential_mv": 35.2},
+        r1_objs={"average_ce_percent": 99.5, "mean_nucleation_overpotential_mv": 24.8},
+    )
+    _, calib_asym, _ = _extract_bo_trace_data(camp_asym)
+    assert "Observed Average CE (%)" in calib_asym[0]
+    assert "Observed Nucleation Overpotential (mV)" in calib_asym[0]
+    by_sid_asym = {row[1]: row for row in calib_asym[1:]}
+    assert by_sid_asym["S2"][6] == "2.35 ± 0.12"
+    assert by_sid_asym["S2"][7] == 99.5
+    assert by_sid_asym["S2"][8] == "26.40 ± 3.10"
+    assert by_sid_asym["S2"][9] == 24.8
+    assert by_sid_asym["S1"][7] == 98.4
+    assert by_sid_asym["S1"][9] == 35.2
+
+    # 2. EIS campaign (ASR stored in extra_metrics, raw ohms in objectives)
+    camp_eis = _build_non_symm_campaign(
+        campaign_id="BO_EIS",
+        profile="EIS",
+        active_objectives=["asr_rct_ohm_cm2", "asr_rs_ohm_cm2"],
+        pred_means={"asr_rct_ohm_cm2": 1.15, "asr_rs_ohm_cm2": 0.45},
+        pred_stds={"asr_rct_ohm_cm2": 0.08, "asr_rs_ohm_cm2": 0.05},
+        r0_objs={"charge_transfer_resistance_rct_ohm": 20.0, "solution_resistance_rs_ohm": 4.0},
+        r1_objs={"charge_transfer_resistance_rct_ohm": 12.5, "solution_resistance_rs_ohm": 2.8},
+        r0_extra={"asr_rct_ohm_cm2": 22.62, "asr_rs_ohm_cm2": 4.52},
+        r1_extra={"asr_rct_ohm_cm2": 14.14, "asr_rs_ohm_cm2": 3.17},
+    )
+    _, calib_eis, _ = _extract_bo_trace_data(camp_eis)
+    assert "Observed Rct·A (Ω·cm²)" in calib_eis[0]
+    assert "Observed Rs·A (Ω·cm²)" in calib_eis[0]
+    by_sid_eis = {row[1]: row for row in calib_eis[1:]}
+    assert by_sid_eis["S2"][7] == 14.14
+    assert by_sid_eis["S2"][9] == 3.17
+    assert by_sid_eis["S1"][7] == 22.62
+    assert by_sid_eis["S1"][9] == 4.52
+
+    # Verify XLSX & TXT export carry the non-symmetric observed values cleanly
+    wb_eis = _assert_valid_xlsx_zero_warnings(generate_campaign_summary_xlsx(camp_eis))
+    bo_text_eis = "\n".join(
+        " | ".join("" if v is None else str(v) for v in row)
+        for row in wb_eis["BO_Trace"].iter_rows(values_only=True)
+    )
+    assert "14.14" in bo_text_eis and "22.62" in bo_text_eis and "3.17" in bo_text_eis
+
+    # 3. Full Cell campaign (including energy_efficiency_percent fallback)
+    camp_fc = _build_non_symm_campaign(
+        campaign_id="BO_FC",
+        profile="Full Cell",
+        active_objectives=["capacity_retention_percent", "average_energy_efficiency_percent"],
+        pred_means={"capacity_retention_percent": 92.0, "average_energy_efficiency_percent": 79.5},
+        pred_stds={"capacity_retention_percent": 2.5, "average_energy_efficiency_percent": 1.8},
+        r0_objs={"capacity_retention_percent": 84.5, "energy_efficiency_percent": 74.2},
+        r1_objs={"capacity_retention_percent": 93.1, "average_energy_efficiency_percent": 80.4},
+    )
+    _, calib_fc, _ = _extract_bo_trace_data(camp_fc)
+    by_sid_fc = {row[1]: row for row in calib_fc[1:]}
+    assert by_sid_fc["S2"][7] == 93.1 and by_sid_fc["S2"][9] == 80.4
+    assert by_sid_fc["S1"][7] == 84.5 and by_sid_fc["S1"][9] == 74.2

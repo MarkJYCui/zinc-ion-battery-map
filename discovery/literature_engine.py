@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import sys
 import textwrap
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from rdkit import Chem
 
@@ -26,10 +26,9 @@ from discovery.extractor import (
     GENERIC_NON_ADDITIVES,
     PaperExtractor,
     _parse_llm_json,
-    clean_llm_json_output,
+    clean_llm_json_output as clean_llm_json_output,
 )
 from discovery.formula_utils import (
-    format_chem_formula,
     get_chemical_formula,
     normalize_condition_key,
     parse_and_convert_concentration,
@@ -43,13 +42,9 @@ from discovery.similarity import (
 )
 from models import (
     CandidateMolecule,
-    Concentration,
-    CyclingCondition,
     ExtractedAdditive,
     ExtractionResult,
     PaperMetadata,
-    PerformanceMetrics,
-    ZincIonBatteryContext,
 )
 
 logger = logging.getLogger("LiteratureDiscoveryEngine")
@@ -78,24 +73,19 @@ def parse_llm_response(raw_response: Optional[str]) -> Dict[str, Any]:
         if isinstance(parsed, list):
             return {"additives": parsed, "summary": "Parsed JSON list response."}
         return {"additives": [], "summary": f"Unexpected JSON type: {type(parsed).__name__}"}
-    except Exception as e:
-        logger.error(f"Failed to parse LLM response as JSON: {e}")
-        return {"additives": [], "summary": f"Failed to parse JSON response: {e}"}
-
-
-def extract_additive_info(raw_response: Optional[str]) -> Dict[str, Any]:
-    """Alias for parse_llm_response."""
-    return parse_llm_response(raw_response)
+    except (ValueError, TypeError) as exc:
+        logger.error("Failed to parse LLM response as JSON: %s", exc)
+        return {"additives": [], "summary": f"Failed to parse JSON response: {exc}"}
 
 
 def _is_non_small_molecule_additive(
     name: str,
-    functional_groups: Optional[List[str]] = None,
+    functional_groups: Optional[Sequence[str]] = None,
 ) -> bool:
     """Return True if an additive is a nanomaterial, polymer, or complex mixture without a small-molecule SMILES."""
     if is_non_small_molecule(name):
         return True
-    for fg in functional_groups or []:
+    for fg in functional_groups or ():
         fg_low = str(fg or "").lower()
         if any(hint in fg_low for hint in _NON_SMALL_MOL_FG_HINTS):
             return True
@@ -105,7 +95,80 @@ def _is_non_small_molecule_additive(
 def _canonical_smiles_from_mol(mol: Optional[Chem.Mol]) -> str:
     if mol is None or mol.GetNumAtoms() == 0:
         return ""
-    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+    return str(Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+
+
+def _unpack_additive_inputs(
+    additives: Optional[Sequence[Any]],
+    *,
+    default_paper_title: Optional[str] = None,
+) -> List[Tuple[Any, Optional[str]]]:
+    """
+    Normalize mixed discovery inputs into ``(item, paper_title)`` pairs.
+    Supports ``ExtractedAdditive``, ``CandidateMolecule``, ``str``, or batch record dicts
+    ``{'paper': ..., 'additive': ..., 'additives': [...]}``.
+    """
+    entries: List[Tuple[Any, Optional[str]]] = []
+    for item in additives or ():
+        if item is None:
+            continue
+        if isinstance(item, dict) and ("additive" in item or "additives" in item):
+            p_obj = item.get("paper")
+            p_title = (
+                p_obj.get("title")
+                if isinstance(p_obj, dict)
+                else getattr(p_obj, "title", None)
+            ) or default_paper_title
+            rec_adds = item.get("additives")
+            if isinstance(rec_adds, list) and rec_adds:
+                for sub_item in rec_adds:
+                    if sub_item is not None:
+                        entries.append((sub_item, p_title))
+            elif item.get("additive") is not None:
+                entries.append((item["additive"], p_title))
+        else:
+            entries.append((item, default_paper_title))
+    return entries
+
+
+def _sort_candidates(candidates: List[CandidateMolecule]) -> List[CandidateMolecule]:
+    """Sort candidates by Tanimoto similarity DESC, tie-breaking by aqueous solubility (LogS DESC, None last)."""
+    candidates.sort(
+        key=lambda c: (c.similarity_score, c.logs if c.logs is not None else -99.0),
+        reverse=True,
+    )
+    return candidates
+
+
+def _build_direct_sdl_notes(
+    *,
+    non_small: bool,
+    mol: Optional[Chem.Mol],
+    desc: Optional[Dict[str, Any]],
+    conc_val: Optional[float],
+    stored_unit: Optional[str],
+    is_molar: bool,
+    default_note: str,
+) -> str:
+    notes_parts: List[str] = []
+    if non_small:
+        notes_parts.append(
+            "Non-small-molecule additive (nanomaterial/polymer); outside RDKit small-molecule & Delaney ESOL domain."
+        )
+    elif mol is not None and desc is not None and not desc.get("esol_applicable", True):
+        notes_parts.append(
+            f"Outside ESOL domain ({desc.get('esol_reason', 'inapplicable')}); verify empirical aqueous solubility."
+        )
+    elif mol is None:
+        notes_parts.append("Chemical structure unresolved; verify solubility empirically.")
+    else:
+        notes_parts.append(default_note)
+
+    if conc_val is not None and not is_molar:
+        notes_parts.append(
+            f"Reported in non-molar unit ({stored_unit}); requires empirical density/MW conversion before molar BO bounds."
+        )
+    return " ".join(notes_parts)
 
 
 class LiteratureDiscoveryEngine:
@@ -117,17 +180,13 @@ class LiteratureDiscoveryEngine:
         """Safely parse raw LLM output into a dictionary, stripping markdown code fences."""
         return parse_llm_response(raw_response)
 
-    def extract_additive_info(self, raw_response: Optional[str]) -> Dict[str, Any]:
-        """Alias for parse_llm_response."""
-        return parse_llm_response(raw_response)
-
     def __init__(
         self,
         gemini_api_key: Optional[str] = None,
         semantic_scholar_api_key: Optional[str] = None,
         candidate_pool: Optional[List[Dict[str, str]]] = None,
         llm_model: str = "gemini-3.5-flash-lite",
-    ):
+    ) -> None:
         self.search_client = SemanticScholarClient(api_key=semantic_scholar_api_key)
         self.similarity_engine = RDKitSimilarityEngine(candidate_pool=candidate_pool)
         self.extractor = PaperExtractor(api_key=gemini_api_key, model_name=llm_model)
@@ -140,10 +199,10 @@ class LiteratureDiscoveryEngine:
         sort: str = "relevance",
         batch_size: int = 25,
         pause_seconds: float = 0.3,
-        batch_callback: Optional[Any] = None,
+        batch_callback: Optional[Callable[[int, int, List[PaperMetadata], List[PaperMetadata]], Any]] = None,
     ) -> List[PaperMetadata]:
         """Search academic literature for papers on zinc-ion battery additives."""
-        logger.info(f"Querying literature with: '{query}' (limit={limit}, sort={sort})")
+        logger.info("Querying literature with: '%s' (limit=%d, sort=%s)", query, limit, sort)
         papers = self.search_client.search_papers(
             query=query,
             limit=limit,
@@ -153,58 +212,75 @@ class LiteratureDiscoveryEngine:
             pause_seconds=pause_seconds,
             batch_callback=batch_callback,
         )
-        logger.info(f"Discovered {len(papers)} papers from academic search.")
+        logger.info("Discovered %d papers from academic search.", len(papers))
         return papers
 
     def _build_direct_candidate(
         self,
-        additive: ExtractedAdditive,
+        additive: Any,
         *,
         source_paper_title: Optional[str] = None,
         source_label: Optional[str] = None,
     ) -> Tuple[Optional[CandidateMolecule], str, str]:
         """
-        Convert a validated ExtractedAdditive into a direct Tier-1 CandidateMolecule with:
-        - Strict nanomaterial/polymer SMILES protection (respects smiles=None; never resolves GO to methane)
-        - Gated Delaney ESOL via compute_mol_descriptors (never raw calculate_delaney_esol or -2.0)
+        Convert a validated ``ExtractedAdditive`` or bare chemical name ``str`` into a direct
+        Tier-1 ``CandidateMolecule`` with:
+        - Strict nanomaterial/polymer SMILES protection (respects ``smiles=None``)
+        - Gated Delaney ESOL via ``compute_mol_descriptors`` (never raw ``calculate_delaney_esol`` or ``-2.0``)
         - Honest concentration conversion flagging unconvertible wt%/vol%/molal units
         - Condition-aware 4-arg dedup key (never inventing 15.0 mM or 2 M ZnSO4)
         Returns ``(candidate_or_None, cond_key, canon_smiles)``.
         """
-        name_clean = (getattr(additive, "name", None) or "").strip()
+        is_str_input = isinstance(additive, str)
+        name_clean = additive.strip() if is_str_input else (getattr(additive, "name", None) or "").strip()
         if not name_clean or name_clean.lower() in GENERIC_NON_ADDITIVES:
             return None, "", ""
 
-        bc = getattr(additive, "battery_context", None)
-        base_salt = (
-            bc.baseline_electrolyte
-            if (bc and getattr(bc, "baseline_electrolyte", None))
-            else getattr(additive, "parent_baseline_electrolyte", None) or "Unspecified / Not reported"
-        )
-        opt_c = getattr(additive, "optimal_concentration", None)
-        raw_conc_val = (
-            float(opt_c.value)
-            if (opt_c and getattr(opt_c, "value", None) is not None)
-            else getattr(additive, "reported_concentration", None)
-        )
-        raw_conc_unit = (
-            getattr(opt_c, "unit", None)
-            if opt_c
-            else getattr(additive, "reported_concentration_unit", None)
-        )
-        raw_conc_text = getattr(opt_c, "raw_text", None) if opt_c else None
+        if is_str_input:
+            base_salt = "Unspecified / Not reported"
+            raw_conc_val: Any = None
+            raw_conc_unit: Optional[str] = None
+            raw_conc_text: Optional[str] = None
+            opt_c: Any = None
+            fg_list: List[str] = []
+            smi: Optional[str] = None
+            mechanisms: List[str] = []
+            mech_summary = "Unspecified / Not reported"
+            resolved_paper_title = source_paper_title
+            default_sdl_note = "Imported / mined study."
+        else:
+            bc = getattr(additive, "battery_context", None)
+            base_salt = (
+                bc.baseline_electrolyte
+                if (bc and getattr(bc, "baseline_electrolyte", None))
+                else getattr(additive, "parent_baseline_electrolyte", None) or "Unspecified / Not reported"
+            )
+            opt_c = getattr(additive, "optimal_concentration", None)
+            raw_conc_val = (
+                float(opt_c.value)
+                if (opt_c and getattr(opt_c, "value", None) is not None)
+                else getattr(additive, "reported_concentration", None)
+            )
+            raw_conc_unit = (
+                getattr(opt_c, "unit", None)
+                if opt_c
+                else getattr(additive, "reported_concentration_unit", None)
+            )
+            raw_conc_text = getattr(opt_c, "raw_text", None) if opt_c else None
+            fg_list = list(getattr(additive, "functional_groups", None) or [])
+            raw_smi = getattr(additive, "smiles", None)
+            smi = raw_smi.strip() or None if isinstance(raw_smi, str) else None
+            mechanisms = list(
+                getattr(additive, "primary_mechanisms", None)
+                or getattr(additive, "reported_mechanisms", None)
+                or []
+            )
+            mech_summary = getattr(additive, "mechanism_summary", "") or "Unspecified / Not reported"
+            resolved_paper_title = source_paper_title or getattr(additive, "source_paper_title", None)
+            default_sdl_note = "Mined from peer-reviewed ZIB study."
 
-        fg_list = getattr(additive, "functional_groups", None) or []
         non_small = _is_non_small_molecule_additive(name_clean, fg_list)
-
-        smi = getattr(additive, "smiles", None)
-        if isinstance(smi, str):
-            smi = smi.strip() or None
-        if non_small and not smi:
-            # Respect explicit smiles=None on nanomaterials/polymers; NEVER resolve via PubChem/cache
-            smi = None
-        elif non_small and smi:
-            # Even if a bogus SMILES leaked onto a blocklisted nanomaterial, keep smiles None
+        if non_small:
             smi = None
         elif not smi:
             smi = self.similarity_engine.resolve_chemical_name_to_smiles(name_clean)
@@ -215,24 +291,19 @@ class LiteratureDiscoveryEngine:
         canon_smi = _canonical_smiles_from_mol(mol)
 
         desc = compute_mol_descriptors(mol) if mol is not None else None
-        mw_val = desc["molecular_weight"] if desc else 0.0
-        esol = desc["logs"] if desc else None
+        mw_val = float(desc["molecular_weight"]) if desc else 0.0
+        esol: Optional[float] = desc["logs"] if desc else None
 
         conc_val, conc_unit, is_molar = parse_and_convert_concentration(
             value=raw_conc_val,
             unit=raw_conc_unit,
-            mw=mw_val if mw_val > 0 else None,
+            mw=mw_val if mw_val > 0.0 else None,
             raw_text=raw_conc_text,
         )
         stored_unit = conc_unit if conc_val is not None else None
-        cond_key = normalize_condition_key(
-            name_clean,
-            conc_val,
-            base_salt,
-            unit=stored_unit,
-        )
+        cond_key = normalize_condition_key(name_clean, conc_val, base_salt, unit=stored_unit)
 
-        if mol is not None:
+        if mol is not None and not is_str_input:
             compat_note, compat_breakdown = assess_electrolyte_compatibility(
                 mol=mol,
                 baseline_electrolyte=base_salt,
@@ -240,26 +311,15 @@ class LiteratureDiscoveryEngine:
         else:
             compat_note, compat_breakdown = ("Baseline unassessed", {})
 
-        # Construct honest SDL formulation notes (non-small-molecule, outside ESOL domain, non-molar unit)
-        notes_parts: List[str] = []
-        if non_small:
-            notes_parts.append(
-                "Non-small-molecule additive (nanomaterial/polymer); outside RDKit small-molecule & Delaney ESOL domain."
-            )
-        elif mol is not None and desc is not None and not desc.get("esol_applicable", True):
-            notes_parts.append(
-                f"Outside ESOL domain ({desc.get('esol_reason', 'inapplicable')}); verify empirical aqueous solubility."
-            )
-        elif mol is None:
-            notes_parts.append("Chemical structure unresolved; verify solubility empirically.")
-        else:
-            notes_parts.append("Mined from peer-reviewed ZIB study.")
-
-        if conc_val is not None and not is_molar:
-            notes_parts.append(
-                f"Reported in non-molar unit ({stored_unit}); requires empirical density/MW conversion before molar BO bounds."
-            )
-        sdl_notes = " ".join(notes_parts)
+        sdl_notes = _build_direct_sdl_notes(
+            non_small=non_small,
+            mol=mol,
+            desc=desc,
+            conc_val=conc_val,
+            stored_unit=stored_unit,
+            is_molar=is_molar,
+            default_note=default_sdl_note,
+        )
 
         if opt_c and getattr(opt_c, "raw_text", None):
             conc_label = f" ({opt_c.raw_text})"
@@ -268,8 +328,12 @@ class LiteratureDiscoveryEngine:
         else:
             conc_label = ""
 
+        default_rationale = (
+            f"Direct literature finding: {name_clean}."
+            if is_str_input
+            else f"Direct literature finding: {name_clean}{conc_label} in {base_salt}."
+        )
         formula_str = get_chemical_formula(canon_smi or None, name_clean)
-        resolved_paper_title = source_paper_title or getattr(additive, "source_paper_title", None)
 
         cand = CandidateMolecule(
             name=name_clean,
@@ -277,13 +341,13 @@ class LiteratureDiscoveryEngine:
             similarity_score=1.0,
             similarity_metric="Direct Literature Finding",
             molecular_weight=mw_val,
-            logp=desc["logp"] if desc else 0.0,
+            logp=float(desc["logp"]) if desc else 0.0,
             logs=esol,
-            tpsa=desc["tpsa"] if desc else 0.0,
-            hbd=desc["hbd"] if desc else 0,
-            hba=desc["hba"] if desc else 0,
-            rotatable_bonds=desc["rotatable_bonds"] if desc else 0,
-            rationale=source_label or f"Direct literature finding: {name_clean}{conc_label} in {base_salt}.",
+            tpsa=float(desc["tpsa"]) if desc else 0.0,
+            hbd=int(desc["hbd"]) if desc else 0,
+            hba=int(desc["hba"]) if desc else 0,
+            rotatable_bonds=int(desc["rotatable_bonds"]) if desc else 0,
+            rationale=source_label or default_rationale,
             sdl_formulation_notes=sdl_notes,
             parent_baseline_electrolyte=base_salt,
             electrolyte_compatibility_note=compat_note,
@@ -291,15 +355,107 @@ class LiteratureDiscoveryEngine:
             chemical_formula=formula_str,
             reported_concentration=conc_val,
             reported_concentration_unit=stored_unit,
-            reported_mechanisms=getattr(additive, "primary_mechanisms", None)
-            or getattr(additive, "reported_mechanisms", None)
-            or [],
-            mechanism_summary=getattr(additive, "mechanism_summary", "") or "Unspecified / Not reported",
+            reported_mechanisms=mechanisms,
+            mechanism_summary=mech_summary,
             source_paper_title=resolved_paper_title,
             is_literature_additive=True,
             citation_count=1,
         )
         return cand, cond_key, canon_smi
+
+    def _collect_direct_candidates(
+        self,
+        entries: Sequence[Tuple[Any, Optional[str]]],
+        *,
+        source_label: Optional[str] = None,
+    ) -> Tuple[List[CandidateMolecule], Set[str], Set[str], List[Tuple[Any, CandidateMolecule, Optional[str]]]]:
+        """
+        Convert unpacked items into condition-deduplicated Tier-1 direct candidates.
+        Returns ``(direct_candidates, mined_canon_smiles, mined_names_lower, scaffold_records)``.
+        """
+        direct_candidates: List[CandidateMolecule] = []
+        direct_by_key: Dict[str, CandidateMolecule] = {}
+        mined_canon_smiles: Set[str] = set()
+        mined_names_lower: Set[str] = set()
+        scaffold_records: List[Tuple[Any, CandidateMolecule, Optional[str]]] = []
+
+        for item, item_paper_title in entries:
+            if isinstance(item, CandidateMolecule):
+                name_clean = item.name.strip()
+                if not name_clean or name_clean.lower() in GENERIC_NON_ADDITIVES:
+                    continue
+                conc_val = item.reported_concentration
+                conc_unit = item.reported_concentration_unit if conc_val is not None else None
+                salt_val = item.parent_baseline_electrolyte or "Unspecified / Not reported"
+                cond_key = normalize_condition_key(name_clean, conc_val, salt_val, unit=conc_unit)
+                if cond_key in direct_by_key:
+                    direct_by_key[cond_key].citation_count += 1
+                    continue
+                cand = item.model_copy(deep=True)
+                if not cand.source_paper_title and item_paper_title:
+                    cand.source_paper_title = item_paper_title
+                mol_c = Chem.MolFromSmiles(cand.smiles, sanitize=True) if cand.smiles else None
+                canon_smi = _canonical_smiles_from_mol(mol_c) or cand.smiles
+            else:
+                cand_opt, cond_key, canon_smi = self._build_direct_candidate(
+                    item,
+                    source_paper_title=item_paper_title,
+                    source_label=source_label,
+                )
+                if cand_opt is None:
+                    continue
+                if cond_key in direct_by_key:
+                    direct_by_key[cond_key].citation_count += 1
+                    continue
+                cand = cand_opt
+
+            direct_candidates.append(cand)
+            direct_by_key[cond_key] = cand
+            mined_names_lower.add(cand.name.strip().lower())
+            if canon_smi:
+                mined_canon_smiles.add(canon_smi)
+            scaffold_records.append((item, cand, item_paper_title))
+
+        return direct_candidates, mined_canon_smiles, mined_names_lower, scaffold_records
+
+    @staticmethod
+    def _merge_unique_analogues(
+        analogue_map: Dict[str, CandidateMolecule],
+        hits: Iterable[CandidateMolecule],
+        *,
+        parent_cand: CandidateMolecule,
+        mined_canon_smiles: Set[str],
+        mined_names_lower: Set[str],
+        exclude_identical_scores: bool = True,
+    ) -> None:
+        """Deduplicate candidate analogues by canonical SMILES, excluding direct hits and keeping top score."""
+        for hit in hits:
+            hit_name_lower = hit.name.strip().lower()
+            if hit_name_lower in mined_names_lower:
+                continue
+
+            hit_mol = Chem.MolFromSmiles(hit.smiles, sanitize=True) if hit.smiles else None
+            hit_canon = _canonical_smiles_from_mol(hit_mol)
+            if not hit_canon or hit_canon in mined_canon_smiles:
+                continue
+
+            if exclude_identical_scores and (
+                hit.similarity_score >= 1.0 or "Direct Literature Finding" in hit.similarity_metric
+            ):
+                continue
+
+            hit.smiles = hit_canon
+            hit.chemical_formula = get_chemical_formula(hit_canon, hit.name)
+            hit.is_literature_additive = False
+            hit.parent_baseline_electrolyte = parent_cand.parent_baseline_electrolyte
+            hit.parent_scaffold_name = parent_cand.name
+            hit.parent_scaffold_smiles = parent_cand.smiles
+            hit.parent_scaffold_similarity = hit.similarity_score
+            if parent_cand.source_paper_title and not hit.source_paper_title:
+                hit.source_paper_title = parent_cand.source_paper_title
+
+            if hit_canon not in analogue_map or hit.similarity_score > analogue_map[hit_canon].similarity_score:
+                analogue_map[hit_canon] = hit
 
     def generate_two_tier_candidates(
         self,
@@ -317,137 +473,10 @@ class LiteratureDiscoveryEngine:
                RDKit Morgan fingerprints and optional PubChem similarity matching anchored to Tier 1 scaffolds,
                sorted by (similarity_score DESC, logs DESC with None last).
         """
-        tier1_candidates: List[CandidateMolecule] = []
-        tier1_by_key: Dict[str, CandidateMolecule] = {}
-        mined_canon_smiles = set()
-        mined_names_lower = set()
+        entries = _unpack_additive_inputs(additives, default_paper_title=source_paper_title)
+        tier1_candidates, mined_canon_smiles, mined_names_lower, _ = self._collect_direct_candidates(entries)
 
-        # Normalize mixed inputs: supports ExtractedAdditive, CandidateMolecule, str, or batch record dicts
-        expanded_entries: List[Tuple[Any, Optional[str]]] = []
-        for item in additives or []:
-            if item is None:
-                continue
-            if isinstance(item, dict) and ("additive" in item or "additives" in item):
-                p_obj = item.get("paper")
-                p_title = (
-                    getattr(p_obj, "title", None)
-                    if not isinstance(p_obj, dict)
-                    else p_obj.get("title")
-                ) or source_paper_title
-                rec_adds = item.get("additives")
-                if isinstance(rec_adds, list) and rec_adds:
-                    for a in rec_adds:
-                        if a is not None:
-                            expanded_entries.append((a, p_title))
-                elif item.get("additive") is not None:
-                    expanded_entries.append((item["additive"], p_title))
-            else:
-                expanded_entries.append((item, source_paper_title))
-
-        for item, item_paper_title in expanded_entries:
-            if isinstance(item, CandidateMolecule):
-                name_clean = item.name.strip()
-                if not name_clean or name_clean.lower() in GENERIC_NON_ADDITIVES:
-                    continue
-                name_lower = name_clean.lower()
-                conc_val = item.reported_concentration
-                conc_unit = item.reported_concentration_unit if conc_val is not None else None
-                salt_val = item.parent_baseline_electrolyte or "Unspecified / Not reported"
-                cond_key = normalize_condition_key(name_clean, conc_val, salt_val, unit=conc_unit)
-                if cond_key in tier1_by_key:
-                    tier1_by_key[cond_key].citation_count += 1
-                    continue
-                cand_copy = item.model_copy(deep=True)
-                if not cand_copy.source_paper_title and item_paper_title:
-                    cand_copy.source_paper_title = item_paper_title
-                tier1_candidates.append(cand_copy)
-                tier1_by_key[cond_key] = cand_copy
-                mined_names_lower.add(name_lower)
-                if cand_copy.smiles:
-                    mol_c = Chem.MolFromSmiles(cand_copy.smiles, sanitize=True)
-                    csmi = _canonical_smiles_from_mol(mol_c) or cand_copy.smiles
-                    if csmi:
-                        mined_canon_smiles.add(csmi)
-                continue
-
-            if isinstance(item, str):
-                name_clean = item.strip()
-                if not name_clean or name_clean.lower() in GENERIC_NON_ADDITIVES:
-                    continue
-                name_lower = name_clean.lower()
-                cond_key = normalize_condition_key(
-                    name_clean, None, "Unspecified / Not reported", unit=None
-                )
-                if cond_key in tier1_by_key:
-                    tier1_by_key[cond_key].citation_count += 1
-                    continue
-                non_small = _is_non_small_molecule_additive(name_clean)
-                smi = None if non_small else self.similarity_engine.resolve_chemical_name_to_smiles(name_clean)
-                mol = Chem.MolFromSmiles(smi, sanitize=True) if smi else None
-                if mol is not None and mol.GetNumAtoms() == 0:
-                    mol = None
-                canon_smi = _canonical_smiles_from_mol(mol)
-                desc = compute_mol_descriptors(mol) if mol is not None else None
-                esol = desc["logs"] if desc else None
-                formula_str = get_chemical_formula(canon_smi or None, name_clean)
-                if non_small:
-                    notes_s = "Non-small-molecule additive (nanomaterial/polymer); outside RDKit small-molecule & Delaney ESOL domain."
-                elif desc is not None and not desc.get("esol_applicable", True):
-                    notes_s = f"Outside ESOL domain ({desc.get('esol_reason', 'inapplicable')}); verify empirical aqueous solubility."
-                else:
-                    notes_s = "Imported / mined study."
-                cand1 = CandidateMolecule(
-                    name=name_clean,
-                    smiles=canon_smi,
-                    similarity_score=1.0,
-                    similarity_metric="Direct Literature Finding",
-                    molecular_weight=desc["molecular_weight"] if desc else 0.0,
-                    logp=desc["logp"] if desc else 0.0,
-                    logs=esol,
-                    tpsa=desc["tpsa"] if desc else 0.0,
-                    hbd=desc["hbd"] if desc else 0,
-                    hba=desc["hba"] if desc else 0,
-                    rotatable_bonds=desc["rotatable_bonds"] if desc else 0,
-                    rationale=f"Direct literature finding: {name_clean}.",
-                    sdl_formulation_notes=notes_s,
-                    parent_baseline_electrolyte="Unspecified / Not reported",
-                    electrolyte_compatibility_note="Baseline unassessed",
-                    electrolyte_compatibility_breakdown={},
-                    chemical_formula=formula_str,
-                    reported_concentration=None,
-                    reported_concentration_unit=None,
-                    reported_mechanisms=[],
-                    mechanism_summary="Unspecified / Not reported",
-                    source_paper_title=item_paper_title,
-                    is_literature_additive=True,
-                    citation_count=1,
-                )
-                tier1_candidates.append(cand1)
-                tier1_by_key[cond_key] = cand1
-                mined_names_lower.add(name_lower)
-                if canon_smi:
-                    mined_canon_smiles.add(canon_smi)
-                continue
-
-            # ExtractedAdditive (or duck-typed equivalent)
-            cand1, cond_key, canon_smi = self._build_direct_candidate(
-                item,
-                source_paper_title=item_paper_title,
-            )
-            if cand1 is None:
-                continue
-            if cond_key in tier1_by_key:
-                tier1_by_key[cond_key].citation_count += 1
-                continue
-            tier1_candidates.append(cand1)
-            tier1_by_key[cond_key] = cand1
-            mined_names_lower.add(cand1.name.lower())
-            if canon_smi:
-                mined_canon_smiles.add(canon_smi)
-
-        # Generate Tier 2 AI-suggested novel analogues anchored to the mined literature scaffolds
         tier2_dict: Dict[str, CandidateMolecule] = {}
-
         for t1_cand in tier1_candidates:
             if not t1_cand.smiles:
                 continue
@@ -459,39 +488,16 @@ class LiteratureDiscoveryEngine:
                 use_pubchem=use_pubchem,
                 parent_name=t1_cand.name,
             )
-            for hit in similar_hits:
-                hit_name_lower = hit.name.strip().lower()
-                if hit_name_lower in mined_names_lower:
-                    continue
+            self._merge_unique_analogues(
+                tier2_dict,
+                similar_hits,
+                parent_cand=t1_cand,
+                mined_canon_smiles=mined_canon_smiles,
+                mined_names_lower=mined_names_lower,
+                exclude_identical_scores=True,
+            )
 
-                hit_mol = Chem.MolFromSmiles(hit.smiles, sanitize=True) if hit.smiles else None
-                hit_canon = _canonical_smiles_from_mol(hit_mol)
-                if not hit_canon or hit_canon in mined_canon_smiles:
-                    continue
-
-                if hit.similarity_score >= 1.0 or "Direct Literature Finding" in hit.similarity_metric:
-                    continue
-
-                hit.smiles = hit_canon
-                hit.chemical_formula = get_chemical_formula(hit_canon, hit.name)
-                hit.is_literature_additive = False
-                hit.parent_baseline_electrolyte = t1_cand.parent_baseline_electrolyte
-                hit.parent_scaffold_name = t1_cand.name
-                hit.parent_scaffold_smiles = t1_cand.smiles
-                hit.parent_scaffold_similarity = hit.similarity_score
-                if t1_cand.source_paper_title and not hit.source_paper_title:
-                    hit.source_paper_title = t1_cand.source_paper_title
-
-                if hit_canon not in tier2_dict or hit.similarity_score > tier2_dict[hit_canon].similarity_score:
-                    tier2_dict[hit_canon] = hit
-
-        tier2_candidates = list(tier2_dict.values())
-        # Higher Tanimoto first; tie-break by HIGHER solubility (larger logs first, None last at -99.0)
-        tier2_candidates.sort(
-            key=lambda c: (c.similarity_score, c.logs if c.logs is not None else -99.0),
-            reverse=True,
-        )
-
+        tier2_candidates = _sort_candidates(list(tier2_dict.values()))
         return tier1_candidates, tier2_candidates
 
     def recommend_candidates_from_papers(
@@ -536,82 +542,44 @@ class LiteratureDiscoveryEngine:
         Extract reported additives and recommend a ranked pool of candidate molecules
         (both direct findings and structurally similar analogues computed via RDKit Morgan fingerprints).
         """
-        all_candidates: List[CandidateMolecule] = []
-        seen_direct_keys: Dict[str, CandidateMolecule] = {}
-        seen_analogue_smiles = set()
-        direct_canon_smiles = set()
-
-        # Unpack either plain ExtractedAdditive lists or batch record dicts {'paper': ..., 'additives': [...]}
-        entries: List[Tuple[ExtractedAdditive, Optional[str]]] = []
-        for item in additives or []:
-            if item is None:
-                continue
-            if isinstance(item, dict) and ("additive" in item or "additives" in item):
-                p_obj = item.get("paper")
-                p_title = (
-                    getattr(p_obj, "title", None)
-                    if not isinstance(p_obj, dict)
-                    else p_obj.get("title")
-                ) or source_paper_title
-                rec_adds = item.get("additives")
-                if isinstance(rec_adds, list) and rec_adds:
-                    for a in rec_adds:
-                        if a is not None and getattr(a, "name", None):
-                            entries.append((a, p_title))
-                elif item.get("additive") is not None and getattr(item["additive"], "name", None):
-                    entries.append((item["additive"], p_title))
-            elif getattr(item, "name", None):
-                entries.append((item, source_paper_title))
-
-        valid_entries = [
-            (a, p_title)
-            for a, p_title in entries
-            if a.name.lower().strip() not in GENERIC_NON_ADDITIVES
-        ]
-
-        for additive, p_title in valid_entries:
-            cand, cond_key, canon_smi = self._build_direct_candidate(
-                additive,
-                source_paper_title=p_title,
-                source_label=source_label,
-            )
-            if cand is not None:
-                if cond_key in seen_direct_keys:
-                    seen_direct_keys[cond_key].citation_count += 1
-                else:
-                    all_candidates.append(cand)
-                    seen_direct_keys[cond_key] = cand
-                    if canon_smi:
-                        direct_canon_smiles.add(canon_smi)
-
-            if not canon_smi:
-                continue
-
-            sim_n = top_n if (top_n is not None and top_n > 0) else 5
-            similar = self.recommend_candidates_for_additive(
-                additive,
-                top_n=sim_n,
-                threshold=threshold,
-                use_pubchem=use_pubchem,
-                source_paper_title=p_title,
-            )
-            for sc in similar:
-                sc_mol = Chem.MolFromSmiles(sc.smiles, sanitize=True) if sc.smiles else None
-                sc_canon = _canonical_smiles_from_mol(sc_mol) or sc.smiles
-                if not sc_canon or sc_canon in direct_canon_smiles or sc_canon in seen_analogue_smiles:
-                    continue
-                sc.smiles = sc_canon
-                sc.chemical_formula = get_chemical_formula(sc_canon, sc.name)
-                if p_title and not sc.source_paper_title:
-                    sc.source_paper_title = p_title
-                all_candidates.append(sc)
-                seen_analogue_smiles.add(sc_canon)
-
-        # Higher Tanimoto first; tie-break by HIGHER solubility (larger logs first, None last at -99.0)
-        all_candidates.sort(
-            key=lambda c: (c.similarity_score, c.logs if c.logs is not None else -99.0),
-            reverse=True,
+        entries = _unpack_additive_inputs(additives, default_paper_title=source_paper_title)
+        direct_candidates, direct_canon_smiles, direct_names_lower, scaffold_records = (
+            self._collect_direct_candidates(entries, source_label=source_label)
         )
+
+        analogue_map: Dict[str, CandidateMolecule] = {}
+        sim_n = top_n if (top_n is not None and top_n > 0) else 5
+
+        for raw_item, direct_cand, p_title in scaffold_records:
+            if not direct_cand.smiles:
+                continue
+            if isinstance(raw_item, ExtractedAdditive):
+                similar = self.recommend_candidates_for_additive(
+                    raw_item,
+                    top_n=sim_n,
+                    threshold=threshold,
+                    use_pubchem=use_pubchem,
+                    source_paper_title=p_title,
+                )
+            else:
+                similar = self.similarity_engine.find_similar_candidates(
+                    query_smiles=direct_cand.smiles,
+                    top_n=sim_n,
+                    threshold=threshold,
+                    baseline_electrolyte=direct_cand.parent_baseline_electrolyte,
+                    use_pubchem=use_pubchem,
+                    parent_name=direct_cand.name,
+                )
+            self._merge_unique_analogues(
+                analogue_map,
+                similar,
+                parent_cand=direct_cand,
+                mined_canon_smiles=direct_canon_smiles,
+                mined_names_lower=direct_names_lower,
+                exclude_identical_scores=False,
+            )
+
+        all_candidates = _sort_candidates(list(direct_candidates) + list(analogue_map.values()))
         if top_n is not None:
             return all_candidates[:top_n]
         return all_candidates
@@ -632,7 +600,8 @@ class LiteratureDiscoveryEngine:
         fg_list = getattr(additive, "functional_groups", None) or []
         if _is_non_small_molecule_additive(name_clean, fg_list):
             logger.info(
-                f"Skipping small-molecule RDKit similarity for non-small-molecule additive '{name_clean}'."
+                "Skipping small-molecule RDKit similarity for non-small-molecule additive '%s'.",
+                name_clean,
             )
             return []
 
@@ -641,7 +610,7 @@ class LiteratureDiscoveryEngine:
             query_smiles = self.similarity_engine.resolve_chemical_name_to_smiles(name_clean)
 
         if not query_smiles:
-            logger.warning(f"No valid SMILES found for additive '{name_clean}'; cannot compute RDKit similarity.")
+            logger.warning("No valid SMILES found for additive '%s'; cannot compute RDKit similarity.", name_clean)
             return []
 
         baseline = None
@@ -676,7 +645,7 @@ class LiteratureDiscoveryEngine:
         Process raw manuscript text: extract additive details and build candidate pool
         (both direct literature findings and RDKit similar analogues) with paper title provenance.
         """
-        logger.info(f"Extracting additive knowledge from text for paper: {paper_metadata.title[:60]}...")
+        logger.info("Extracting additive knowledge from text for paper: %s...", paper_metadata.title[:60])
         additives, summary = self.extractor.extract_from_text(text)
 
         tier1, tier2 = self.generate_two_tier_candidates(
@@ -716,11 +685,11 @@ class LiteratureDiscoveryEngine:
             pdf_title = getattr(pdf_path, "name", "uploaded_paper.pdf")
             pdf_id = os.path.splitext(pdf_title)[0]
 
-        logger.info(f"Reading PDF from: {pdf_title}")
+        logger.info("Reading PDF from: %s", pdf_title)
         try:
             text = self.extractor.extract_text_from_pdf(pdf_path, max_pages=max_pages)
         except (ValueError, RuntimeError) as pdf_err:
-            logger.error(f"PDF extraction failed for '{pdf_title}': {pdf_err}")
+            logger.error("PDF extraction failed for '%s': %s", pdf_title, pdf_err)
             err_meta = paper_metadata or PaperMetadata(
                 paper_id=pdf_id,
                 title=pdf_title,
@@ -740,7 +709,7 @@ class LiteratureDiscoveryEngine:
             emb_title = (embedded_meta.get("title") or "").strip()
             emb_author = (embedded_meta.get("author") or "").strip()
             resolved_title = emb_title if len(emb_title) >= 5 else pdf_title
-            authors = [a.strip() for a in emb_author.split(",") if a.strip()] if emb_author else None
+            authors = [a.strip() for a in emb_author.split(",") if a.strip()] if emb_author else []
             paper_metadata = PaperMetadata(
                 paper_id=pdf_id,
                 title=resolved_title,
@@ -773,13 +742,13 @@ class LiteratureDiscoveryEngine:
         for p in pdf_paths:
             if isinstance(p, (str, os.PathLike)):
                 if os.path.isdir(p):
-                    for f in sorted(os.listdir(p)):
-                        if f.lower().endswith(".pdf"):
-                            resolved.append(os.path.join(p, f))
+                    for fname in sorted(os.listdir(p)):
+                        if fname.lower().endswith(".pdf"):
+                            resolved.append(os.path.join(p, fname))
                 elif os.path.isfile(p):
                     resolved.append(p)
                 else:
-                    logger.warning(f"PDF path not found or invalid: {p}")
+                    logger.warning("PDF path not found or invalid: %s", p)
             else:
                 resolved.append(p)
 
@@ -790,14 +759,15 @@ class LiteratureDiscoveryEngine:
                 if isinstance(pdf_file, (str, os.PathLike))
                 else getattr(pdf_file, "name", "stream.pdf")
             )
-            logger.info(f"Processing PDF batch item: {f_display}")
-            res = self.process_paper_pdf(
-                pdf_path=pdf_file,
-                max_pages=max_pages,
-                top_n_candidates=top_n_candidates,
-                use_pubchem=use_pubchem,
+            logger.info("Processing PDF batch item: %s", f_display)
+            results.append(
+                self.process_paper_pdf(
+                    pdf_path=pdf_file,
+                    max_pages=max_pages,
+                    top_n_candidates=top_n_candidates,
+                    use_pubchem=use_pubchem,
+                )
             )
-            results.append(res)
         return results
 
     def run_demo_pipeline(
@@ -823,7 +793,7 @@ class LiteratureDiscoveryEngine:
         return ExtractionResult.model_validate(raw_payload)
 
 
-def format_cli_output(result: ExtractionResult):
+def format_cli_output(result: ExtractionResult) -> None:
     """Render clean terminal output for MAP researchers and SDL engineers (None-safe)."""
     print("=" * 80)
     print("MATERIALS ACCELERATION PLATFORM (MAP) - MODULE 1: LITERATURE EXTRACTION")
@@ -906,7 +876,7 @@ def format_cli_output(result: ExtractionResult):
     print("=" * 80)
 
 
-def main():
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(
         description="Zinc-Ion Battery Literature Discovery & Extraction Engine (MAP Module 1)"
@@ -950,8 +920,8 @@ def main():
                 with open(args.export_abstracts, "w", encoding="utf-8") as f:
                     json.dump(export_data, f, indent=2)
                 print(f"\nSuccessfully exported {len(papers)} titles and abstracts to {args.export_abstracts}")
-            except Exception as e:
-                logger.error(f"Failed to export abstracts to {args.export_abstracts}: {e}")
+            except (OSError, TypeError, ValueError) as exc:
+                logger.error("Failed to export abstracts to %s: %s", args.export_abstracts, exc)
 
         if args.json:
             print(json.dumps([p.model_dump() for p in papers], indent=2))

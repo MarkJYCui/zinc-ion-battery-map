@@ -2,11 +2,15 @@
 UI localization helpers and display maps for the ZIB MAP Streamlit Dashboard.
 """
 
-from typing import Optional, Any, Tuple
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
 import streamlit as st
+
 from localization import get_text
 
-SALT_DISPLAY_MAPS = {
+SALT_DISPLAY_MAPS: Dict[str, Dict[str, str]] = {
     "en": {
         "ZnSO4": "ZnSO₄ — Zinc Sulfate (Standard Aqueous Baseline)",
         "Zn(OTf)2": "Zn(OTf)₂ — Zinc Triflate (Fluorinated Interphase)",
@@ -32,23 +36,12 @@ SALT_DISPLAY_MAPS = {
         "Zn(CH3COO)2": "Zn(CH₃COO)₂ — 乙酸锌 (温和缓冲体系)",
     },
 }
-SALT_DISPLAY_MAP = SALT_DISPLAY_MAPS["en"]
-
-FG_DISPLAY_MAP = {
-    "polyol": "Polyol",
-    "amide_urea": "Amide / Urea",
-    "thiocarbonyl": "Thiocarbonyl",
-    "quaternary_ammonium": "Quaternary Ammonium",
-    "sulfoxide": "Sulfoxide",
-    "ether_polyether": "Ether / Polyether",
-    "carboxylate": "Carboxylate",
-    "general": "General Organic Motif",
-}
+SALT_DISPLAY_MAP: Dict[str, str] = SALT_DISPLAY_MAPS["en"]
 
 
-def tr(key: str, **kwargs) -> str:
+def tr(key: str, **kwargs: Any) -> str:
     """Retrieve localized text for the active UI language."""
-    current_lang = st.session_state.get("app_language", "en")
+    current_lang = str(st.session_state.get("app_language", "en") or "en")
     return get_text(key, lang=current_lang, **kwargs)
 
 
@@ -72,17 +65,17 @@ def format_fg_label(fg_key: str, lang: str = "en") -> str:
     translated = get_text(loc_key, lang=lang)
     if translated and translated != loc_key:
         return translated
-    return FG_DISPLAY_MAP.get(fg_key, fg_key.replace("_", " ").title())
+    return fg_key.replace("_", " ").title()
 
 
-_PROVENANCE_SPEC = {
+_PROVENANCE_SPEC: Dict[str, Tuple[str, str, str]] = {
     "uploaded": ("provenance_uploaded", "badge-teal", "📤"),
     "batch_pdf": ("provenance_batch_pdf", "badge-amber", "📑"),
     "online_mined": ("provenance_online_mined", "badge-purple", "🌐"),
     "curated": ("provenance_curated", "badge-blue", "📚"),
 }
 
-_EXPLICIT_PROVENANCE_ALIASES = {
+_EXPLICIT_PROVENANCE_ALIASES: Dict[str, str] = {
     "uploaded": "uploaded",
     "upload": "uploaded",
     "user_uploaded": "uploaded",
@@ -108,6 +101,49 @@ _EXPLICIT_PROVENANCE_ALIASES = {
 }
 
 
+_PROV_BATCH_METRIC: Tuple[str, ...] = ("batch pdf",)
+_PROV_BATCH_RAT: Tuple[str, ...] = ("batch literature pdf", "batch pdf")
+_PROV_UPLOAD_METRIC: Tuple[str, ...] = ("user uploaded", "file upload")
+_PROV_UPLOAD_RAT: Tuple[str, ...] = ("user uploaded additive", "uploaded additive")
+_PROV_ONLINE_METRIC: Tuple[str, ...] = ("direct literature", "online", "semantic scholar", "openalex")
+_PROV_ONLINE_RAT: Tuple[str, ...] = ("extracted from literature paper", "literature paper:")
+
+
+def _contains_any(text: str, needles: Tuple[str, ...]) -> bool:
+    return any(n in text for n in needles)
+
+
+def _cand_field(cand: Any, key: str, default: Any = None) -> Any:
+    return cand.get(key, default) if isinstance(cand, dict) else getattr(cand, key, default)
+
+
+def infer_candidate_provenance_key(
+    cand: Any,
+    default_provenance: Optional[str] = None,
+) -> str:
+    """Resolve canonical candidate provenance key (`uploaded`, `batch_pdf`, `online_mined`, `curated`)."""
+    for raw in (_cand_field(cand, "provenance") or _cand_field(cand, "data_origin"), default_provenance):
+        if raw:
+            norm = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+            if norm in _EXPLICIT_PROVENANCE_ALIASES:
+                return _EXPLICIT_PROVENANCE_ALIASES[norm]
+
+    metric = str(_cand_field(cand, "similarity_metric", "") or "").lower()
+    rat = str(_cand_field(cand, "rationale", "") or "").lower()
+    if _contains_any(metric, _PROV_BATCH_METRIC) or _contains_any(rat, _PROV_BATCH_RAT):
+        return "batch_pdf"
+    if _contains_any(metric, _PROV_UPLOAD_METRIC) or _contains_any(rat, _PROV_UPLOAD_RAT):
+        return "uploaded"
+    is_lit = bool(_cand_field(cand, "is_literature_additive", False))
+    if (
+        _contains_any(metric, _PROV_ONLINE_METRIC)
+        or _contains_any(rat, _PROV_ONLINE_RAT)
+        or (is_lit and bool(_cand_field(cand, "source_paper_title")))
+    ):
+        return "online_mined"
+    return "curated"
+
+
 def get_candidate_provenance(cand: Any, lang: str = "en") -> Tuple[str, str, str, str]:
     """
     Determine candidate provenance origin, preferring an explicit provenance field
@@ -118,44 +154,6 @@ def get_candidate_provenance(cand: Any, lang: str = "en") -> Tuple[str, str, str
     - Curated Library ('curated')
     Returns: (provenance_key, badge_label, badge_class, icon)
     """
-    def _build(key: str) -> Tuple[str, str, str, str]:
-        loc_key, badge_cls, icon = _PROVENANCE_SPEC[key]
-        return key, get_text(loc_key, lang=lang), badge_cls, icon
-
-    # 1. Prefer explicit provenance / data_origin attribute or dict field
-    raw_explicit = None
-    if isinstance(cand, dict):
-        raw_explicit = cand.get("provenance") or cand.get("data_origin")
-    else:
-        raw_explicit = getattr(cand, "provenance", None) or getattr(cand, "data_origin", None)
-
-    if raw_explicit:
-        norm = str(raw_explicit).strip().lower().replace("-", "_").replace(" ", "_")
-        if norm in _EXPLICIT_PROVENANCE_ALIASES:
-            return _build(_EXPLICIT_PROVENANCE_ALIASES[norm])
-
-    # 2. Tightened fallback heuristics (check specific batch-PDF tags before generic upload)
-    metric = (
-        (cand.get("similarity_metric", "") if isinstance(cand, dict) else getattr(cand, "similarity_metric", ""))
-        or ""
-    ).lower()
-    rat = (
-        (cand.get("rationale", "") if isinstance(cand, dict) else getattr(cand, "rationale", ""))
-        or ""
-    ).lower()
-
-    if "batch pdf" in metric or "batch literature pdf" in rat or "batch pdf" in rat:
-        return _build("batch_pdf")
-    if "user uploaded" in metric or "file upload" in metric or "user uploaded additive" in rat or "uploaded additive" in rat:
-        return _build("uploaded")
-    if (
-        "direct literature extraction" in metric
-        or "online literature" in metric
-        or "semantic scholar" in metric
-        or "openalex" in metric
-        or "extracted from literature paper" in rat
-        or "literature paper:" in rat
-    ):
-        return _build("online_mined")
-    return _build("curated")
-
+    key = infer_candidate_provenance_key(cand)
+    loc_key, badge_cls, icon = _PROVENANCE_SPEC[key]
+    return key, get_text(loc_key, lang=lang), badge_cls, icon

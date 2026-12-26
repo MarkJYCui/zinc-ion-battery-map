@@ -2,29 +2,20 @@
 Command-Line Interface and JSON Orchestrator for Phase 2:
 Autonomous Design of Experiments (DoE) & Electrolyte-Aware Robotic Dispensing.
 
-Interfaces directly with Phase 1 ExtractionResult or runs standalone with user CLI flags.
-Routes all concentration inputs through MW-aware unit conversion, preserves explicit CLI
-override precedence, and outputs machine-readable JSON schedules with sample_id & temperature_C.
+Delegates formulation execution cleanly to `MAPOrchestrator.run_formulation` while
+preserving standalone CLI flag parity and providing the shared ASCII schedule formatter.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 import logging
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Union
 
-project_root = Path(__file__).resolve().parent.parent
-if str(project_root) not in sys.path:
-    sys.path.insert(0, str(project_root))
-
-from models import ExtractionResult
-from optimization.concentration_anchor import (
-    ConcentrationAnchorEngine,
-    resolve_concentration_to_mM,
-)
-from optimization.dispenser import RoboticDispenserEngine
-from optimization.doe_engine import DoEEngine
+from models import DispensingSchedule, DoEPlan, ExtractionResult
 
 logger = logging.getLogger(__name__)
 
@@ -189,17 +180,99 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(args)
 
 
+def format_formulation_schedule(
+    plan: DoEPlan,
+    schedule: DispensingSchedule,
+    *,
+    header_title: str = "MATERIALS ACCELERATION PLATFORM (MAP) - AUTONOMOUS DoE FORMULATION ENGINE",
+    detailed: bool = True,
+) -> str:
+    """Format a Phase 2 DoEPlan + DispensingSchedule into a unified human-readable ASCII table."""
+    anchor = plan.anchor
+    has_temp = any(v.temperature_C is not None for v in schedule.vials)
+
+    lines: List[str] = [
+        "================================================================================",
+        f"  {header_title}",
+        "================================================================================",
+        f"  Additive:             {anchor.additive_name}",
+    ]
+    if anchor.smiles:
+        lines.append(f"  SMILES:               {anchor.smiles}")
+    lines.append(
+        f"  Published Baseline:   {anchor.published_concentration:.4g} {anchor.published_unit} "
+        f"in {anchor.parent_electrolyte}"
+    )
+    if anchor.unit_conversion_warning:
+        lines.append(f"  Unit Warning:         {anchor.unit_conversion_warning}")
+    lines.append(
+        f"  Target Electrolyte:   {anchor.target_electrolyte_salt} ({plan.target_salt_default_molarity:.1f} M standard)"
+    )
+
+    if detailed:
+        lines.append(f"  Chemistry Scaling:    {anchor.scaling_factor:.2f}x multiplier")
+        lines.append(f"  Shifted Anchor:       {anchor.shifted_anchor_conc:.2f} mM")
+        lines.append(f"  Exploration Bounds:   [{anchor.min_conc:.2f} mM, {anchor.max_conc:.2f} mM]")
+        if anchor.solubility_ceiling_mM is not None:
+            lines.append(f"  Solubility Ceiling:   {anchor.solubility_ceiling_mM:.2f} mM (80% Delaney ESOL Saturation)")
+            if anchor.is_capped_by_solubility:
+                lines.append("                        * Upper bound TRUNCATED to prevent precipitation *")
+        lines.append(f"\n  Electrolyte Rationale:\n  {anchor.electrolyte_adjustment_rationale}")
+        lines.append("\n--------------------------------------------------------------------------------")
+        lines.append(f"  DoE METHOD: {plan.method.upper()} ({len(plan.formulations)} formulation points)")
+        lines.append("--------------------------------------------------------------------------------")
+    else:
+        lines.append(
+            f"  Shifted Anchor:       {anchor.shifted_anchor_conc:.2f} mM "
+            f"[{anchor.min_conc:.2f}, {anchor.max_conc:.2f}] mM"
+        )
+        lines.append(f"  DoE Method:           {plan.method.upper()} ({len(plan.formulations)} formulations)")
+        lines.append(
+            f"  Rack Format:          {schedule.rack_format} ({schedule.total_volume_per_vial_uL:.0f} uL/vial)"
+        )
+
+    if has_temp:
+        lines.append(
+            f"  {'Sample':<8} {'Vial':<6} {'Additive (mM)':<14} {'Salt (M)':<10} {'Temp (C)':<10} "
+            f"{'Add Stock (uL)':<15} {'Salt Stock (uL)':<16} {'Water (uL)':<10}"
+        )
+        lines.append("  ----------------------------------------------------------------------------------------")
+        for vial in schedule.vials:
+            temp_str = f"{vial.temperature_C:.1f}" if vial.temperature_C is not None else "N/A"
+            lines.append(
+                f"  {(vial.sample_id or '-'):<8} {vial.vial_id:<6} {vial.additive_conc_mM:<14.2f} "
+                f"{vial.salt_conc_M:<10.2f} {temp_str:<10} "
+                f"{vial.additive_stock_uL:<15.1f} {vial.salt_stock_uL:<16.1f} {vial.water_uL:<10.1f}"
+            )
+    else:
+        lines.append(
+            f"  {'Sample':<8} {'Vial':<6} {'Additive (mM)':<15} {'Salt (M)':<12} "
+            f"{'Add Stock (uL)':<16} {'Salt Stock (uL)':<16} {'Water (uL)':<12}"
+        )
+        lines.append("  ------------------------------------------------------------------------------------")
+        for vial in schedule.vials:
+            lines.append(
+                f"  {(vial.sample_id or '-'):<8} {vial.vial_id:<6} {vial.additive_conc_mM:<15.2f} "
+                f"{vial.salt_conc_M:<12.2f} "
+                f"{vial.additive_stock_uL:<16.1f} {vial.salt_stock_uL:<16.1f} {vial.water_uL:<12.1f}"
+            )
+
+    if schedule.warnings:
+        lines.append("\n  [SAFETY & LIQUID HANDLING WARNINGS]")
+        for w in schedule.warnings:
+            lines.append(f"  ! {w}")
+    lines.append("================================================================================")
+    return "\n".join(lines)
+
+
 def run_planner(args: Optional[List[str]] = None) -> int:
+    """Execute the Phase 2 formulation planner CLI by delegating to `MAPOrchestrator.run_formulation`."""
     parsed = parse_args(args)
 
-    additive_name: Optional[str] = parsed.additive
-    published_conc: Optional[float] = parsed.published_conc
-    parent_electrolyte: str = parsed.parent_electrolyte or "2 M ZnSO4"
-    smiles: Optional[str] = parsed.smiles
-    published_unit: str = "mM"
-    published_conc_raw: Optional[float] = None
-    unit_warning: Optional[str] = None
-    esol_logs_override: Optional[float] = None
+    from map_orchestrator import MAPOrchestrator
+
+    orchestrator = MAPOrchestrator()
+    extraction: Union[ExtractionResult, Dict[str, Any]]
 
     if parsed.from_extraction:
         ext_path = Path(parsed.from_extraction)
@@ -207,153 +280,20 @@ def run_planner(args: Optional[List[str]] = None) -> int:
             print(f"Error: Extraction file not found: {ext_path}", file=sys.stderr)
             return 1
         try:
-            with open(ext_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            extraction = ExtractionResult.model_validate(data)
-            if not extraction.additives and not extraction.candidate_molecules:
-                print("Error: ExtractionResult contains no additives or candidate molecules.", file=sys.stderr)
-                return 1
-
-            # Determine base defaults from first additive (if present) or first candidate fallback
-            base_conc_mM = 10.0
-            base_pub_raw: Optional[float] = None
-            base_pub_unit = "mM"
-            base_unit_warn: Optional[str] = None
-            base_parent_elyte = "2 M ZnSO4"
-            base_name: Optional[str] = None
-            base_smiles: Optional[str] = None
-
-            if extraction.additives:
-                parent_add = extraction.additives[0]
-                base_name = parent_add.name
-                base_smiles = parent_add.smiles
-                if parent_add.optimal_concentration and parent_add.optimal_concentration.value is not None:
-                    base_conc_mM, base_pub_raw, base_pub_unit, _, base_unit_warn = resolve_concentration_to_mM(
-                        parent_add.optimal_concentration.value,
-                        parent_add.optimal_concentration.unit,
-                        smiles=parent_add.smiles,
-                        raw_text=parent_add.optimal_concentration.raw_text,
-                        fallback_conc_mM=10.0,
-                    )
-                if parent_add.battery_context and parent_add.battery_context.baseline_electrolyte:
-                    raw_salt = parent_add.battery_context.baseline_electrolyte
-                    if "unspecified" not in raw_salt.lower() and "not reported" not in raw_salt.lower():
-                        base_parent_elyte = raw_salt
-            else:
-                # Fallback to candidate_molecules[0] when additives is empty
-                first_cand = extraction.candidate_molecules[0]
-                base_name = first_cand.name
-                base_smiles = first_cand.smiles
-                esol_logs_override = first_cand.logs
-                if first_cand.parent_baseline_electrolyte:
-                    base_parent_elyte = first_cand.parent_baseline_electrolyte
-                if first_cand.reported_concentration is not None:
-                    base_conc_mM, base_pub_raw, base_pub_unit, _, base_unit_warn = resolve_concentration_to_mM(
-                        first_cand.reported_concentration,
-                        first_cand.reported_concentration_unit,
-                        smiles=first_cand.smiles,
-                        mw=first_cand.molecular_weight if first_cand.molecular_weight > 0.0 else None,
-                        fallback_conc_mM=10.0,
-                    )
-
-            selected_conc_mM = base_conc_mM
-            selected_pub_raw = base_pub_raw
-            selected_pub_unit = base_pub_unit
-            selected_unit_warn = base_unit_warn
-            selected_parent_elyte = base_parent_elyte
-            selected_name = base_name
-            selected_smiles = base_smiles
-
-            if parsed.candidate_index is not None:
-                if parsed.candidate_index < 0 or parsed.candidate_index >= len(extraction.candidate_molecules):
-                    print(
-                        f"Error: candidate-index {parsed.candidate_index} out of range "
-                        f"({len(extraction.candidate_molecules)} candidates available).",
-                        file=sys.stderr,
-                    )
-                    return 1
-                cand = extraction.candidate_molecules[parsed.candidate_index]
-                selected_name = cand.name
-                selected_smiles = cand.smiles
-                esol_logs_override = cand.logs
-                if cand.parent_baseline_electrolyte:
-                    selected_parent_elyte = cand.parent_baseline_electrolyte
-                if cand.reported_concentration is not None:
-                    selected_conc_mM, selected_pub_raw, selected_pub_unit, _, selected_unit_warn = (
-                        resolve_concentration_to_mM(
-                            cand.reported_concentration,
-                            cand.reported_concentration_unit,
-                            smiles=cand.smiles,
-                            mw=cand.molecular_weight if cand.molecular_weight > 0.0 else None,
-                            fallback_conc_mM=base_conc_mM,
-                        )
-                    )
-            elif parsed.additive:
-                matched_cand = next(
-                    (c for c in extraction.candidate_molecules if c.name.lower() == parsed.additive.lower()),
-                    None,
-                )
-                matched_add = next(
-                    (a for a in extraction.additives if a.name.lower() == parsed.additive.lower()),
-                    None,
-                )
-                if matched_cand is not None:
-                    selected_name = matched_cand.name
-                    selected_smiles = matched_cand.smiles
-                    esol_logs_override = matched_cand.logs
-                    if matched_cand.parent_baseline_electrolyte:
-                        selected_parent_elyte = matched_cand.parent_baseline_electrolyte
-                    if matched_cand.reported_concentration is not None:
-                        selected_conc_mM, selected_pub_raw, selected_pub_unit, _, selected_unit_warn = (
-                            resolve_concentration_to_mM(
-                                matched_cand.reported_concentration,
-                                matched_cand.reported_concentration_unit,
-                                smiles=matched_cand.smiles,
-                                mw=matched_cand.molecular_weight if matched_cand.molecular_weight > 0.0 else None,
-                                fallback_conc_mM=base_conc_mM,
-                            )
-                        )
-                elif matched_add is not None:
-                    selected_name = matched_add.name
-                    selected_smiles = matched_add.smiles
-                    esol_logs_override = None
-                    if matched_add.optimal_concentration and matched_add.optimal_concentration.value is not None:
-                        selected_conc_mM, selected_pub_raw, selected_pub_unit, _, selected_unit_warn = (
-                            resolve_concentration_to_mM(
-                                matched_add.optimal_concentration.value,
-                                matched_add.optimal_concentration.unit,
-                                smiles=matched_add.smiles,
-                                raw_text=matched_add.optimal_concentration.raw_text,
-                                fallback_conc_mM=base_conc_mM,
-                            )
-                        )
-                    if matched_add.battery_context and matched_add.battery_context.baseline_electrolyte:
-                        selected_parent_elyte = matched_add.battery_context.baseline_electrolyte
-                else:
-                    selected_name = parsed.additive
-                    selected_smiles = parsed.smiles
-                    esol_logs_override = None
-
-            additive_name = selected_name
-            smiles = parsed.smiles if parsed.smiles is not None else selected_smiles
-            parent_electrolyte = (
-                parsed.parent_electrolyte if parsed.parent_electrolyte is not None else selected_parent_elyte
-            )
-            # Explicit CLI --published-conc always takes precedence over JSON concentration
-            if parsed.published_conc is not None:
-                published_conc = float(parsed.published_conc)
-                published_unit = "mM"
-                published_conc_raw = published_conc
-                unit_warning = None
-            else:
-                published_conc = selected_conc_mM
-                published_unit = selected_pub_unit
-                published_conc_raw = selected_pub_raw
-                unit_warning = selected_unit_warn
-        except Exception as e:
-            print(f"Error parsing ExtractionResult JSON: {e}", file=sys.stderr)
+            extraction = orchestrator.run_discovery(from_extraction=ext_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.error("Failed to parse ExtractionResult JSON '%s': %s", ext_path, exc)
+            print(f"Error parsing ExtractionResult JSON: {exc}", file=sys.stderr)
             return 1
-    elif not additive_name or published_conc is None:
+    elif parsed.additive and parsed.published_conc is not None:
+        extraction = {
+            "name": parsed.additive,
+            "published_concentration": parsed.published_conc,
+            "published_unit": "mM",
+            "parent_electrolyte": parsed.parent_electrolyte or "2 M ZnSO4",
+            "smiles": parsed.smiles,
+        }
+    else:
         print(
             "Error: Either provide --from-extraction OR both --additive and --published-conc.",
             file=sys.stderr,
@@ -361,121 +301,51 @@ def run_planner(args: Optional[List[str]] = None) -> int:
         return 1
 
     try:
-        anchor_engine = ConcentrationAnchorEngine()
-        anchor = anchor_engine.calculate_anchor(
-            additive_name=additive_name,
-            published_conc_mM=published_conc,
-            parent_electrolyte=parent_electrolyte,
-            target_electrolyte=parsed.target_electrolyte,
-            smiles=smiles,
-            esol_logs_override=esol_logs_override,
-            published_unit=published_unit,
-            published_concentration_raw=published_conc_raw,
-            unit_conversion_warning=unit_warning,
-            is_baseline_unspecified=bool(unit_warning),
-            reported_in_file=not bool(unit_warning),
-        )
-
-        doe_engine = DoEEngine()
-        plan = doe_engine.create_plan(
-            anchor=anchor,
+        plan, schedule = orchestrator.run_formulation(
+            extraction=extraction,
+            target_salt=parsed.target_electrolyte,
             method=parsed.method,
             num_samples=parsed.samples,
-            seed=parsed.seed,
-            salt_range_override=parsed.salt_range,
-            temperature_range=parsed.temperature,
-            ccd_center_points=parsed.ccd_center_points,
-            alpha_mode=parsed.alpha_mode,
-        )
-
-        dispenser = RoboticDispenserEngine()
-        schedule = dispenser.generate_schedule(
-            plan=plan,
             rack_format=parsed.rack_format,
             total_volume_uL=parsed.total_volume_ul,
             additive_stock_conc_mM=parsed.additive_stock_conc,
             salt_stock_conc_M=parsed.salt_stock_conc,
+            published_conc_override=parsed.published_conc,
+            parent_electrolyte_override=parsed.parent_electrolyte,
+            additive_name_override=parsed.additive,
+            smiles_override=parsed.smiles,
+            candidate_index=parsed.candidate_index,
+            salt_range_override=parsed.salt_range,
+            temperature_range=parsed.temperature,
+            ccd_center_points=parsed.ccd_center_points,
+            alpha_mode=parsed.alpha_mode,
+            seed=parsed.seed,
             deck_slot=parsed.deck_slot,
             aspiration_rate_ul_s=parsed.aspiration_rate,
             dispense_rate_ul_s=parsed.dispense_rate,
         )
-    except Exception as e:
-        print(f"Error generating formulation plan/schedule: {e}", file=sys.stderr)
+    except (ValueError, IndexError, TypeError, RuntimeError) as exc:
+        logger.error("Formulation plan/schedule generation failed: %s", exc)
+        print(f"Error generating formulation plan/schedule: {exc}", file=sys.stderr)
         return 1
 
-    schedule_json = schedule.model_dump_json(indent=2)
-
+    schedule_json: Optional[str] = None
     if parsed.output:
+        schedule_json = schedule.model_dump_json(indent=2)
         try:
             out_path = Path(parsed.output)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(schedule_json, encoding="utf-8")
-        except Exception as e:
-            print(f"Error saving output to {parsed.output}: {e}", file=sys.stderr)
+        except OSError as exc:
+            logger.error("Failed writing schedule JSON to '%s': %s", parsed.output, exc)
+            print(f"Error saving output to {parsed.output}: {exc}", file=sys.stderr)
             return 1
 
     if parsed.json:
-        print(schedule_json)
+        print(schedule_json if schedule_json is not None else schedule.model_dump_json(indent=2))
         return 0
 
-    has_temp = any(v.temperature_C is not None for v in schedule.vials)
-
-    print("================================================================================")
-    print("  MATERIALS ACCELERATION PLATFORM (MAP) - AUTONOMOUS DoE FORMULATION ENGINE")
-    print("================================================================================")
-    print(f"  Additive:             {anchor.additive_name}")
-    if anchor.smiles:
-        print(f"  SMILES:               {anchor.smiles}")
-    print(
-        f"  Published Baseline:   {anchor.published_concentration:.4g} {anchor.published_unit} "
-        f"in {anchor.parent_electrolyte}"
-    )
-    if anchor.unit_conversion_warning:
-        print(f"  Unit Warning:         {anchor.unit_conversion_warning}")
-    print(f"  Target Electrolyte:   {anchor.target_electrolyte_salt} ({plan.target_salt_default_molarity:.1f} M standard)")
-    print(f"  Chemistry Scaling:    {anchor.scaling_factor:.2f}x multiplier")
-    print(f"  Shifted Anchor:       {anchor.shifted_anchor_conc:.2f} mM")
-    print(f"  Exploration Bounds:   [{anchor.min_conc:.2f} mM, {anchor.max_conc:.2f} mM]")
-    if anchor.solubility_ceiling_mM is not None:
-        print(f"  Solubility Ceiling:   {anchor.solubility_ceiling_mM:.2f} mM (80% Delaney ESOL Saturation)")
-        if anchor.is_capped_by_solubility:
-            print("                        * Upper bound TRUNCATED to prevent precipitation *")
-    print(f"\n  Electrolyte Rationale:\n  {anchor.electrolyte_adjustment_rationale}")
-
-    print("\n--------------------------------------------------------------------------------")
-    print(f"  DoE METHOD: {plan.method.upper()} ({len(plan.formulations)} formulation points)")
-    print("--------------------------------------------------------------------------------")
-    if has_temp:
-        print(
-            f"  {'Sample':<8} {'Vial':<6} {'Additive (mM)':<14} {'Salt (M)':<10} {'Temp (C)':<10} "
-            f"{'Add Stock (uL)':<15} {'Salt Stock (uL)':<16} {'Water (uL)':<10}"
-        )
-        print("  ----------------------------------------------------------------------------------------")
-        for vial in schedule.vials:
-            temp_str = f"{vial.temperature_C:.1f}" if vial.temperature_C is not None else "N/A"
-            print(
-                f"  {(vial.sample_id or '-'):<8} {vial.vial_id:<6} {vial.additive_conc_mM:<14.2f} "
-                f"{vial.salt_conc_M:<10.2f} {temp_str:<10} "
-                f"{vial.additive_stock_uL:<15.1f} {vial.salt_stock_uL:<16.1f} {vial.water_uL:<10.1f}"
-            )
-    else:
-        print(
-            f"  {'Sample':<8} {'Vial':<6} {'Additive (mM)':<15} {'Salt (M)':<12} "
-            f"{'Add Stock (uL)':<16} {'Salt Stock (uL)':<16} {'Water (uL)':<12}"
-        )
-        print("  ------------------------------------------------------------------------------------")
-        for vial in schedule.vials:
-            print(
-                f"  {(vial.sample_id or '-'):<8} {vial.vial_id:<6} {vial.additive_conc_mM:<15.2f} "
-                f"{vial.salt_conc_M:<12.2f} "
-                f"{vial.additive_stock_uL:<16.1f} {vial.salt_stock_uL:<16.1f} {vial.water_uL:<12.1f}"
-            )
-
-    if schedule.warnings:
-        print("\n  [SAFETY & LIQUID HANDLING WARNINGS]")
-        for w in schedule.warnings:
-            print(f"  ! {w}")
-    print("================================================================================")
+    print(format_formulation_schedule(plan, schedule, detailed=True))
     return 0
 
 

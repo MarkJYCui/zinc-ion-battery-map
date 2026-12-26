@@ -1,0 +1,64 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [
+    "analysis/parsers/third_party",
+]
+
+[tool.ruff.lint]
+# Correctness & bugbear gates enforced in CI.
+# F401/F811/F841/E741 enforced since REF-02; E731 tightened in REF-14b.
+select = ["E", "F", "W", "B"]
+ignore = [
+    # Formatting / line length (long chemical SMILES, HTML snippets, and copy)
+    "E501",
+    "W291",
+    "W293",
+    # Remaining intentional style exemptions (test/script import ordering, loop closures, zip strictness)
+    "E402",
+    "B007",
+    "B023",
+    "B026",
+    "B905",
+]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+follow_imports_for_stubs = true
+show_error_codes = true
+warn_unused_ignores = false
+files = [
+    "core",
+    "discovery",
+    "exports",
+    "optimization",
+    "orchestration",
+    "schemas",
+    "analysis",
+    "ui",
+    "models.py",
+    "map_orchestrator.py",
+    "export_engine.py",
+    "localization.py",
+    "main.py",
+    "app.py",
+]
+exclude = [
+    "^analysis/parsers/third_party/",
+]
+
+# Third-party RDKit ships upstream stubs with invalid boost syntax (`_vectunsigned int`).
+[[tool.mypy.overrides]]
+module = [
+    "rdkit",
+    "rdkit.*",
+]
+follow_imports = "skip"
+
+# Vendored third-party parser (excluded from codebase refactors).
+[[tool.mypy.overrides]]
+module = [
+    "analysis.parsers.third_party.*",
+]
+ignore_errors = true

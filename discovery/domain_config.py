@@ -14,10 +14,12 @@ unit normalization, and Pydantic validation rules for electrolyte additives.
 
 from dataclasses import dataclass, field
 import math
-import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
-from models import Concentration, ExtractedAdditive, ZincIonBatteryContext
+from discovery.chem.concentration import normalize_unit as _normalize_unit
+from discovery.chem.registry import SUPPORTED_SALTS
+from discovery.chem.salt_parser import normalize_salt_label as _normalize_salt_label
+from models import Concentration, ExtractedAdditive
 
 
 @dataclass
@@ -36,9 +38,7 @@ class ZIBDomainConfig:
     ])
 
     # Canonical baseline salts evaluated in MAP SDL
-    canonical_salts: List[str] = field(default_factory=lambda: [
-        "ZnSO4", "Zn(OTf)2", "Zn(ClO4)2", "Zn(TFSI)2", "ZnCl2", "Zn(CH3COO)2"
-    ])
+    canonical_salts: List[str] = field(default_factory=lambda: list(SUPPORTED_SALTS))
 
     # Standard electrochemical mechanisms in ZIB literature
     standard_mechanisms: List[str] = field(default_factory=lambda: [
@@ -80,71 +80,7 @@ class ZIBDomainConfig:
         millimolar ('mM') vs millimeter ('mm'), micromolar ('µM') vs micrometer ('µm'),
         and nanomolar ('nM') vs nanometer ('nm').
         """
-        if not raw_unit or not str(raw_unit).strip():
-            return "mM"
-
-        u_case = (
-            str(raw_unit)
-            .strip()
-            .replace("⁻¹", "-1")
-            .replace("⁻³", "-3")
-            .replace("³", "3")
-            .replace("¹", "1")
-            .replace("·", " ")
-            .replace("⋅", " ")
-            .replace("•", " ")
-            .replace("−", "-")
-            .replace("–", "-")
-            .replace("—", "-")
-        )
-        u_case = " ".join(u_case.split())
-        u_lower = u_case.lower()
-
-        # Case-sensitive length/molal units must NEVER be coerced into molarity
-        if u_case == "mm":
-            return "mm"
-        if u_case == "m":
-            return "m"
-        if u_case in ("um", "µm", "μm"):
-            return u_case
-        if u_case == "nm":
-            return "nm"
-
-        if u_case == "mM" or u_lower in (
-            "millimolar", "mmolar", "mmol/l", "mmol l-1", "mmol dm-3", "mmol/dm3"
-        ):
-            return "mM"
-        if u_case == "M" or u_lower in (
-            "molar", "mol/l", "mol l-1", "mol dm-3", "mol/dm3"
-        ):
-            return "M"
-        if u_lower in ("molal", "mol/kg", "mol kg-1"):
-            return "mol/kg"
-        if u_case in ("uM", "µM", "μM") or u_lower in (
-            "micromolar", "umol/l", "µmol/l", "μmol/l", "umol l-1", "µmol l-1", "μmol l-1"
-        ):
-            return "µM"
-        if u_case == "nM" or u_lower in (
-            "nanomolar", "nmol/l", "nmol l-1", "nmol dm-3", "nmol/dm3"
-        ):
-            return "nM"
-        if u_lower in ("wt%", "wt %", "wt.%", "weight%", "weight %", "w/w%", "w/w"):
-            return "wt%"
-        if u_lower in ("vol%", "vol %", "vol.%", "volume%", "volume %", "v/v%", "v/v"):
-            return "vol%"
-        if u_lower in ("mol%", "mol %", "mol.%"):
-            return "mol%"
-        if u_lower == "ppm":
-            return "ppm"
-        if u_lower in ("mg/ml", "mg ml-1"):
-            return "mg/mL"
-        if u_lower in ("g/l", "g l-1", "g dm-3", "g/dm3"):
-            return "g/L"
-        if u_lower in ("mg/l", "mg l-1", "mg dm-3", "mg/dm3"):
-            return "mg/L"
-        if u_lower in ("ug/ml", "µg/ml", "μg/ml", "ug ml-1", "µg ml-1", "μg ml-1"):
-            return "µg/mL"
-        return str(raw_unit).strip()
+        return _normalize_unit(raw_unit, default="mM")
 
     def normalize_salt(self, raw_salt: str) -> str:
         """
@@ -152,67 +88,7 @@ class ZIBDomainConfig:
         preserving any explicitly reported molarity/molality without fabricating a
         default concentration (e.g., never turning 'zinc sulfate' or '1 M ZnSO4' into '2 M ZnSO4').
         """
-        if not raw_salt or not str(raw_salt).strip():
-            return "Unspecified / Not reported"
-        raw_str = str(raw_salt).strip()
-        raw_low = raw_str.lower()
-        if "unspecified" in raw_low or "not reported" in raw_low:
-            return "Unspecified / Not reported"
-
-        sub_map = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻−–—", "01234567890123456789+----")
-        s_ascii = raw_str.translate(sub_map)
-
-        # Extract optional concentration + case-sensitive unit BEFORE uppercasing salt body
-        conc_prefix = ""
-        salt_body = s_ascii
-        m_conc = re.search(
-            r'(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(mM|M|m|mol\s*/\s*L|mol\s*L-1|mol\s*/\s*kg|mol\s*kg-1)\b',
-            s_ascii,
-        )
-        if m_conc:
-            num_str = f"{float(m_conc.group(1)):g}"
-            u_raw = re.sub(r'\s+', ' ', m_conc.group(2)).strip()
-            u_norm = self.normalize_unit(u_raw)
-            conc_prefix = f"{num_str} {u_norm}"
-            salt_body = (s_ascii[:m_conc.start()] + " " + s_ascii[m_conc.end():]).strip()
-
-        b_upper = salt_body.upper()
-        b_compact = re.sub(r'[\s_\-\(\)\[\]/\\.,;:\"\'#]', '', b_upper)
-
-        canon_salt: Optional[str] = None
-        if "ZNSO4" in b_compact or "SULFATE" in b_upper or "SULPHATE" in b_upper:
-            canon_salt = "ZnSO4"
-        elif (
-            "ZNOTF2" in b_compact
-            or "ZNCF3SO32" in b_compact
-            or "CF3SO3" in b_compact
-            or "TRIFLATE" in b_upper
-            or "TRIFLUOROMETHANESULFONATE" in b_upper
-            or "OTF" in b_upper
-        ):
-            canon_salt = "Zn(OTf)2"
-        elif "ZNCLO42" in b_compact or "PERCHLORATE" in b_upper:
-            canon_salt = "Zn(ClO4)2"
-        elif (
-            "ZNTFSI2" in b_compact
-            or "BIS(TRIFLUOROMETHANESULFONYL)IMIDE" in b_upper
-            or "TFSI" in b_upper
-        ):
-            canon_salt = "Zn(TFSI)2"
-        elif "ZNCL2" in b_compact or "CHLORIDE" in b_upper:
-            canon_salt = "ZnCl2"
-        elif (
-            "ZNCH3COO2" in b_compact
-            or "ZNCH3CO22" in b_compact
-            or "ZNOAC2" in b_compact
-            or "ZNAC2" in b_compact
-            or "ACETATE" in b_upper
-        ):
-            canon_salt = "Zn(CH3COO)2"
-
-        if canon_salt is not None:
-            return f"{conc_prefix} {canon_salt}".strip() if conc_prefix else canon_salt
-        return raw_str
+        return _normalize_salt_label(raw_salt)
 
     def get_extraction_prompt(self, manuscript_text: str = "") -> str:
         """Build the complete structured extraction prompt with Zero-Fabrication Mandate."""

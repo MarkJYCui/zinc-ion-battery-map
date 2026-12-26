@@ -60,6 +60,8 @@ from export_engine import (
     generate_electrochemical_dataset_xlsx,
 )
 
+pytestmark = pytest.mark.unit
+
 
 # ==============================================================================
 # Fixtures & Synthetic Data Generators
@@ -82,7 +84,6 @@ def create_synthetic_symmetric_cell_data(
     """
     total_seconds = int(duration_hours * 3600)
     times = np.arange(0, total_seconds, point_interval_s, dtype=float)
-    n_pts = len(times)
 
     # 1 hour strip (+1 mA), 1 hour plate (-1 mA)
     half_period_s = 3600.0
@@ -1045,7 +1046,6 @@ def test_arbin_accumulated_capacity_half_cell(tmp_path):
     ]
 
     t = 0.0
-    dt = 120.0
     step = 1
     cum_chg_ah = 0.0
     cum_disch_ah = 0.0
@@ -4038,6 +4038,60 @@ def test_a5_09_detect_technique_signal_dynamics_and_edge_cases():
         current_ma=[1.0] * 20,
     )
     assert detect_technique(raw_flat) == ElectrochemicalTechnique.UNKNOWN
+
+
+def test_cq3_06_watch_dir_derives_per_file_output_paths_without_overwrite(tmp_path):
+    """CQ3-06: --watch-dir must derive per-file JSON/HTML paths instead of overwriting static paths."""
+    from analysis.analyzer_cli import (
+        _build_watch_callback,
+        _derive_watch_output_path,
+        parse_args,
+    )
+    from map_orchestrator import create_benchmark_cycler_file
+
+    # 1. Unit checks for path derivation (file template, directory path, and None)
+    assert _derive_watch_output_path(None, tmp_path / "cell_a.csv", ".json") is None
+    assert Path(_derive_watch_output_path(str(tmp_path / "summary.json"), tmp_path / "cell_a.csv", ".json")) == (
+        tmp_path / "summary_cell_a.json"
+    )
+    dir_target = tmp_path / "json_reports"
+    dir_target.mkdir()
+    assert Path(_derive_watch_output_path(str(dir_target), tmp_path / "cell_b.csv", ".json")) == (
+        dir_target / "cell_b.json"
+    )
+
+    # 2. End-to-end watch callback across two files using static --output-json & --output-html
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    f_a = inbox / "cell_a.csv"
+    f_b = inbox / "cell_b.csv"
+    create_benchmark_cycler_file(str(f_a), duration_hours=10.0, short_at_hour=None)
+    create_benchmark_cycler_file(str(f_b), duration_hours=12.0, short_at_hour=8.0)
+
+    out_dir = tmp_path / "watch_out"
+    parsed = parse_args([
+        "--watch-dir", str(inbox),
+        "--technique", "galvanostatic_symmetric",
+        "--output-json", str(out_dir / "summary.json"),
+        "--output-html", str(out_dir / "dashboard.html"),
+    ])
+    cb = _build_watch_callback(parsed)
+    rep_a = cb(f_a)
+    rep_b = cb(f_b)
+
+    json_a = out_dir / "summary_cell_a.json"
+    json_b = out_dir / "summary_cell_b.json"
+    html_a = out_dir / "dashboard_cell_a.html"
+    html_b = out_dir / "dashboard_cell_b.html"
+    assert json_a.is_file() and json_b.is_file()
+    assert html_a.is_file() and html_b.is_file()
+    assert not (out_dir / "summary.json").exists()
+    assert not (out_dir / "dashboard.html").exists()
+
+    payload_a = json.loads(json_a.read_text(encoding="utf-8"))
+    payload_b = json.loads(json_b.read_text(encoding="utf-8"))
+    assert payload_a["sample_id"] == "cell_a" and rep_a.sample_id == "cell_a"
+    assert payload_b["sample_id"] == "cell_b" and rep_b.sample_id == "cell_b"
 
 
 

@@ -1,0 +1,541 @@
+"""Tab 1 (Automated Experiment Run) renderer and isolated `@st.fragment` BO Diagnostics Studio."""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from analysis.visualization import (
+    create_bo_convergence_figure,
+    create_bo_surface_figure,
+    create_pareto_figure,
+)
+from discovery.formula_utils import format_chem_formula
+from models import CampaignResult, FormulatedCellResult
+from orchestration.scoring import resolve_active_symmetric_metric
+from ui.helpers import escape_html, fmt_metric as _fmt_metric
+from ui.i18n import format_failure_mode, tr
+from ui.services.bo_ledger import (
+    DemoCampaignRunConfig,
+    _format_lengthscales,
+    run_demo_campaign_in_tempdir,
+)
+from ui.state import _cached_compute_bo_surface
+from ui.tabs.shared import (
+    SidebarContext,
+    render_callout_box,
+    render_experiment_setup_banner,
+    render_hero_winner_card,
+    render_section_title,
+)
+
+logger = logging.getLogger(__name__)
+
+_BO_SURFACE_LAYERS: List[str] = [
+    "acquisition",
+    "lifespan_mu",
+    "lifespan_sigma",
+    "overpotential_mu",
+    "p_viable",
+]
+
+
+@st.fragment
+def _render_tab1_bo_diagnostics_studio() -> None:
+    """
+    Isolated `@st.fragment` BO Diagnostics Studio: switching the 5 GP surrogate layers
+    reruns only this panel without triggering a full-page rerun.
+    """
+    campaign: Optional[CampaignResult] = st.session_state.get("campaign_result")
+    if campaign is None:
+        return
+
+    strategy_code = str(st.session_state.get("al_strategy_code", "balanced") or "balanced")
+
+    render_section_title(tr("tab1_bo_diagnostics_title"))
+    st.caption(tr("tab1_bo_diagnostics_desc"))
+
+    try:
+        bo_bundle = _cached_compute_bo_surface(campaign, strategy=strategy_code, grid_size=36)
+    except Exception as diag_exc:
+        st.error(f"Unable to compute Bayesian Optimization surrogate surface: {diag_exc}")
+        return
+
+    latest_diag: Optional[Dict[str, Any]] = None
+    for p_hist in reversed(campaign.formulation_plans or [campaign.formulation_plan]):
+        if p_hist and isinstance(p_hist.metadata, dict) and isinstance(p_hist.metadata.get("bo_diagnostics"), dict):
+            latest_diag = p_hist.metadata["bo_diagnostics"]
+            break
+
+    ls_map = (
+        bo_bundle.get("gp_lengthscales")
+        or (latest_diag.get("gp_lengthscales") if latest_diag else None)
+        or {}
+    )
+    hv_val = bo_bundle.get("pareto_hypervolume")
+    if hv_val is None and latest_diag is not None:
+        hv_val = latest_diag.get("pareto_hypervolume")
+
+    col_m1, col_m2, col_m3 = st.columns(3)
+    with col_m1:
+        st.metric(
+            tr("bo_viable_count_label"),
+            f"{bo_bundle['n_viable']} / {bo_bundle['n_total']}",
+            delta=f"{bo_bundle['n_censored']} right-censored" if bo_bundle["n_censored"] > 0 else None,
+        )
+    with col_m2:
+        st.metric(
+            tr("bo_hypervolume_label"),
+            _fmt_metric(hv_val, ".1f"),
+        )
+    with col_m3:
+        st.metric(
+            tr("bo_lengthscales_label"),
+            _format_lengthscales(ls_map),
+        )
+
+    layer_labels = {
+        "acquisition": tr("bo_layer_acquisition"),
+        "lifespan_mu": tr("bo_layer_lifespan_mu"),
+        "lifespan_sigma": tr("bo_layer_lifespan_sigma"),
+        "overpotential_mu": tr("bo_layer_overpotential_mu"),
+        "p_viable": tr("bo_layer_p_viable"),
+    }
+    selected_layer = st.segmented_control(
+        tr("bo_surface_layer_label"),
+        options=_BO_SURFACE_LAYERS,
+        default="acquisition",
+        required=True,
+        format_func=lambda k: layer_labels.get(k, k),
+        key="tab1_bo_surface_layer",
+    )
+    active_layer = selected_layer if selected_layer in _BO_SURFACE_LAYERS else "acquisition"
+
+    latest_candidates = latest_diag.get("candidates") if latest_diag else None
+    col_surf, col_conv = st.columns([1.15, 1.0])
+    with col_surf:
+        fig_surface = create_bo_surface_figure(
+            surface_data=bo_bundle.get("surface_data"),
+            observations=bo_bundle.get("observations"),
+            next_batch=latest_candidates,
+            constraints=bo_bundle.get("constraints"),
+            layer=active_layer,
+            title=f"{layer_labels.get(active_layer, active_layer)} — {campaign.formulation_plan.additive_name}",
+            height=460,
+        )
+        st.plotly_chart(
+            fig_surface,
+            width="stretch",
+            alt=(
+                f"2D Gaussian Process {layer_labels.get(active_layer, active_layer)} contour over "
+                f"additive concentration and {campaign.target_salt} salt molarity with feasible polytope and observations"
+            ),
+        )
+    with col_conv:
+        fig_conv = create_bo_convergence_figure(
+            observations=bo_bundle.get("observations"),
+            history=campaign.history,
+            title=tr("bo_convergence_title"),
+            height=460,
+        )
+        st.plotly_chart(
+            fig_conv,
+            width="stretch",
+            alt="Cumulative Pareto hypervolume and best viable merit score across closed-loop BO rounds",
+        )
+
+
+def _build_demo_campaign_config(
+    ctx: SidebarContext,
+    *,
+    is_demo: bool,
+    progress_callback: Optional[Callable[[int, int, Dict[str, Any]], None]] = None,
+) -> DemoCampaignRunConfig:
+    return DemoCampaignRunConfig(
+        is_demo=is_demo,
+        additive_name=ctx.selected_additive_name or None,
+        published_conc_mM=ctx.published_conc_input,
+        smiles=ctx.selected_smiles or None,
+        parent_electrolyte=ctx.parent_electrolyte_input,
+        target_salt=ctx.selected_target_salt,
+        doe_method=ctx.doe_method,
+        num_doe_samples=ctx.num_doe_samples,
+        closed_loop_iterations=ctx.closed_loop_iterations,
+        bo_batch_size=ctx.bo_batch_size,
+        rack_format=ctx.rack_format,
+        total_volume_uL=ctx.total_vol_ul,
+        seed=ctx.bo_oracle_seed,
+        al_strategy=ctx.al_strategy_code,
+        enforce_stock_balance=ctx.bo_enforce_stock_balance,
+        enforce_min_pipette=ctx.bo_enforce_min_pipette,
+        progress_callback=progress_callback,
+    )
+
+
+def _make_bo_progress_callback(
+    status_box: Any,
+    progress_bar: Any,
+) -> Callable[[int, int, Dict[str, Any]], None]:
+    def _on_bo_progress(round_idx: int, total_rounds: int, event: Dict[str, Any]) -> None:
+        frac = float(event.get("progress_fraction", 0.05) or 0.05)
+        frac = min(max(frac, 0.01), 0.99)
+        phase = str(event.get("phase") or "")
+        stage = str(event.get("stage") or "")
+        msg = str(event.get("message") or f"Round {round_idx}/{total_rounds}...")
+        progress_bar.progress(frac, text=msg)
+
+        if phase == "discovery" and stage == "start":
+            status_box.write(f"📚 {msg}")
+        elif phase == "formulation" and stage == "start":
+            status_box.write(f"🧪 {msg}")
+        elif phase == "bo_propose" and stage == "complete":
+            ls_txt = _format_lengthscales(event.get("gp_lengthscales"))
+            hv_txt = _fmt_metric(event.get("pareto_hypervolume"), ".1f")
+            best_txt = _fmt_metric(event.get("best_viable_score"), ".2f")
+            acq_txt = str(event.get("acquisition_function") or event.get("al_strategy") or "BO")
+            status_box.write(
+                f"🧠 **Round {round_idx} BO Surrogate ({acq_txt}):** "
+                f"{tr('bo_lengthscales_label')}: `{ls_txt}` • "
+                f"Best Viable Score: `{best_txt}` • "
+                f"{tr('bo_hypervolume_label')}: `{hv_txt}`"
+            )
+        elif phase == "round_complete":
+            best_txt = _fmt_metric(event.get("best_score"), ".2f")
+            hv_txt = _fmt_metric(event.get("pareto_hypervolume"), ".1f")
+            n_v = event.get("n_viable", 0)
+            n_t = event.get("n_total", 0)
+            n_p = event.get("n_pareto", 0)
+            status_box.write(
+                f"✅ **Round {round_idx} Complete:** {n_v}/{n_t} viable ({n_p} Pareto-optimal) • "
+                f"Best Score: `{best_txt}` • {tr('bo_hypervolume_label')}: `{hv_txt}`"
+            )
+
+    return _on_bo_progress
+
+
+def _open_demo_campaign_modal(campaign_res: CampaignResult) -> None:
+    st.session_state["last_demo_campaign_modal_shown"] = True
+    st.session_state["show_formulation_reminder_modal"] = False
+
+    @st.dialog(title=tr("demo_campaign_modal_title"), width="large")
+    def _show_demo_campaign_modal() -> None:
+        st.markdown(tr("demo_campaign_modal_intro"))
+        st.markdown(tr("demo_campaign_modal_steps"))
+        best_cell = campaign_res.best_candidate
+        if best_cell:
+            symm_rep = best_cell.analysis_report.symmetric_cell if best_cell.analysis_report else None
+            life_h = resolve_active_symmetric_metric(
+                symm_rep, "active_lifespan_hours", "total_lifespan_hours"
+            )
+            overpot_mv = resolve_active_symmetric_metric(
+                symm_rep, "mean_overpotential_mv", "mean_overpotential_mv"
+            )
+            pareto_lbl = (
+                tr("frontier_top")
+                if getattr(best_cell, "is_pareto_optimal", False)
+                else tr("frontier_dominated")
+            )
+            st.markdown(f"#### {tr('demo_campaign_modal_winner_header')}")
+            st.success(
+                tr(
+                    "demo_campaign_modal_winner_summary_bo",
+                    sample_id=best_cell.sample_id,
+                    vial_id=best_cell.vial_id,
+                    additive_mM=float(best_cell.additive_conc_mM or 0.0),
+                    additive_name=campaign_res.formulation_plan.additive_name,
+                    salt_M=float(best_cell.salt_conc_M or 0.0),
+                    target_salt=format_chem_formula(campaign_res.target_salt),
+                    lifespan_str=_fmt_metric(life_h, ".1f", " h"),
+                    overpot_str=_fmt_metric(overpot_mv, ".1f", " mV"),
+                    score_str=_fmt_metric(best_cell.performance_score, ".2f"),
+                    pareto_status=pareto_lbl,
+                )
+            )
+        else:
+            st.warning("No viable non-shorted formulation achieved measurable stable cycling in this run.")
+        st.info(tr("demo_campaign_modal_sidebar_tip"))
+        if st.button(
+            tr("demo_campaign_modal_close_btn"),
+            key="btn_close_demo_campaign_modal",
+            type="primary",
+            width="stretch",
+        ):
+            st.rerun()
+
+    _show_demo_campaign_modal()
+
+
+def _execute_demo_campaign_run(ctx: SidebarContext, status_container: Any) -> None:
+    with status_container:
+        campaign_res: Optional[CampaignResult] = None
+        with st.status(tr("bo_status_running"), expanded=True) as status_box:
+            progress_bar = status_box.progress(0.02, text=tr("bo_status_running"))
+            try:
+                campaign_res = run_demo_campaign_in_tempdir(
+                    _build_demo_campaign_config(
+                        ctx,
+                        is_demo=ctx.is_demo,
+                        progress_callback=_make_bo_progress_callback(status_box, progress_bar),
+                    )
+                )
+                st.session_state.campaign_result = campaign_res
+                st.session_state["demo_formulation_plan"] = campaign_res.formulation_plan
+                st.session_state["demo_dispensing_schedule"] = campaign_res.dispensing_schedule
+                st.session_state["extracted_formulation_plan"] = campaign_res.formulation_plan
+                st.session_state["extracted_dispensing_schedule"] = campaign_res.dispensing_schedule
+                progress_bar.progress(1.0, text=tr("bo_status_complete"))
+                status_box.update(
+                    label=f"✅ {tr('bo_status_complete')}",
+                    state="complete",
+                    expanded=False,
+                )
+            except Exception as camp_exc:
+                logger.exception("Demo closed-loop BO campaign failed")
+                status_box.update(
+                    label="❌ Autonomous BO Campaign Failed",
+                    state="error",
+                    expanded=True,
+                )
+                st.error(
+                    f"Closed-loop Bayesian Optimization failed: {camp_exc}. "
+                    "Adjust sidebar concentration, salt, or hardware constraint settings and retry."
+                )
+
+        if ctx.is_demo and campaign_res is not None:
+            _open_demo_campaign_modal(campaign_res)
+
+
+def _preload_demo_campaign(ctx: SidebarContext) -> Optional[CampaignResult]:
+    render_callout_box(tr("campaign_callout"))
+    with st.spinner("Pre-loading closed-loop Bayesian Optimization baseline..."):
+        try:
+            campaign = run_demo_campaign_in_tempdir(
+                _build_demo_campaign_config(ctx, is_demo=True)
+            )
+            st.session_state.campaign_result = campaign
+            st.session_state["demo_formulation_plan"] = campaign.formulation_plan
+            st.session_state["demo_dispensing_schedule"] = campaign.dispensing_schedule
+            if st.session_state.get("extracted_formulation_plan") is None:
+                st.session_state["extracted_formulation_plan"] = campaign.formulation_plan
+                st.session_state["extracted_dispensing_schedule"] = campaign.dispensing_schedule
+            return campaign
+        except Exception as preload_exc:
+            logger.exception("Demo baseline campaign preload failed")
+            st.error(
+                f"Unable to pre-load closed-loop BO baseline: {preload_exc}. "
+                "Click 'Run Autonomous Optimization Experiment' after adjusting parameters."
+            )
+            return None
+
+
+def _render_top_formulation_section(campaign: CampaignResult) -> None:
+    best: Optional[FormulatedCellResult] = campaign.best_candidate
+    render_section_title(tr("top_formulation_title"))
+
+    if best and best.analysis_report and best.analysis_report.symmetric_cell:
+        symm = best.analysis_report.symmetric_cell
+        total_m = symm.total_test_summary
+        active_life = resolve_active_symmetric_metric(
+            symm, "active_lifespan_hours", "total_lifespan_hours"
+        )
+        active_overpot = resolve_active_symmetric_metric(
+            symm, "mean_overpotential_mv", "mean_overpotential_mv"
+        )
+        active_cyc = resolve_active_symmetric_metric(symm, "active_cycles", "total_cycles")
+        raw_fail_mode = (
+            total_m["failure_mode"]
+            if (total_m is not None and "failure_mode" in total_m and total_m["failure_mode"] is not None)
+            else symm.failure_mode
+        )
+        cyc_disp = (
+            str(int(active_cyc))
+            if (active_cyc is not None and not isinstance(active_cyc, bool))
+            else "N/A"
+        )
+        render_hero_winner_card(
+            sample_id=best.sample_id,
+            vial_id=best.vial_id,
+            round_num=int(getattr(best, "iteration_round", 0) or 0),
+            is_pareto=bool(getattr(best, "is_pareto_optimal", False)),
+            score_disp=_fmt_metric(best.performance_score, ".2f"),
+            add_conc_disp=_fmt_metric(best.additive_conc_mM, ".1f", " mM"),
+            additive_name=campaign.formulation_plan.additive_name,
+            salt_conc_disp=_fmt_metric(best.salt_conc_M, ".2f", " M"),
+            target_salt=campaign.target_salt,
+            life_disp=_fmt_metric(active_life, ".1f", " h"),
+            cyc_disp=cyc_disp,
+            fail_mode=format_failure_mode(raw_fail_mode),
+            overpot_disp=_fmt_metric(active_overpot, ".1f", " mV"),
+        )
+    elif best is not None:
+        st.info(
+            f"Top Candidate: **{best.sample_id}** ({best.vial_id}) — "
+            f"{_fmt_metric(best.additive_conc_mM, '.1f', ' mM')} {campaign.formulation_plan.additive_name} / "
+            f"{_fmt_metric(best.salt_conc_M, '.2f', ' M')} {format_chem_formula(campaign.target_salt)} "
+            f"(Score: {_fmt_metric(best.performance_score, '.2f')})"
+        )
+    else:
+        st.warning(
+            "No viable winning candidate was identified in this run "
+            "(all tested cells experienced early failure or lacked finite metrics)."
+        )
+
+
+def _build_evaluated_cells_df(campaign: CampaignResult) -> pd.DataFrame:
+    cell_rows: List[Dict[str, Any]] = []
+    for cell in campaign.cell_results:
+        rep = cell.analysis_report
+        symm = rep.symmetric_cell if rep else None
+        tot = symm.total_test_summary if symm else None
+        is_pareto = bool(getattr(cell, "is_pareto_optimal", False))
+        rnd = int(getattr(cell, "iteration_round", 0) or 0)
+
+        raw_life = resolve_active_symmetric_metric(
+            symm, "active_lifespan_hours", "total_lifespan_hours"
+        )
+        raw_overpot = resolve_active_symmetric_metric(
+            symm, "mean_overpotential_mv", "mean_overpotential_mv"
+        )
+        raw_fm = (
+            tot["failure_mode"]
+            if (tot is not None and "failure_mode" in tot and tot["failure_mode"] is not None)
+            else (symm.failure_mode if symm else "unknown")
+        )
+        score_val = (
+            float(cell.performance_score)
+            if (cell.performance_score is not None and math.isfinite(float(cell.performance_score)))
+            else None
+        )
+        cell_rows.append(
+            {
+                "Sample ID": cell.sample_id,
+                "Vial": cell.vial_id,
+                "Optimization Round": f"Round {rnd}",
+                "Frontier Status": tr("frontier_top") if is_pareto else tr("frontier_dominated"),
+                "Additive Conc (mM)": float(cell.additive_conc_mM) if cell.additive_conc_mM is not None else None,
+                "Salt Conc (M)": float(cell.salt_conc_M) if cell.salt_conc_M is not None else None,
+                "Stable Lifespan (h)": (
+                    float(raw_life) if (raw_life is not None and math.isfinite(float(raw_life))) else None
+                ),
+                "Mean Overpot (mV)": (
+                    float(raw_overpot)
+                    if (raw_overpot is not None and math.isfinite(float(raw_overpot)))
+                    else None
+                ),
+                "Failure Mode": format_failure_mode(raw_fm),
+                "Performance Score": score_val,
+                "Status": cell.status,
+            }
+        )
+    return pd.DataFrame(cell_rows)
+
+
+def _render_evaluated_formulations_section(campaign: CampaignResult) -> None:
+    render_section_title(tr("evaluated_formulations_title"))
+    df_cells = _build_evaluated_cells_df(campaign)
+
+    col_tbl, col_chart = st.columns([1.5, 1.5])
+    with col_tbl:
+        if not df_cells.empty:
+            finite_scores = pd.to_numeric(df_cells["Performance Score"], errors="coerce").dropna()
+            finite_scores = finite_scores[np.isfinite(finite_scores)]
+            max_score = (
+                float(finite_scores.max())
+                if (not finite_scores.empty and float(finite_scores.max()) > 0.0)
+                else 100.0
+            )
+        else:
+            max_score = 100.0
+
+        st.dataframe(
+            df_cells,
+            column_config={
+                "Performance Score": st.column_config.ProgressColumn(
+                    "Performance Score",
+                    help="Scoring metric: Stable Lifespan / (1 + η / 50)",
+                    format="%.2f",
+                    min_value=0.0,
+                    max_value=max_score,
+                ),
+                "Stable Lifespan (h)": st.column_config.NumberColumn("Stable Lifespan (h)", format="%.1f h"),
+                "Mean Overpot (mV)": st.column_config.NumberColumn("Mean Overpot (mV)", format="%.1f mV"),
+                "Frontier Status": st.column_config.TextColumn(
+                    "Frontier Status",
+                    help="Top-performing formulations balancing lifespan and overpotential",
+                ),
+            },
+            hide_index=True,
+            width="stretch",
+            height=340,
+            alt="Evaluated electrolyte formulations with active lifespan, overpotential, failure mode, and Pareto status",
+        )
+
+    with col_chart:
+        fig_pareto = create_pareto_figure(
+            campaign.cell_results,
+            title=f"<b>{escape_html(tr('pareto_chart_title'))}</b>",
+            x_label=tr("pareto_x_axis"),
+            y_label=tr("pareto_y_axis"),
+            frontier_label=tr("frontier_top"),
+            height=465,
+        )
+        st.plotly_chart(
+            fig_pareto,
+            width="stretch",
+            alt="Pareto frontier scatter of stable cycling lifespan versus mean overpotential across optimization rounds",
+        )
+
+
+def render_tab1_run(ctx: SidebarContext) -> None:
+    """Render Tab 1 (Automated Experiment Run) inside the open `tab_run` container."""
+    st.markdown(f"### **{tr('tab1_title')}**")
+    st.markdown(tr("tab1_desc"))
+
+    with st.container(key="tab1_run_action_row"):
+        col_btn, col_info = st.columns([1.5, 2.5], vertical_alignment="center")
+        with col_btn:
+            run_campaign_btn = st.button(
+                tr("btn_run_campaign"),
+                key="btn_tab1_run_campaign",
+                type="primary",
+                width="stretch",
+            )
+        with col_info:
+            round_info = (
+                f"Closed-Loop: {ctx.closed_loop_iterations} Rounds "
+                f"({ctx.num_doe_samples} in Batch 1 + {ctx.bo_batch_size} in follow-up rounds)"
+                if ctx.closed_loop_iterations >= 2
+                else f"Single Pass: {ctx.num_doe_samples} points"
+            )
+            render_experiment_setup_banner(
+                additive_name=ctx.selected_additive_name,
+                published_conc_mM=ctx.published_conc_input,
+                parent_electrolyte=ctx.parent_electrolyte_input,
+                target_salt=ctx.selected_target_salt,
+                doe_method=ctx.doe_method,
+                round_info=round_info,
+            )
+
+    status_container = st.container()
+    if run_campaign_btn:
+        _execute_demo_campaign_run(ctx, status_container)
+
+    campaign: Optional[CampaignResult] = st.session_state.campaign_result
+    if campaign is None:
+        campaign = _preload_demo_campaign(ctx)
+
+    if campaign is not None:
+        _render_top_formulation_section(campaign)
+        _render_evaluated_formulations_section(campaign)
+        _render_tab1_bo_diagnostics_studio()
+
+
+__all__ = [
+    "_render_tab1_bo_diagnostics_studio",
+    "render_tab1_run",
+]

@@ -11,10 +11,6 @@ deduplicated Batch PDF PubChem lookups, `wt%` non-coercion, ESOL-gated `logs`,
 
 from __future__ import annotations
 
-import hashlib
-import io
-import json
-import math
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -42,50 +38,54 @@ def _all_markdown_text(at) -> str:
 
 @pytest.mark.unit
 def test_tabs12_static_hygiene_and_helper_contracts():
-    src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    tab3_marker = src.index("# TAB 3: STEP 2 FORMULATION & ROBOTIC DISPENSING")
-    prefix_src = src[:tab3_marker]
+    from ui.services.bo_ledger import _fmt_metric, _format_lengthscales
+    from ui.state.caches import _hash_mined_records
 
-    # Zero deprecated APIs, JS DOM hacks, dead buttons, fabricated CE, or shared disk dirs in Core + Tabs 1-2
-    assert "st.components.v1.html" not in prefix_src
-    assert "use_container_width" not in prefix_src
-    assert 'output_dir="./campaign_results/demo_campaign"' not in prefix_src
-    assert "_trigger_lit_search" not in prefix_src
-    assert "btn_stop_literature_mining" not in prefix_src
-    assert "OFFLINE_SAMPLE_PAPERS" not in prefix_src
-    assert "cached_mined_lit_len" not in prefix_src
-    assert "98.5 + (life_h / 120.0)" not in prefix_src
-    assert "new MutationObserver" not in prefix_src
+    ui_paths = [
+        ROOT_DIR / "app.py",
+        ROOT_DIR / "ui" / "state" / "session.py",
+        ROOT_DIR / "ui" / "state" / "caches.py",
+        ROOT_DIR / "ui" / "services" / "bo_ledger.py",
+        *sorted((ROOT_DIR / "ui" / "tabs").glob("*.py")),
+    ]
+    ui_sources = {p.name: p.read_text(encoding="utf-8") for p in ui_paths}
+    combined_src = "\n".join(ui_sources.values())
 
-    # Key architectural upgrades present
-    assert 'st.form("lit_search_form", border=False)' in prefix_src
-    assert '_render_gemini_settings_popover("online_search")' in prefix_src
-    assert '_render_gemini_settings_popover("batch_pdf")' in prefix_src
-    assert "@st.fragment" in prefix_src
-    assert "def _render_tab1_bo_diagnostics_studio" in prefix_src
-    assert "create_bo_surface_figure" in prefix_src
-    assert "create_bo_convergence_figure" in prefix_src
-    assert "demo_campaign_modal_winner_summary_bo" in prefix_src
-    assert '"gemini-3.1-pro-preview"' in prefix_src
+    # Zero deprecated APIs, JS DOM hacks, dead buttons, fabricated CE, or shared disk dirs
+    for fname, src in ui_sources.items():
+        assert "st.components.v1.html" not in src, f"Deprecated components.v1.html in {fname}"
+        assert "use_container_width" not in src, f"Deprecated use_container_width in {fname}"
+        assert 'output_dir="./campaign_results/demo_campaign"' not in src, f"Shared disk dir in {fname}"
+        assert "_trigger_lit_search" not in src, f"Legacy _trigger_lit_search in {fname}"
+        assert "btn_stop_literature_mining" not in src, f"Dead stop button in {fname}"
+        assert "OFFLINE_SAMPLE_PAPERS" not in src, f"Legacy OFFLINE_SAMPLE_PAPERS in {fname}"
+        assert "cached_mined_lit_len" not in src, f"Legacy cached_mined_lit_len in {fname}"
+        assert "98.5 + (life_h / 120.0)" not in src, f"Fabricated CE formula in {fname}"
+        assert "new MutationObserver" not in src, f"JS MutationObserver hack in {fname}"
 
-    # Verify _fmt_metric & _hash_mined_records behavior cleanly via AST exec
-    import ast
-    ns = {"math": math, "hashlib": hashlib, "json": json}
-    tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in ("_fmt_metric", "_format_lengthscales", "_hash_mined_records"):
-            exec(compile(ast.get_source_segment(src, node), "app.py", "exec"), ns)
+    # Key architectural upgrades present across app + extracted modules
+    assert 'st.form("lit_search_form", border=False)' in combined_src
+    assert '_render_gemini_settings_popover("online_search")' in combined_src
+    assert '_render_gemini_settings_popover("batch_pdf")' in combined_src
+    assert "@st.fragment" in combined_src
+    assert "def _render_tab1_bo_diagnostics_studio" in combined_src
+    assert "create_bo_surface_figure" in combined_src
+    assert "create_bo_convergence_figure" in combined_src
+    assert "demo_campaign_modal_winner_summary_bo" in combined_src
+    assert '"gemini-3.1-pro-preview"' in combined_src
 
-    fmt_metric = ns["_fmt_metric"]
-    assert fmt_metric(None) == "N/A"
-    assert fmt_metric(float("nan")) == "N/A"
-    assert fmt_metric(float("inf")) == "N/A"
-    assert fmt_metric(True) == "N/A"
-    assert fmt_metric(42.345, ".1f", " mV") == "42.3 mV"
+    # Verify _fmt_metric, _format_lengthscales, & _hash_mined_records directly
+    assert _fmt_metric(None) == "N/A"
+    assert _fmt_metric(float("nan")) == "N/A"
+    assert _fmt_metric(float("inf")) == "N/A"
+    assert _fmt_metric(True) == "N/A"
+    assert _fmt_metric(42.345, ".1f", " mV") == "42.3 mV"
 
-    hash_recs = ns["_hash_mined_records"]
-    h_a = hash_recs([{"paper": {"paper_id": "W1", "doi": "10.3390/a", "title": "Paper A"}, "additive": None}])
-    h_b = hash_recs([{"paper": {"paper_id": "W2", "doi": "10.3390/b", "title": "Paper B"}, "additive": None}])
+    assert _format_lengthscales(None) == "Cold-start (Sobol)"
+    assert "Lifespan [1.25, 0.50]" in _format_lengthscales({"active_lifespan_hours": [1.25, 0.5]})
+
+    h_a = _hash_mined_records([{"paper": {"paper_id": "W1", "doi": "10.3390/a", "title": "Paper A"}, "additive": None}])
+    h_b = _hash_mined_records([{"paper": {"paper_id": "W2", "doi": "10.3390/b", "title": "Paper B"}, "additive": None}])
     assert len(h_a) == 64 and h_a != h_b
 
 

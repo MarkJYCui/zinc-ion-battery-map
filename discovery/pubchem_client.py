@@ -22,15 +22,32 @@ import re
 import tempfile
 import threading
 import time
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypeVar, Union
+from urllib.parse import quote as url_quote
+
 import requests
 from rdkit import Chem
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class _CacheMiss:
+    """Sentinel distinguishing an LRU cache miss from a cached ``None`` value."""
+
+
+_CACHE_MISS = _CacheMiss()
+
+from discovery.chem.registry import (
+    NON_SMALL_MOLECULE_BLOCKLIST as NON_SMALL_MOLECULE_BLOCKLIST,
+    is_non_small_molecule as is_non_small_molecule,
+)
+from discovery.http_client import MonotonicRateLimiter, request_with_retry
 
 logger = logging.getLogger("PubChemClient")
 
 # Read-only curated seed cache tracked in git (NEVER mutated at runtime).
 SEED_CACHE_FILE = Path(__file__).resolve().parent / "pubchem_cache.json"
-CACHE_FILE = SEED_CACHE_FILE  # Backward-compatible read-only alias
 
 _CACHE_LOCK = threading.RLock()
 _CACHE_LOADED = False
@@ -42,188 +59,7 @@ _NEGATIVE_CACHE_TTL_SECONDS = 300.0
 _RUNTIME_CACHE_OVERRIDE: Optional[Path] = None
 
 # Module-level thread-safe rate limiter (<= 4 req/s; PubChem enforces 5 req/s)
-_RATE_LIMIT_LOCK = threading.Lock()
-_LAST_REQUEST_MONOTONIC = 0.0
-
-# Explicit blocklist of nanomaterials, polydisperse polymers, complex mixtures,
-# aluminosilicate minerals, and elemental metals that do not correspond to a
-# single well-defined small-molecule SMILES structure.
-NON_SMALL_MOLECULE_BLOCKLIST = frozenset({
-    # 2D / carbon nanomaterials & minerals
-    "graphene",
-    "graphene oxide",
-    "go",
-    "reduced graphene oxide",
-    "rgo",
-    "carbon nanotube",
-    "carbon nanotubes",
-    "cnt",
-    "cnts",
-    "mwcnt",
-    "mwcnts",
-    "swcnt",
-    "swcnts",
-    "mxene",
-    "ti3c2",
-    "ti3c2tx",
-    "carbon dot",
-    "carbon dots",
-    "carbon quantum dot",
-    "carbon quantum dots",
-    "quantum dot",
-    "quantum dots",
-    "carbon black",
-    "activated carbon",
-    "biochar",
-    "fullerene",
-    "kaolinite",
-    "kaolin",
-    "montmorillonite",
-    "bentonite",
-    "zeolite",
-    "nanocellulose",
-    "cellulose nanocrystal",
-    "cellulose nanocrystals",
-    "cellulose nanofiber",
-    "cellulose nanofibers",
-    "chitin nanocrystal",
-    "mof",
-    "cof",
-    "zif-8",
-    # Polydisperse polymers, biopolymers & oligomeric surfactants
-    "lignin",
-    "lignosulfonate",
-    "calcium lignosulfonate",
-    "sodium lignosulfonate",
-    "polyvinyl alcohol",
-    "pva",
-    "polyvinylpyrrolidone",
-    "pvp",
-    "polyacrylamide",
-    "pam",
-    "polyethylene glycol",
-    "peg",
-    "polyethylene oxide",
-    "peo",
-    "polypropylene glycol",
-    "ppg",
-    "polyacrylic acid",
-    "paa",
-    "sodium polyacrylate",
-    "polydopamine",
-    "pda",
-    "polyaniline",
-    "pani",
-    "polypyrrole",
-    "ppy",
-    "pedot",
-    "pedot:pss",
-    "nafion",
-    "pvdf",
-    "ptfe",
-    "polystyrene",
-    "pss",
-    "polyethylenimine",
-    "pei",
-    "pluronic",
-    "pluronic f-127",
-    "pluronic f127",
-    "f-127",
-    "f127",
-    "poloxamer",
-    "triton x-100",
-    "triton x100",
-    "octylphenol ethoxylate",
-    "chitosan",
-    "alginate",
-    "sodium alginate",
-    "hyaluronic acid",
-    "carboxymethyl cellulose",
-    "cmc",
-    "hydroxyethyl cellulose",
-    "hec",
-    "hydroxypropyl methylcellulose",
-    "hpmc",
-    "starch",
-    "dextran",
-    "agar",
-    "agarose",
-    "gelatin",
-    "pectin",
-    "xanthan gum",
-    "guar gum",
-    "gum arabic",
-    "carrageenan",
-    # Bare elemental metals (soluble salts like manganese(ii) sulfate are allowed)
-    "manganese",
-    "zinc",
-    "copper",
-    "iron",
-    "cobalt",
-    "nickel",
-    "aluminum",
-    "aluminium",
-    "silver",
-    "gold",
-    "tin",
-    "bismuth",
-    "indium",
-})
-
-_NON_SMALL_MOLECULE_PATTERNS = re.compile(
-    r"\b(?:"
-    r"graphene(?:\s+oxide)?|reduced\s+graphene\s+oxide|"
-    r"carbon\s+nanotubes?|mxene|ti3c2(?:tx)?|"
-    r"nanoparticles?|nanosheets?|nanowires?|nanofibers?|nanorods?|nanocrystals?|"
-    r"quantum\s+dots?|carbon\s+dots?|nanocellulose|"
-    r"lignin|lignosulfonate|"
-    r"poly\s*\([^)]+\)|"
-    r"polyvinyl\w*|polyacrylamide|polyethylene\s+(?:glycol|oxide)|"
-    r"polypropylene\s+glycol|polyacrylic\s+acid|sodium\s+polyacrylate|"
-    r"polydopamine|polyaniline|polypyrrole|polystyrene|polyethylenimine|"
-    r"peg[-\s]?\d+|peo[-\s]?\d+|pvp[-\s]?k?\d+|pva[-\s]?\d+|"
-    r"pluronic\b|poloxamer\b|triton\s+x[-\s]?\d+|octylphenol\s+ethoxylate|"
-    r"chitosan|alginate|hyaluronic\s+acid|carboxymethyl\s*cellulose|"
-    r"kaolinite|montmorillonite|bentonite|zeolite"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def _normalize_blocklist_key(name: str) -> str:
-    """Normalize a name for blocklist matching."""
-    return re.sub(r"\s+", " ", name.strip().lower())
-
-
-def is_non_small_molecule(name: str) -> bool:
-    """
-    Return True when ``name`` denotes a nanomaterial, polydisperse polymer,
-    aluminosilicate mineral, complex surfactant mixture, or bare elemental metal
-    that must NOT be coerced into a single small-molecule SMILES.
-    """
-    if not name or not isinstance(name, str):
-        return False
-    norm = _normalize_blocklist_key(name)
-    if not norm:
-        return False
-
-    # Direct match on full string
-    if norm in NON_SMALL_MOLECULE_BLOCKLIST:
-        return True
-
-    # Strip trailing parenthetical abbreviation and inspect both base and inner token
-    m_paren = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", norm)
-    if m_paren:
-        base = m_paren.group(1).strip()
-        inner = m_paren.group(2).strip()
-        if base in NON_SMALL_MOLECULE_BLOCKLIST or inner in NON_SMALL_MOLECULE_BLOCKLIST:
-            return True
-
-    # Pattern match on nanomaterials, polymers, and oligomeric mixtures
-    if _NON_SMALL_MOLECULE_PATTERNS.search(norm):
-        return True
-
-    return False
+_PUBCHEM_RATE_LIMITER = MonotonicRateLimiter()
 
 
 def _get_runtime_cache_path() -> Path:
@@ -261,7 +97,7 @@ def _load_json_dict(path: Path) -> Dict[str, str]:
                 for k, v in data.items()
                 if isinstance(k, str) and isinstance(v, str) and v.strip()
             }
-    except Exception as e:
+    except (OSError, ValueError, TypeError) as e:
         logger.debug(f"Could not read PubChem cache '{path}': {e}")
     return {}
 
@@ -300,7 +136,7 @@ def _atomic_write_json(path: Path, payload: Dict[str, str]) -> None:
             except OSError:
                 pass
         os.replace(tmp_name, path)
-    except Exception as e:
+    except (OSError, TypeError, ValueError) as e:
         logger.debug(f"Atomic runtime cache write failed for '{path}': {e}")
         if tmp_name and os.path.exists(tmp_name):
             try:
@@ -357,8 +193,9 @@ def is_valid_smiles(text: str) -> bool:
         return False
     try:
         mol = Chem.MolFromSmiles(cleaned, sanitize=True)
-        return mol is not None and mol.GetNumAtoms() > 0
-    except Exception:
+        return mol is not None and int(mol.GetNumAtoms()) > 0
+    except (ValueError, TypeError, RuntimeError) as exc:
+        logger.debug("RDKit SMILES validation failed for '%s': %s", cleaned, exc)
         return False
 
 
@@ -374,10 +211,11 @@ def canonicalize_smiles(smiles: str) -> Optional[str]:
         return None
     try:
         mol = Chem.MolFromSmiles(cleaned, sanitize=True)
-        if mol is None or mol.GetNumAtoms() == 0:
+        if mol is None or int(mol.GetNumAtoms()) == 0:
             return None
-        return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-    except Exception:
+        return str(Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+    except (ValueError, TypeError, RuntimeError) as exc:
+        logger.debug("RDKit SMILES canonicalization failed for '%s': %s", cleaned, exc)
         return None
 
 
@@ -444,27 +282,18 @@ class PubChemClient:
         if self._owns_session and self.session is not None:
             try:
                 self.session.close()
-            except Exception:
-                pass
+            except (OSError, requests.RequestException) as exc:
+                logger.debug("Failed to close PubChemClient session cleanly: %s", exc)
 
     def __enter__(self) -> "PubChemClient":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
     def _throttle(self) -> None:
         """Enforce <= 4 req/s across live requests to respect PubChem's 5 req/s ceiling."""
-        global _LAST_REQUEST_MONOTONIC
-        if self.min_request_interval <= 0.0:
-            return
-        with _RATE_LIMIT_LOCK:
-            now = time.monotonic()
-            elapsed = now - _LAST_REQUEST_MONOTONIC
-            if _LAST_REQUEST_MONOTONIC > 0.0 and elapsed < self.min_request_interval:
-                sleep_for = self.min_request_interval - elapsed
-                time.sleep(sleep_for)
-            _LAST_REQUEST_MONOTONIC = time.monotonic()
+        _PUBCHEM_RATE_LIMITER.wait(self.min_request_interval)
 
     def _request_with_retry(
         self,
@@ -473,57 +302,37 @@ class PubChemClient:
         data: Optional[Dict[str, Any]] = None,
     ) -> Optional[requests.Response]:
         """Execute a throttled PubChem HTTP request with 429/503 exponential backoff."""
-        for attempt in range(self.max_retries):
-            self._throttle()
-            if method == "POST":
-                resp = self.session.post(
-                    url, data=data, headers=self._headers, timeout=self.timeout
-                )
-            else:
-                resp = self.session.get(
-                    url, headers=self._headers, timeout=self.timeout
-                )
-
-            if resp.status_code in (429, 503):
-                if attempt + 1 < self.max_retries:
-                    retry_after_raw = (
-                        resp.headers.get("Retry-After")
-                        if hasattr(resp, "headers") and resp.headers
-                        else None
-                    )
-                    delay = self.backoff_base * (2 ** attempt)
-                    if retry_after_raw is not None:
-                        try:
-                            parsed_ra = float(retry_after_raw)
-                            if math.isfinite(parsed_ra) and parsed_ra >= 0:
-                                delay = min(max(delay, parsed_ra), 10.0)
-                        except (TypeError, ValueError):
-                            pass
-                    logger.debug(
-                        f"PubChem HTTP {resp.status_code} (attempt {attempt + 1}/{self.max_retries}); "
-                        f"backing off {delay:.2f}s"
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                return resp
-
-            return resp
-        return None
+        return request_with_retry(
+            self.session,
+            method,
+            url,
+            data=data,
+            headers=self._headers,
+            timeout=self.timeout,
+            max_retries=max(0, self.max_retries - 1),
+            backoff_base=self.backoff_base,
+            retryable_statuses=(429, 503),
+            retry_on_429=True,
+            retry_on_exception=False,
+            max_retry_after=10.0,
+            floor_retry_after_to_backoff=True,
+            throttle_fn=self._throttle,
+            close_on_retry=True,
+        )
 
     @staticmethod
     def _use_post_for_smiles(canon_smi: str) -> bool:
         """Use PubChem POST form body when SMILES contains path-breaking slashes or is long."""
         return ("/" in canon_smi) or ("\\" in canon_smi) or (len(canon_smi) > 200)
 
-    def _lru_get(self, cache: OrderedDict, key: Any) -> Tuple[bool, Any]:
+    def _lru_get(self, cache: "OrderedDict[_K, _V]", key: _K) -> Union[_V, _CacheMiss]:
         with self._instance_lock:
             if key in cache:
                 cache.move_to_end(key)
-                return True, cache[key]
-            return False, None
+                return cache[key]
+            return _CACHE_MISS
 
-    def _lru_set(self, cache: OrderedDict, key: Any, value: Any) -> None:
+    def _lru_set(self, cache: "OrderedDict[_K, _V]", key: _K, value: _V) -> None:
         with self._instance_lock:
             cache[key] = value
             cache.move_to_end(key)
@@ -560,7 +369,7 @@ class PubChemClient:
         if _is_negative_cached(clean_name):
             return None
 
-        encoded_name = requests.utils.quote(clean_name, safe="")
+        encoded_name = url_quote(clean_name, safe="")
         url = (
             f"{self.PUG_BASE_URL}/compound/name/{encoded_name}"
             f"/property/IsomericSMILES,CanonicalSMILES,SMILES,MolecularWeight,IUPACName/JSON"
@@ -600,8 +409,8 @@ class PubChemClient:
         if not canon_smi:
             return None
 
-        hit, cached_val = self._lru_get(self._smiles_to_name_cache, canon_smi)
-        if hit:
+        cached_val = self._lru_get(self._smiles_to_name_cache, canon_smi)
+        if not isinstance(cached_val, _CacheMiss):
             return cached_val
 
         try:
@@ -609,7 +418,7 @@ class PubChemClient:
                 url = f"{self.PUG_BASE_URL}/compound/smiles/synonyms/JSON"
                 resp = self._request_with_retry("POST", url, data={"smiles": canon_smi})
             else:
-                encoded_smi = requests.utils.quote(canon_smi, safe="")
+                encoded_smi = url_quote(canon_smi, safe="")
                 url = f"{self.PUG_BASE_URL}/compound/smiles/{encoded_smi}/synonyms/JSON"
                 resp = self._request_with_retry("GET", url)
 
@@ -618,14 +427,15 @@ class PubChemClient:
                 info = data.get("InformationList", {}).get("Information", [])
                 if info and "Synonym" in info[0] and info[0]["Synonym"]:
                     synonyms = info[0]["Synonym"]
-                    chosen = synonyms[0]
+                    chosen = str(synonyms[0])
                     for syn in synonyms:
+                        syn_str = str(syn)
                         if (
-                            not re.match(r"^\d{2,7}-\d{2}-\d$", syn)
-                            and not syn.startswith("NSC")
-                            and not syn.startswith("CHEMBL")
+                            not re.match(r"^\d{2,7}-\d{2}-\d$", syn_str)
+                            and not syn_str.startswith("NSC")
+                            and not syn_str.startswith("CHEMBL")
                         ):
-                            chosen = syn
+                            chosen = syn_str
                             break
                     self._lru_set(self._smiles_to_name_cache, canon_smi, chosen)
                     return chosen
@@ -652,8 +462,8 @@ class PubChemClient:
             return []
 
         cache_key = (canon_smi, int(threshold), int(max_records))
-        hit, cached_list = self._lru_get(self._similarity_cache, cache_key)
-        if hit:
+        cached_list = self._lru_get(self._similarity_cache, cache_key)
+        if not isinstance(cached_list, _CacheMiss):
             return [dict(item) for item in cached_list]
 
         candidates: List[Dict[str, Any]] = []
@@ -666,7 +476,7 @@ class PubChemClient:
                 )
                 resp = self._request_with_retry("POST", url, data={"smiles": canon_smi})
             else:
-                encoded_smi = requests.utils.quote(canon_smi, safe="")
+                encoded_smi = url_quote(canon_smi, safe="")
                 url = (
                     f"{self.PUG_BASE_URL}/compound/fastsimilarity_2d/smiles/{encoded_smi}"
                     f"/property/Title,IsomericSMILES,CanonicalSMILES,SMILES,MolecularWeight,IUPACName/JSON"

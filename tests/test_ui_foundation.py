@@ -7,7 +7,6 @@ Native Lazy Tabs, and Unified Demo/Custom Sidebar.
 
 from __future__ import annotations
 
-import ast
 import logging
 import string
 import tomllib
@@ -79,10 +78,19 @@ def test_styles_pruned_and_primary_button_protected():
     ):
         assert dead_key not in CUSTOM_CSS, f"Dead CSS selector '{dead_key}' still in CUSTOM_CSS"
 
-    # Primary buttons must be excluded from Light Mode #000000 overrides and preserve white text
+    # Inject CSS via st.html() rather than legacy st.markdown(..., unsafe_allow_html=True)
+    assert "st.html(CUSTOM_CSS)" in styles_src
+    assert "unsafe_allow_html" not in styles_src
+
+    # Dead [data-theme] overrides, unused classes, and zero-height iframe rule must be pruned
+    assert "[data-theme=" not in CUSTOM_CSS
+    for dead_rule in (".badge-red", ".github-icon-svg", ".sidebar-link-card", 'iframe[height="0"]'):
+        assert dead_rule not in CUSTOM_CSS, f"Dead CSS rule '{dead_rule}' still in CUSTOM_CSS"
+
+    # Primary buttons must preserve crisp white label text across Light & Dark themes
     assert 'button[kind="primary"]' in CUSTOM_CSS
-    assert 'stBaseButton-primary' in CUSTOM_CSS
-    assert '[data-theme="light"] button[kind="primary"]' in CUSTOM_CSS
+    assert "stBaseButton-primary" in CUSTOM_CSS
+    assert "color: #ffffff !important" in CUSTOM_CSS
 
 
 # ---------------------------------------------------------------------------
@@ -91,21 +99,22 @@ def test_styles_pruned_and_primary_button_protected():
 
 @pytest.mark.unit
 def test_localization_100_percent_trilingual_parity_and_copy_fixes(caplog):
+    import json
     import localization
 
-    src = (ROOT_DIR / "localization.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "TRANSLATIONS":
-                    for lang_k, lang_v in zip(node.value.keys, node.value.values):
-                        seen = set()
-                        for k_node in lang_v.keys:
-                            assert k_node.value not in seen, (
-                                f"Duplicate key '{k_node.value}' in TRANSLATIONS['{lang_k.value}']"
-                            )
-                            seen.add(k_node.value)
+    locales_dir = ROOT_DIR / "locales"
+    for lang in ("en", "fr", "zh"):
+        locale_file = locales_dir / f"{lang}.json"
+        assert locale_file.exists(), f"Missing locale catalog: {locale_file}"
+
+        def _reject_duplicate_keys(pairs, _lang=lang):
+            seen: dict[str, str] = {}
+            for k, v in pairs:
+                assert k not in seen, f"Duplicate key '{k}' in locales/{_lang}.json"
+                seen[k] = v
+            return seen
+
+        json.loads(locale_file.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
 
     T = localization.TRANSLATIONS
     assert set(T.keys()) == {"en", "fr", "zh"}
@@ -302,10 +311,14 @@ if t_b.open:
 
 @pytest.mark.unit
 def test_app_core_no_importlib_reload_and_inmemory_html_cache():
+    from ui.state.caches import _hash_analysis_report
+
     app_src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    assert "importlib.reload" not in app_src
-    assert 'plot_engine = ElectrochemicalPlotEngine(output_dir="./reports")' not in app_src
-    assert "plot_engine.render_html(report)" in app_src
+    caches_src = (ROOT_DIR / "ui" / "state" / "caches.py").read_text(encoding="utf-8")
+    for src in (app_src, caches_src):
+        assert "importlib.reload" not in src
+        assert 'plot_engine = ElectrochemicalPlotEngine(output_dir="./reports")' not in src
+    assert "plot_engine.render_html(report)" in caches_src
 
     # Verify render_html writes ZERO files to ./reports/
     reports_dir = ROOT_DIR / "reports"
@@ -349,21 +362,8 @@ def test_app_core_no_importlib_reload_and_inmemory_html_cache():
     assert post_existing == pre_existing, "In-memory render_html must not leak files to ./reports/"
 
     # Verify _hash_analysis_report distinguishes EIS metadata & sub-model differences
-    import json
-
-    def _extract_hasher():
-        ns = {"json": json}
-        tree = ast.parse(app_src)
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name == "_hash_analysis_report":
-                fn_src = ast.get_source_segment(app_src, node)
-                exec(compile(fn_src, "app.py", "exec"), ns)
-                return ns["_hash_analysis_report"]
-        raise AssertionError("_hash_analysis_report not found in app.py")
-
-    hash_rep = _extract_hasher()
-    h1 = hash_rep(rep1)
-    h2 = hash_rep(rep2)
+    h1 = _hash_analysis_report(rep1)
+    h2 = _hash_analysis_report(rep2)
     assert isinstance(hash(h1), int) and isinstance(hash(h2), int)
     assert h1 != h2, "_hash_analysis_report must distinguish EIS metadata/model changes"
 

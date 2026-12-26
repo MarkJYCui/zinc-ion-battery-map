@@ -16,6 +16,8 @@ from core.formulation_utils import (
 from core.exceptions import OversaturatedFormulationWarning
 from models import FormulationConstraints
 
+pytestmark = pytest.mark.unit
+
 
 def test_calculate_diluent_volume_normal():
     components = [Component(volume=50.0), Component(volume=100.0)]

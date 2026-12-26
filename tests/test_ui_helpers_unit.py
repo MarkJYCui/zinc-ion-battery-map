@@ -159,7 +159,6 @@ def test_batch_pdf_trilingual_localization_parity():
         "btn_process_batch_pdfs",
         "btn_load_sample_pdf",
         "btn_load_sample_pdf_help",
-        "batch_pdf_processing_title",
         "batch_pdf_progress_text",
         "batch_pdf_success_notice",
         "batch_summary_title",
@@ -182,14 +181,12 @@ def test_batch_pdf_trilingual_localization_parity():
         "suggested_analogue_card_label",
         "engine_status_gemini_active",
         "engine_status_offline_heuristic",
-        "engine_status_gemini_tip",
         "gemini_api_key_label",
         "gemini_api_key_help",
         "btn_save_key",
         "btn_clear_uploaded_pdfs",
         "btn_clear_uploaded_pdfs_help",
         "batch_pdf_cleared_notice",
-        "no_additive_found_online",
         "no_pdf_uploaded_tip",
         "no_pdf_uploaded_tip_custom",
     ]
@@ -531,9 +528,10 @@ def test_theme_config_styles_and_logo_no_forbidden_dark_blue():
     cfg = tomllib.loads((ROOT_DIR / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
     assert "light" in cfg["theme"] and "dark" in cfg["theme"]
 
-    # High-contrast Light & Dark text tokens and selectbox wrapping rules
-    assert '[data-theme="light"]' in CUSTOM_CSS
-    assert '[data-theme="dark"]' in CUSTOM_CSS
+    # Theme-adaptive contrast inheritance (zero dead [data-theme] overrides) and selectbox wrapping rules
+    assert "[data-theme=" not in CUSTOM_CSS
+    assert "color: inherit !important" in CUSTOM_CSS
+    assert "prefers-color-scheme: dark" in CUSTOM_CSS
     assert 'div[data-baseweb="select"]' in CUSTOM_CSS
     assert "word-break: break-word" in CUSTOM_CSS
 
@@ -564,6 +562,10 @@ def test_github_workflows_and_release_packaging():
     assert ci_wf.exists(), ".github/workflows/ci.yml must exist"
     ci_text = ci_wf.read_text(encoding="utf-8")
     assert 'pytest -q -m "not network"' in ci_text
+    assert "ruff check" in ci_text
+    assert "mypy" in ci_text
+    assert "pypdf" in ci_text and "requests" in ci_text
+    assert '"refactor/**"' in ci_text and '"fix/**"' in ci_text
 
     prep_path = ROOT_DIR / "prepare_release.py"
     if prep_path.exists():
@@ -572,13 +574,14 @@ def test_github_workflows_and_release_packaging():
 
 def test_repo_wide_zero_streamlit_deprecations_and_accessibility_guards():
     """Confirm zero Streamlit 1.68 deprecated calls (`use_container_width`, `components.v1`) and full `alt=` coverage."""
-    targets = [ROOT_DIR / "app.py", *sorted((ROOT_DIR / "ui").glob("*.py"))]
+    targets = [ROOT_DIR / "app.py", *sorted((ROOT_DIR / "ui").rglob("*.py"))]
     for path in targets:
+        rel_path = path.relative_to(ROOT_DIR)
         src = path.read_text(encoding="utf-8")
-        assert "use_container_width" not in src, f"Deprecated use_container_width found in {path.name}"
-        assert "use_column_width" not in src, f"Deprecated use_column_width found in {path.name}"
-        assert "st.components.v1.html" not in src, f"Deprecated st.components.v1.html found in {path.name}"
-        assert "st.components.v1.iframe" not in src, f"Deprecated st.components.v1.iframe found in {path.name}"
+        assert "use_container_width" not in src, f"Deprecated use_container_width found in {rel_path}"
+        assert "use_column_width" not in src, f"Deprecated use_column_width found in {rel_path}"
+        assert "st.components.v1.html" not in src, f"Deprecated st.components.v1.html found in {rel_path}"
+        assert "st.components.v1.iframe" not in src, f"Deprecated st.components.v1.iframe found in {rel_path}"
 
         tree = ast.parse(src)
         for node in ast.walk(tree):
@@ -586,7 +589,7 @@ def test_repo_wide_zero_streamlit_deprecations_and_accessibility_guards():
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "st":
                     kw = {k.arg for k in node.keywords if k.arg}
                     if node.func.attr in ("plotly_chart", "dataframe", "data_editor", "image", "iframe", "table", "pyplot"):
-                        assert "alt" in kw, f"Missing alt= on st.{node.func.attr} at {path.name}:{node.lineno}"
+                        assert "alt" in kw, f"Missing alt= on st.{node.func.attr} at {rel_path}:{node.lineno}"
                     if node.func.attr in (
                         "text_input",
                         "number_input",
@@ -601,5 +604,51 @@ def test_repo_wide_zero_streamlit_deprecations_and_accessibility_guards():
                     ):
                         if node.args and isinstance(node.args[0], ast.Constant):
                             assert node.args[0].value != "", (
-                                f"Empty accessible label on st.{node.func.attr} at {path.name}:{node.lineno}"
+                                f"Empty accessible label on st.{node.func.attr} at {rel_path}:{node.lineno}"
                             )
+
+
+def test_conftest_run_analysis_positional_isolation_preserves_active_mass_mg(tmp_path: Path):
+    """Regression test (CQ3-06 / CQ4-07): positional `run_analysis(path, technique, area, active_mass_mg)`
+    must preserve `active_mass_mg` while redirecting workspace `./reports/` output into `tmp_path`."""
+    import analysis.analyzer_cli as analyzer_cli
+    from discovery.pubchem_client import _get_runtime_cache_path
+
+    # Global autouse fixture must isolate PubChem runtime cache inside tmp_path
+    cache_path = _get_runtime_cache_path().resolve()
+    assert tmp_path.resolve() in cache_path.parents
+
+    # Build minimal synthetic 1-cycle full-cell CSV
+    csv_path = tmp_path / "synthetic_full_cell.csv"
+    rows = ["Time (s),Voltage (V),Current (mA),Cycle"]
+    for idx in range(10):
+        rows.append(f"{idx * 100.0},1.50,1.0,1")
+    for idx in range(10):
+        rows.append(f"{(10 + idx) * 100.0},1.30,-1.0,1")
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    workspace_reports = (ROOT_DIR / "reports").resolve()
+
+    # 1. 4-positional-arg call: args[3] is active_mass_mg=2.5 (previously corrupted to output_dir!)
+    report = analyzer_cli.run_analysis(csv_path, "galvanostatic_full_cell", 1.13, 2.5)
+    assert report.geometry.area_cm2 == pytest.approx(1.13)
+    assert report.geometry.active_mass_mg == pytest.approx(2.5)
+    assert report.full_cell is not None
+    assert report.full_cell.capacity_unit == "mAh/g"
+    assert report.visualization_html_path is not None
+    html_out = Path(report.visualization_html_path).resolve()
+    assert html_out.exists()
+    assert tmp_path.resolve() in html_out.parents
+    assert workspace_reports not in html_out.parents
+
+    # 2. 8-positional-arg call: args[7] is output_dir targeting workspace ./reports/nested_guard
+    nested_workspace = workspace_reports / "nested_guard_ref01"
+    report_pos_out = analyzer_cli.run_analysis(
+        csv_path, "galvanostatic_full_cell", 1.13, 2.5, None, None, None, nested_workspace
+    )
+    assert report_pos_out.geometry.active_mass_mg == pytest.approx(2.5)
+    assert report_pos_out.visualization_html_path is not None
+    html_pos_out = Path(report_pos_out.visualization_html_path).resolve()
+    assert html_pos_out.exists()
+    assert (tmp_path / "isolated_reports" / "nested_guard_ref01").resolve() in html_pos_out.parents
+    assert not nested_workspace.exists()

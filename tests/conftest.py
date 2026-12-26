@@ -8,6 +8,7 @@ Global pytest fixtures ensuring strict workspace & environment isolation across 
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -87,16 +88,33 @@ def isolate_workspace_outputs_and_dotenv(tmp_path: Path, monkeypatch: pytest.Mon
 
     # 4. Wrap analysis.analyzer_cli.run_analysis
     orig_run_analysis = analyzer_cli.run_analysis
+    run_analysis_sig = inspect.signature(orig_run_analysis)
 
     def _isolated_run_analysis(*args, **kwargs):
-        if "output_dir" in kwargs:
-            kwargs["output_dir"] = _redirect_if_workspace_output(kwargs["output_dir"], "reports")
-        elif len(args) >= 4:
-            args = list(args)
-            args[3] = _redirect_if_workspace_output(args[3], "reports")
-            args = tuple(args)
+        bound = run_analysis_sig.bind_partial(*args, **kwargs)
+        if "output_dir" in bound.arguments and bound.arguments["output_dir"] is not None:
+            bound.arguments["output_dir"] = _redirect_if_workspace_output(
+                bound.arguments["output_dir"], "reports"
+            )
         else:
-            kwargs["output_dir"] = isolated_reports
-        return orig_run_analysis(*args, **kwargs)
+            bound.arguments["output_dir"] = isolated_reports
+        for path_kw in ("output_json", "output_html"):
+            if path_kw in bound.arguments and bound.arguments[path_kw] is not None:
+                bound.arguments[path_kw] = _redirect_if_workspace_output(
+                    bound.arguments[path_kw], "reports"
+                )
+        return orig_run_analysis(*bound.args, **bound.kwargs)
 
     monkeypatch.setattr(analyzer_cli, "run_analysis", _isolated_run_analysis)
+
+
+@pytest.fixture(autouse=True)
+def isolate_pubchem_runtime_cache(tmp_path: Path):
+    """Ensure every test uses an isolated temp runtime PubChem cache and never touches git or host caches."""
+    from discovery.pubchem_client import reset_pubchem_cache
+
+    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
+    try:
+        yield
+    finally:
+        reset_pubchem_cache(None)

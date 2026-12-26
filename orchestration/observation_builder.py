@@ -1,0 +1,539 @@
+"""Canonical report-to-observation and cell-result-to-observation extraction for ZIB MAP.
+
+Single source of truth shared across:
+- `schemas/formulation.py` (`OptimizationObservation.from_cell_result`)
+- `app.py` (`_extract_tell_preview_from_report` / `_build_slim_observation_from_report`)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Dict, List, Optional
+
+from orchestration.scoring import (
+    _safe_finite_float,
+    extract_symmetric_failure_state,
+    resolve_full_cell_ee,
+)
+from schemas.campaign import FormulatedCellResult
+from schemas.electrochemistry import ElectrochemicalAnalysisReport
+from schemas.formulation import ObservationStatus, OptimizationObservation
+
+
+@dataclass(frozen=True)
+class ReportObservationFields:
+    """Canonical technique-aware metrics, viability, censoring, and QA warnings from a Phase 3 report."""
+
+    technique: str
+    suggested_profile: str
+    objectives: Dict[str, Optional[float]]
+    extra_metrics: Dict[str, Optional[float]]
+    status: ObservationStatus
+    failure_mode: str
+    is_viable: bool
+    is_censored: bool
+    censor_bound_hours: Optional[float]
+    overpotential_masked: bool
+    qa_warnings: List[str]
+
+
+def _finite_product(val: Optional[float], factor: float, ndigits: int = 4) -> Optional[float]:
+    if val is None:
+        return None
+    prod = val * factor
+    if not math.isfinite(prod):
+        return None
+    return round(prod, ndigits)
+
+
+def _extract_symmetric_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+    *,
+    min_viable_cycles: int,
+    censor_threshold_hours: Optional[float],
+) -> ReportObservationFields:
+    symm = report.symmetric_cell
+    assert symm is not None
+    state = extract_symmetric_failure_state(
+        symm,
+        report=report,
+        min_viable_cycles=min_viable_cycles,
+        censor_threshold_hours=censor_threshold_hours,
+    )
+    qa_warnings: List[str] = []
+    if state.is_instant_failure:
+        qa_warnings.append("Cycle-1 instant short: overpotential masked (None)")
+    elif state.short_detected and state.mean_overpotential_mv is None:
+        qa_warnings.append("Short detected with masked overpotential (None)")
+    elif state.is_passivated and state.mean_overpotential_mv is None:
+        qa_warnings.append("Passivation detected with missing overpotential (None)")
+
+    if state.active_lifespan_hours is None:
+        qa_warnings.append("Missing Active Lifespan (None)")
+    if state.mean_overpotential_mv is None and not state.overpotential_masked:
+        qa_warnings.append("Missing Mean Overpotential (None)")
+
+    objectives: Dict[str, Optional[float]] = {
+        "active_lifespan_hours": state.active_lifespan_hours,
+        "mean_overpotential_mv": state.mean_overpotential_mv,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "mean_hysteresis_mv": state.mean_hysteresis_mv,
+        "active_cycles": float(state.active_cycles),
+        "total_lifespan_hours": _safe_finite_float(symm.total_lifespan_hours),
+        "failure_time_hours": state.failure_time_hours,
+    }
+    if state.nominal_duration_hours is not None:
+        extra_metrics["nominal_duration_hours"] = state.nominal_duration_hours
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="Zn||Zn",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=state.status,
+        failure_mode=state.failure_mode,
+        is_viable=state.is_viable,
+        is_censored=state.is_censored,
+        censor_bound_hours=state.censor_bound_hours,
+        overpotential_masked=state.overpotential_masked,
+        qa_warnings=qa_warnings,
+    )
+
+
+def _extract_asymmetric_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+    *,
+    min_viable_cycles: int,
+) -> ReportObservationFields:
+    asym = report.asymmetric_cell
+    assert asym is not None
+    avg_ce = _safe_finite_float(asym.average_ce_percent)
+    nuc_op = _safe_finite_float(asym.mean_nucleation_overpotential_mv)
+    final_ce = _safe_finite_float(asym.final_ce_percent)
+    cum_cap = _safe_finite_float(asym.cumulative_capacity_mah_cm2)
+
+    neg_log_ce: Optional[float] = None
+    if avg_ce is not None:
+        ce_clamped = min(max(avg_ce, 0.0), 99.9999)
+        neg_log_ce = round(-math.log10(max(1e-6, 1.0 - ce_clamped / 100.0)), 4)
+
+    objectives: Dict[str, Optional[float]] = {
+        "average_ce_percent": avg_ce,
+        "mean_nucleation_overpotential_mv": nuc_op,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "neg_log10_ce_loss": neg_log_ce,
+        "final_ce_percent": final_ce,
+        "cumulative_capacity_mah_cm2": cum_cap,
+        "total_cycles": float(asym.total_cycles),
+    }
+
+    is_viable = True
+    status: ObservationStatus = "viable"
+    failure_mode = "none"
+    qa_warnings: List[str] = []
+
+    if asym.anomalous_ce_detected or (avg_ce is not None and avg_ce > 105.0):
+        is_viable = False
+        status = "failed"
+        failure_mode = "anomalous_ce"
+        qa_warnings.append("Anomalous CE (>105% or unit mismatch)")
+    elif asym.total_cycles < min_viable_cycles:
+        is_viable = False
+        status = "failed"
+        failure_mode = "insufficient_cycles"
+        qa_warnings.append(f"Insufficient cycles (<{min_viable_cycles})")
+    elif avg_ce is None and nuc_op is None:
+        is_viable = False
+        status = "failed"
+        failure_mode = "missing_metrics"
+
+    if avg_ce is None:
+        qa_warnings.append("Missing Average CE (None)")
+    if nuc_op is None:
+        qa_warnings.append("Nucleation overpotential undetected (None)")
+    for w in asym.warnings or []:
+        if w and str(w) not in qa_warnings:
+            qa_warnings.append(str(w))
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="Zn||Cu",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=qa_warnings,
+    )
+
+
+def _extract_full_cell_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+    *,
+    min_viable_cycles: int,
+) -> ReportObservationFields:
+    fc = report.full_cell
+    assert fc is not None
+    ret = _safe_finite_float(fc.capacity_retention_percent)
+    ee = resolve_full_cell_ee(fc)
+    avg_ce = _safe_finite_float(fc.average_coulombic_efficiency_percent)
+    init_cap = _safe_finite_float(fc.initial_discharge_capacity_mah_g)
+    final_cap = _safe_finite_float(fc.final_discharge_capacity_mah_g)
+
+    objectives: Dict[str, Optional[float]] = {
+        "capacity_retention_percent": ret,
+        "average_energy_efficiency_percent": ee,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "average_coulombic_efficiency_percent": avg_ce,
+        "initial_discharge_capacity_mah_g": init_cap,
+        "final_discharge_capacity_mah_g": final_cap,
+        "total_cycles": float(fc.total_cycles),
+    }
+
+    is_viable = True
+    status: ObservationStatus = "viable"
+    failure_mode = "none"
+    qa_warnings: List[str] = []
+
+    if fc.total_cycles < min_viable_cycles:
+        is_viable = False
+        status = "failed"
+        failure_mode = "insufficient_cycles"
+        qa_warnings.append(f"Insufficient cycles (<{min_viable_cycles})")
+    elif ret is None and ee is None:
+        is_viable = False
+        status = "failed"
+        failure_mode = "missing_metrics"
+
+    if fc.anomalous_ce_detected:
+        qa_warnings.append("Anomalous CE detected")
+    if ret is None:
+        qa_warnings.append("Missing Capacity Retention (None)")
+    if ee is None:
+        qa_warnings.append("Missing Energy Efficiency (None)")
+    if avg_ce is None:
+        qa_warnings.append("Missing Average CE (None)")
+    for w in fc.warnings or []:
+        if w and str(w) not in qa_warnings:
+            qa_warnings.append(str(w))
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="Full Cell",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=qa_warnings,
+    )
+
+
+def _extract_eis_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+) -> ReportObservationFields:
+    eis = report.eis
+    assert eis is not None
+    area_raw = _safe_finite_float(getattr(report.geometry, "area_cm2", None))
+    area = area_raw if (area_raw is not None and area_raw > 0.0) else 1.13097
+
+    rct = _safe_finite_float(eis.charge_transfer_resistance_rct_ohm)
+    rs = _safe_finite_float(eis.solution_resistance_rs_ohm)
+    f_apex = _safe_finite_float(eis.characteristic_frequency_hz)
+    asr_rct = _finite_product(rct, area)
+    asr_rs = _finite_product(rs, area)
+
+    objectives: Dict[str, Optional[float]] = {
+        "asr_rct_ohm_cm2": asr_rct,
+        "asr_rs_ohm_cm2": asr_rs,
+        "charge_transfer_resistance_rct_ohm": rct,
+        "solution_resistance_rs_ohm": rs,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "asr_rct_ohm_cm2": asr_rct,
+        "asr_rs_ohm_cm2": asr_rs,
+        "charge_transfer_resistance_rct_ohm": rct,
+        "solution_resistance_rs_ohm": rs,
+        "characteristic_frequency_hz": f_apex,
+    }
+
+    is_viable = True
+    status: ObservationStatus = "viable"
+    failure_mode = "none"
+    qa_warnings: List[str] = []
+
+    if rct is None:
+        qa_warnings.append("Missing R_ct (None)")
+    if rs is None:
+        qa_warnings.append("Missing R_s (None)")
+    if rct is None and rs is None:
+        is_viable = False
+        status = "failed"
+        failure_mode = "missing_metrics"
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="EIS",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=qa_warnings,
+    )
+
+
+def _extract_lsv_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+) -> ReportObservationFields:
+    lsv = report.lsv
+    assert lsv is not None
+    esw = _safe_finite_float(lsv.electrochemical_stability_window_v)
+    jcorr = _safe_finite_float(lsv.corrosion_current_jcorr_ma_cm2)
+    her = _safe_finite_float(lsv.her_onset_potential_v)
+    ecorr = _safe_finite_float(lsv.corrosion_potential_ecorr_v)
+    tafel_c = _safe_finite_float(lsv.tafel_slope_cathodic_mv_per_dec)
+    tafel_a = _safe_finite_float(lsv.tafel_slope_anodic_mv_per_dec)
+
+    objectives: Dict[str, Optional[float]] = {
+        "electrochemical_stability_window_v": esw,
+        "corrosion_current_jcorr_ma_cm2": jcorr,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "her_onset_potential_v": her,
+        "corrosion_potential_ecorr_v": ecorr,
+        "tafel_slope_cathodic_mv_per_dec": tafel_c,
+        "tafel_slope_anodic_mv_per_dec": tafel_a,
+    }
+
+    is_viable = True
+    status: ObservationStatus = "viable"
+    failure_mode = "none"
+    qa_warnings: List[str] = []
+
+    if esw is None:
+        qa_warnings.append("Missing ESW (None)")
+    if jcorr is None:
+        qa_warnings.append("Missing j_corr (None)")
+    if esw is None and jcorr is None and her is None:
+        is_viable = False
+        status = "failed"
+        failure_mode = "missing_metrics"
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="LSV",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=qa_warnings,
+    )
+
+
+def _extract_cv_fields(
+    report: ElectrochemicalAnalysisReport,
+    tech_str: str,
+) -> ReportObservationFields:
+    cv = report.cv
+    assert cv is not None
+    dep = _safe_finite_float(cv.peak_separation_delta_ep_mv)
+    nuc = _safe_finite_float(cv.nucleation_overpotential_mv)
+    ratio = _safe_finite_float(cv.current_ratio_ipa_ipc)
+    plating_onset = _safe_finite_float(cv.plating_onset_potential_v)
+
+    objectives: Dict[str, Optional[float]] = {
+        "nucleation_overpotential_mv": nuc,
+        "peak_separation_delta_ep_mv": dep,
+    }
+    extra_metrics: Dict[str, Optional[float]] = {
+        "peak_separation_delta_ep_mv": dep,
+        "nucleation_overpotential_mv": nuc,
+        "current_ratio_ipa_ipc": ratio,
+        "plating_onset_potential_v": plating_onset,
+    }
+
+    is_viable = True
+    status: ObservationStatus = "viable"
+    failure_mode = "none"
+    qa_warnings: List[str] = []
+
+    if dep is None and nuc is None:
+        qa_warnings.append("Missing CV peak metrics (None)")
+        is_viable = False
+        status = "failed"
+        failure_mode = "missing_metrics"
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="CV",
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=qa_warnings,
+    )
+
+
+def extract_report_observation_fields(
+    report: ElectrochemicalAnalysisReport,
+    *,
+    min_viable_cycles: int = 1,
+    censor_threshold_hours: Optional[float] = None,
+) -> ReportObservationFields:
+    """Extract canonical finite-sanitized metrics, viability, failure mode, censoring, and QA warnings."""
+    tech_str = report.technique.value if hasattr(report.technique, "value") else str(report.technique)
+
+    if report.symmetric_cell is not None:
+        return _extract_symmetric_fields(
+            report,
+            tech_str,
+            min_viable_cycles=min_viable_cycles,
+            censor_threshold_hours=censor_threshold_hours,
+        )
+    if report.asymmetric_cell is not None:
+        return _extract_asymmetric_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
+    if report.full_cell is not None:
+        return _extract_full_cell_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
+    if report.eis is not None:
+        return _extract_eis_fields(report, tech_str)
+    if report.lsv is not None:
+        return _extract_lsv_fields(report, tech_str)
+    if report.cv is not None:
+        return _extract_cv_fields(report, tech_str)
+
+    return ReportObservationFields(
+        technique=tech_str,
+        suggested_profile="Zn||Zn",
+        objectives={},
+        extra_metrics={},
+        status="failed",
+        failure_mode="unrecognized_technique",
+        is_viable=False,
+        is_censored=False,
+        censor_bound_hours=None,
+        overpotential_masked=False,
+        qa_warnings=["Unrecognized technique — recorded as auxiliary metadata"],
+    )
+
+
+def build_observation_from_cell_result(
+    cell: FormulatedCellResult,
+    *,
+    data_origin: Optional[str] = None,
+    source_filename: Optional[str] = None,
+    source_sha256: Optional[str] = None,
+    timestamp: Optional[str] = None,
+    min_viable_cycles: int = 1,
+    censor_threshold_hours: Optional[float] = None,
+) -> OptimizationObservation:
+    """Convert a heavy FormulatedCellResult into a slim, finite-sanitized OptimizationObservation."""
+    meta = cell.metadata or {}
+    origin = (
+        data_origin
+        or cell.data_origin
+        or str(meta.get("data_origin") or "wet_lab")
+    )
+    fname: Optional[str] = source_filename or (
+        str(meta["source_filename"]) if meta.get("source_filename") is not None else None
+    )
+    sha: Optional[str] = source_sha256 or (
+        str(meta["source_sha256"]) if meta.get("source_sha256") is not None else None
+    )
+    ts: Optional[str] = timestamp or (
+        str(meta["timestamp"]) if meta.get("timestamp") is not None else None
+    )
+
+    report = cell.analysis_report
+    if report is not None:
+        fname = fname or report.file_source
+        ts = ts or report.created_at
+        fields = extract_report_observation_fields(
+            report,
+            min_viable_cycles=min_viable_cycles,
+            censor_threshold_hours=censor_threshold_hours,
+        )
+        objectives = dict(fields.objectives)
+        extra_metrics = dict(fields.extra_metrics)
+        status = fields.status
+        is_viable = fields.is_viable
+        is_censored = fields.is_censored
+        censor_bound = fields.censor_bound_hours
+        failure_mode = fields.failure_mode
+        if failure_mode == "none" and report.symmetric_cell is None:
+            meta_fm = str(meta.get("failure_mode") or "none")
+            if meta_fm != "none":
+                failure_mode = meta_fm
+    else:
+        objectives = {}
+        extra_metrics = {}
+        failure_mode = str(meta.get("failure_mode") or "none")
+        is_censored = False
+        censor_bound = None
+        if cell.status == "pending_cycling":
+            status = "pending_cycling"
+            is_viable = False
+        elif cell.status in {"failed", "error"}:
+            status = "failed"
+            is_viable = False
+            if failure_mode == "none":
+                failure_mode = "failed"
+        else:
+            status = "viable"
+            is_viable = True
+
+    perf_score = _safe_finite_float(cell.performance_score)
+
+    return OptimizationObservation(
+        sample_id=cell.sample_id,
+        vial_id=cell.vial_id,
+        iteration_round=cell.iteration_round,
+        additive_conc_mM=cell.additive_conc_mM,
+        salt_conc_M=cell.salt_conc_M,
+        temperature_C=cell.temperature_C,
+        objectives=objectives,
+        extra_metrics=extra_metrics,
+        performance_score=perf_score,
+        status=status,
+        failure_mode=failure_mode,
+        is_viable=is_viable,
+        is_censored=is_censored,
+        censor_bound_hours=censor_bound,
+        data_origin=origin,
+        source_filename=fname,
+        source_sha256=sha,
+        timestamp=ts,
+    )
+
+
+__all__ = [
+    "ReportObservationFields",
+    "build_observation_from_cell_result",
+    "extract_report_observation_fields",
+]

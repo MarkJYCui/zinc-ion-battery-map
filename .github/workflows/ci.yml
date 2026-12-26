@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "refactor/**", "fix/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -48,8 +48,20 @@ jobs:
 
       - name: Verify primary package imports
         run: |
-          .venv/bin/python -c "import scipy, sklearn, pydantic, rdkit, streamlit, plotly, pandas, numpy, openpyxl, psutil, dotenv; from google import genai; print('Primary imports OK')"
+          .venv/bin/python -c "import scipy, sklearn, pydantic, rdkit, streamlit, plotly, pandas, numpy, openpyxl, psutil, dotenv, pypdf, requests; from google import genai; print('Primary imports OK')"
+
+      - name: Run Ruff static analysis
+        run: |
+          .venv/bin/ruff check .
+
+      - name: Run Mypy gradual type checks
+        run: |
+          .venv/bin/mypy
 
       - name: Run offline pytest suite
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: |
-          .venv/bin/pytest -q -m "not network"
+          .venv/bin/pytest -q -m "not network" -n auto

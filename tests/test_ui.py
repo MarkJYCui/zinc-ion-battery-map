@@ -15,7 +15,6 @@ Design Principles (`A8-07`, `A7-09`, `A8-08`):
 
 from __future__ import annotations
 
-import copy
 import html as _html
 import struct
 import warnings
@@ -29,7 +28,6 @@ from streamlit.testing.v1 import AppTest
 from models import (
     CVAnalysis,
     CampaignResult,
-    CandidateMolecule,
     Concentration,
     DispensingSchedule,
     EISAnalysis,

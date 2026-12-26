@@ -8,7 +8,6 @@ Covers:
   case-sensitive M/m/mM/mm, nM, ppm, NaN/inf/negative/range rejection, strict_molar contract)
 """
 
-import math
 import pytest
 from rdkit import Chem
 
@@ -23,6 +22,8 @@ from discovery.formula_utils import (
     convert_concentration_to_mM,
     format_solubility_conc,
 )
+
+pytestmark = pytest.mark.unit
 
 
 def test_inorganic_and_organic_conventional_formulas():

@@ -13,11 +13,9 @@ Tests cover:
 - End-to-end Literature Discovery Engine pipeline
 """
 
-import io
 import json
 import pytest
 from unittest.mock import MagicMock, patch
-from pydantic import ValidationError
 
 from models import (
     Concentration,
@@ -49,13 +47,7 @@ from discovery.pubchem_client import (
 )
 from discovery.literature_engine import LiteratureDiscoveryEngine, clean_llm_json_output, parse_llm_response
 
-
-@pytest.fixture(autouse=True)
-def _isolate_pubchem_runtime_cache(tmp_path):
-    """Ensure every test uses an isolated temp runtime cache and never touches git pubchem_cache.json."""
-    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
-    yield
-    reset_pubchem_cache(None)
+pytestmark = pytest.mark.unit
 
 
 # ============================================================================
@@ -2007,7 +1999,6 @@ def test_pydantic_coercion_and_streamlined_pdf_extraction_prompt():
 def test_a4_01_pubchem_cache_clean_blocklist_and_default_pool():
     """Verify corrupted structures purged, nanomaterial/polymer blocklist works, and DEFAULT_POOL is deduplicated."""
     from pathlib import Path
-    from rdkit import Chem
     from discovery.pubchem_client import SEED_CACHE_FILE
 
     seed_data = json.loads(Path(SEED_CACHE_FILE).read_text(encoding="utf-8"))
@@ -2727,6 +2718,84 @@ def test_a3_06_and_a3_07_openalex_null_location_year_sort_mailto_epmc_params_and
         client.search_papers(query="ZnSO4", limit=1)
     # Exactly 2 calls total: 1 for title + 1 for abstract (NOT 4!)
     assert spy_clean.call_count == 2
+
+
+def test_cq4_04_search_client_context_manager_stream_close_and_oa_extra_page_errors(tmp_path):
+    """CQ4-04: SemanticScholarClient closes sessions & streamed PDF responses and propagates extra-page OA errors."""
+    # 1. Context manager closes owned session, but preserves externally provided session
+    with SemanticScholarClient(api_key=None, max_retries=0) as owned_client:
+        with patch.object(owned_client.session, "close", wraps=owned_client.session.close) as spy_close:
+            owned_client.close()
+            assert spy_close.call_count == 1
+
+    ext_sess = MagicMock()
+    with SemanticScholarClient(api_key=None, session=ext_sess, max_retries=0) as borrowed_client:
+        assert borrowed_client.session is ext_sess
+    ext_sess.close.assert_not_called()
+
+    # 2. download_open_access_pdf closes streamed response on both early rejection and success
+    out_file = tmp_path / "stream_close.pdf"
+    with SemanticScholarClient(api_key=None, max_retries=0) as client:
+        for headers, chunks, expected in (
+            ({"Content-Type": "text/html"}, [b"<html>paywall</html>"], False),
+            ({"Content-Type": "application/pdf"}, [b"BAD_MAGIC_BYTES"], False),
+            ({"Content-Type": "application/pdf"}, [b"%PDF-1.7\n%ok"], True),
+        ):
+            closed_flag = {"closed": False}
+
+            class _TrackedStreamResp:
+                status_code = 200
+                url = "https://publisher.org/paper.pdf"
+
+                def __init__(self, hdrs, data_chunks):
+                    self.headers = hdrs
+                    self._chunks = data_chunks
+
+                def raise_for_status(self):
+                    return None
+
+                def iter_content(self, chunk_size=8192):
+                    return iter(self._chunks)
+
+                def close(self):
+                    closed_flag["closed"] = True
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    self.close()
+
+            resp_obj = _TrackedStreamResp(headers, chunks)
+            paper = PaperMetadata(paper_id="p_stream", title="Stream Test", open_access_pdf_url="https://publisher.org/paper.pdf")
+            with patch.object(client.session, "get", return_value=resp_obj):
+                ok = client.download_open_access_pdf(paper, str(out_file), max_bytes=4096)
+            assert ok is expected
+            assert closed_flag["closed"] is True
+
+        # 3. Extra-page OpenAlex fetch failure propagates _last_oa_error into last_search_status & warning
+        def _fake_s2(*args, **kwargs):
+            return []
+
+        oa_calls = {"n": 0}
+
+        def _fake_oa(*args, **kwargs):
+            oa_calls["n"] += 1
+            if oa_calls["n"] == 1:
+                return [PaperMetadata(paper_id="W1", title="First Paper", doi="10.1000/first")]
+            client._last_oa_error = "HTTP 503"
+            return []
+
+        with patch.object(client, "_search_semantic_scholar", side_effect=_fake_s2), \
+             patch.object(client, "_search_openalex", side_effect=_fake_oa), \
+             patch.object(client, "_recover_short_abstracts_parallel"):
+            hits = client.search_papers(query="ZnSO4", limit=3, batch_size=3, pause_seconds=0.0)
+
+        assert len(hits) == 1
+        assert oa_calls["n"] >= 2
+        assert client.last_search_status["errors"].get("openalex") == "HTTP 503"
+        assert client.last_search_status["status"] == "partial"
+        assert client.last_search_warning and "HTTP 503" in client.last_search_warning
 
 
 

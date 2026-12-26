@@ -5,16 +5,20 @@ Module 2: Autonomous Design of Experiments (DoE) & Robotic Dispensing.
 Dynamically shifts additive anchor concentrations, establishes realistic exploration
 windows, and enforces aqueous solubility ceilings (Delaney ESOL) when transferring
 literature-reported additives to alternative electrolyte chemistries.
+Also provides the canonical Phase 1 -> Phase 2 formulation input & unit resolver.
 """
+
+from __future__ import annotations
 
 import logging
 import math
-import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from rdkit import Chem
 from rdkit.Chem import Descriptors
 
+from core.formulation_utils import validate_finite_float
+from discovery.chem.salt_parser import parse_salt_with_molarity
 from discovery.formula_utils import parse_and_convert_concentration
 from discovery.similarity import (
     calculate_delaney_esol,
@@ -35,353 +39,244 @@ _ESOL_MIN_LOGS = -10.0
 _ESOL_MAX_LOGS = 1.74
 
 CANONICAL_ELECTROLYTE_PROFILES: Dict[str, Dict[str, Any]] = {
-    'ZnSO4': {
-        'salt_name': 'ZnSO4',
-        'display_name': 'Zinc Sulfate (Standard Baseline)',
-        'default_molarity': 2.0,
-        'molarity_range': [1.0, 3.0],
-        'default_stock_molarity': 3.5,
-        'anion_type': 'sulfate',
-        'description': 'Conventional baseline chemistry; prone to basic zinc sulfate (BZS) byproduct passivation.',
+    "ZnSO4": {
+        "salt_name": "ZnSO4",
+        "display_name": "Zinc Sulfate (Standard Baseline)",
+        "default_molarity": 2.0,
+        "molarity_range": [1.0, 3.0],
+        "default_stock_molarity": 3.5,
+        "anion_type": "sulfate",
+        "description": "Conventional baseline chemistry; prone to basic zinc sulfate (BZS) byproduct passivation.",
     },
-    'Zn(OTf)2': {
-        'salt_name': 'Zn(OTf)2',
-        'display_name': 'Zinc Trifluoromethanesulfonate / Triflate',
-        'default_molarity': 1.0,
-        'molarity_range': [0.5, 2.5],
-        'default_stock_molarity': 3.0,
-        'anion_type': 'triflate',
-        'description': 'Fluorinated interphase chemistry; bulky OTf⁻ anions decompose to form ZnF₂-rich protective SEI.',
+    "Zn(OTf)2": {
+        "salt_name": "Zn(OTf)2",
+        "display_name": "Zinc Trifluoromethanesulfonate / Triflate",
+        "default_molarity": 1.0,
+        "molarity_range": [0.5, 2.5],
+        "default_stock_molarity": 3.0,
+        "anion_type": "triflate",
+        "description": "Fluorinated interphase chemistry; bulky OTf⁻ anions decompose to form ZnF₂-rich protective SEI.",
     },
-    'Zn(ClO4)2': {
-        'salt_name': 'Zn(ClO4)2',
-        'display_name': 'Zinc Perchlorate',
-        'default_molarity': 2.0,
-        'molarity_range': [1.0, 3.5],
-        'default_stock_molarity': 4.0,
-        'anion_type': 'perchlorate',
-        'description': 'Weakly coordinating anion enabling ultrafast Zn²⁺ desolvation kinetics and high rate capability.',
+    "Zn(ClO4)2": {
+        "salt_name": "Zn(ClO4)2",
+        "display_name": "Zinc Perchlorate",
+        "default_molarity": 2.0,
+        "molarity_range": [1.0, 3.5],
+        "default_stock_molarity": 4.0,
+        "anion_type": "perchlorate",
+        "description": "Weakly coordinating anion enabling ultrafast Zn²⁺ desolvation kinetics and high rate capability.",
     },
-    'Zn(TFSI)2': {
-        'salt_name': 'Zn(TFSI)2',
-        'display_name': 'Zinc Bis(trifluoromethanesulfonyl)imide (WiSE)',
-        'default_molarity': 4.0,
-        'molarity_range': [2.0, 7.5],
-        'default_stock_molarity': 8.0,
-        'anion_type': 'tfsi',
-        'description': 'Water-in-salt / high-concentration fluorinated electrolyte; wide electrochemical stability window.',
+    "Zn(TFSI)2": {
+        "salt_name": "Zn(TFSI)2",
+        "display_name": "Zinc Bis(trifluoromethanesulfonyl)imide (WiSE)",
+        "default_molarity": 4.0,
+        "molarity_range": [2.0, 7.5],
+        "default_stock_molarity": 8.0,
+        "anion_type": "tfsi",
+        "description": "Water-in-salt / high-concentration fluorinated electrolyte; wide electrochemical stability window.",
     },
-    'ZnCl2': {
-        'salt_name': 'ZnCl2',
-        'display_name': 'Zinc Chloride (Concentrated / Complexation)',
-        'default_molarity': 5.0,
-        'molarity_range': [2.0, 10.0],
-        'default_stock_molarity': 12.0,
-        'anion_type': 'chloride',
-        'description': 'High ionic strength, chlorozinc complexation ([ZnCl₄]²⁻); prone to EDL compaction and high viscosity.',
+    "ZnCl2": {
+        "salt_name": "ZnCl2",
+        "display_name": "Zinc Chloride (Concentrated / Complexation)",
+        "default_molarity": 5.0,
+        "molarity_range": [2.0, 10.0],
+        "default_stock_molarity": 12.0,
+        "anion_type": "chloride",
+        "description": "High ionic strength, chlorozinc complexation ([ZnCl₄]²⁻); prone to EDL compaction and high viscosity.",
     },
-    'Zn(CH3COO)2': {
-        'salt_name': 'Zn(CH3COO)2',
-        'display_name': 'Zinc Acetate (Buffer)',
-        'default_molarity': 1.0,
-        'molarity_range': [0.5, 1.8],
-        'default_stock_molarity': 2.0,
-        'anion_type': 'acetate',
-        'description': 'Mild pH-buffered electrolyte (~5-6); suppresses HER while maintaining stable complexation equilibrium (<= 1.8 M keeps room-temperature 2.0 M stock feasible).',
+    "Zn(CH3COO)2": {
+        "salt_name": "Zn(CH3COO)2",
+        "display_name": "Zinc Acetate (Buffer)",
+        "default_molarity": 1.0,
+        "molarity_range": [0.5, 1.8],
+        "default_stock_molarity": 2.0,
+        "anion_type": "acetate",
+        "description": "Mild pH-buffered electrolyte (~5-6); suppresses HER while maintaining stable complexation equilibrium (<= 1.8 M keeps room-temperature 2.0 M stock feasible).",
     },
 }
 
 DEMAND_RATIOS: Dict[str, float] = {
-    'ZnSO4': 1.0,
-    'Zn(OTf)2': 0.7,
-    'Zn(ClO4)2': 0.9,
-    'Zn(TFSI)2': 0.6,
-    'ZnCl2': 1.2,
-    'Zn(CH3COO)2': 0.9,
+    "ZnSO4": 1.0,
+    "Zn(OTf)2": 0.7,
+    "Zn(ClO4)2": 0.9,
+    "Zn(TFSI)2": 0.6,
+    "ZnCl2": 1.2,
+    "Zn(CH3COO)2": 0.9,
 }
 
 ELECTROLYTE_SCALING_RULES: Dict[str, Dict[str, Any]] = {
-    'polyol': {
-        'Zn(OTf)2': {
-            'factor': 0.7,
-            'rationale': (
-                'Synergistic OTf⁻ solvation participation: Bulky triflate anions reconstruct the inner Zn²⁺ '
-                'solvation sheath and promote in situ ZnF₂ interphase formation, reducing the required polyol additive dosage by ~30%.'
+    "polyol": {
+        "Zn(OTf)2": {
+            "factor": 0.7,
+            "rationale": (
+                "Synergistic OTf⁻ solvation participation: Bulky triflate anions reconstruct the inner Zn²⁺ "
+                "solvation sheath and promote in situ ZnF₂ interphase formation, reducing the required polyol additive dosage by ~30%."
             ),
         },
-        'Zn(TFSI)2': {
-            'trace_factor': 0.6,
-            'cosolvent_factor': 0.8,
-            'rationale_trace': (
-                'Water-in-salt (WiSE) Zn(TFSI)₂ regime: Free water activity is severely constrained (~1.8 H₂O:Zn²⁺), '
-                'drastically decreasing the quantity of bulk water molecules needing additive solvation coordination.'
+        "Zn(TFSI)2": {
+            "trace_factor": 0.6,
+            "cosolvent_factor": 0.8,
+            "rationale_trace": (
+                "Water-in-salt (WiSE) Zn(TFSI)₂ regime: Free water activity is severely constrained (~1.8 H₂O:Zn²⁺), "
+                "drastically decreasing the quantity of bulk water molecules needing additive solvation coordination."
             ),
-            'rationale_cosolvent': (
-                'Co-solvent WiSE regime: Formulates hybrid organic-aqueous solvate; moderate concentration '
-                'reduction to maintain broad electrochemical stability window.'
-            ),
-        },
-        'ZnCl2': {
-            'factor': 1.2,
-            'rationale': (
-                'Rich chlorozinc complex anions ([ZnCl₄]²⁻) increase solution viscosity; moderate polyol dosage '
-                'elevation promotes uniform fluidic transport and suppresses dendritic growth.'
+            "rationale_cosolvent": (
+                "Co-solvent WiSE regime: Formulates hybrid organic-aqueous solvate; moderate concentration "
+                "reduction to maintain broad electrochemical stability window."
             ),
         },
-        'Zn(ClO4)2': {
-            'factor': 0.9,
-            'rationale': (
-                'Weakly coordinating perchlorate anions induce ultra-fast desolvation kinetics; polyol regulates '
-                'water activity without impeding charge-transfer dynamics.'
+        "ZnCl2": {
+            "factor": 1.2,
+            "rationale": (
+                "Rich chlorozinc complex anions ([ZnCl₄]²⁻) increase solution viscosity; moderate polyol dosage "
+                "elevation promotes uniform fluidic transport and suppresses dendritic growth."
             ),
         },
-        'Zn(CH3COO)2': {
-            'factor': 0.9,
-            'rationale': (
-                'Acetate buffer stabilizes electrolyte pH (~5–6); polyol coordinates residual free water while '
-                'respecting buffer equilibrium.'
+        "Zn(ClO4)2": {
+            "factor": 0.9,
+            "rationale": (
+                "Weakly coordinating perchlorate anions induce ultra-fast desolvation kinetics; polyol regulates "
+                "water activity without impeding charge-transfer dynamics."
+            ),
+        },
+        "Zn(CH3COO)2": {
+            "factor": 0.9,
+            "rationale": (
+                "Acetate buffer stabilizes electrolyte pH (~5–6); polyol coordinates residual free water while "
+                "respecting buffer equilibrium."
             ),
         },
     },
-    'quaternary_ammonium': {
-        'ZnCl2': {
-            'factor': 1.75,
-            'rationale': (
-                'High ionic strength in concentrated ZnCl₂ (5.0 M) drastically compacts the electrical double '
-                'layer (EDL). A 1.75x multiplier is applied to maintain effective dynamic electrostatic shielding against dendrites.'
+    "quaternary_ammonium": {
+        "ZnCl2": {
+            "factor": 1.75,
+            "rationale": (
+                "High ionic strength in concentrated ZnCl₂ (5.0 M) drastically compacts the electrical double "
+                "layer (EDL). A 1.75x multiplier is applied to maintain effective dynamic electrostatic shielding against dendrites."
             ),
         },
-        'Zn(TFSI)2': {
-            'factor': 0.5,
-            'rationale': (
-                'Precipitation risk alert: Bulky organic quaternary ammonium cations readily form insoluble '
-                'hydrophobic [NR₄][TFSI] ion pairs with fluorinated TFSI⁻ anions; applying conservative 0.5x dosage '
-                'and requiring experimental solubility verification (Delaney ESOL does not model ionic salts).'
+        "Zn(TFSI)2": {
+            "factor": 0.5,
+            "rationale": (
+                "Precipitation risk alert: Bulky organic quaternary ammonium cations readily form insoluble "
+                "hydrophobic [NR₄][TFSI] ion pairs with fluorinated TFSI⁻ anions; applying conservative 0.5x dosage "
+                "and requiring experimental solubility verification (Delaney ESOL does not model ionic salts)."
             ),
         },
-        'Zn(OTf)2': {
-            'factor': 0.85,
-            'rationale': (
-                'Synergistic electrostatic shielding and OTf⁻ decomposition to form a robust organic-fluoride hybrid protective layer.'
+        "Zn(OTf)2": {
+            "factor": 0.85,
+            "rationale": (
+                "Synergistic electrostatic shielding and OTf⁻ decomposition to form a robust organic-fluoride hybrid protective layer."
             ),
         },
-        'Zn(ClO4)2': {
-            'factor': 1.0,
-            'rationale': 'Dynamic electrostatic shielding balances non-coordinating perchlorate rapid tip growth.',
+        "Zn(ClO4)2": {
+            "factor": 1.0,
+            "rationale": "Dynamic electrostatic shielding balances non-coordinating perchlorate rapid tip growth.",
         },
-        'Zn(CH3COO)2': {
-            'factor': 1.0,
-            'rationale': 'Electrostatic shielding functions stably within acetate buffer matrix.',
+        "Zn(CH3COO)2": {
+            "factor": 1.0,
+            "rationale": "Electrostatic shielding functions stably within acetate buffer matrix.",
         },
     },
-    'thiocarbonyl': {
-        'ZnCl2': {
-            'factor': 1.5,
-            'rationale': (
-                'Competitive adsorption compensation: High nucleophilic Cl⁻ anion concentration competitively '
-                'adsorbs on Zn (002) facets. A 1.5x additive multiplier is required to maintain preferential thiocarbonyl surface anchoring.'
+    "thiocarbonyl": {
+        "ZnCl2": {
+            "factor": 1.5,
+            "rationale": (
+                "Competitive adsorption compensation: High nucleophilic Cl⁻ anion concentration competitively "
+                "adsorbs on Zn (002) facets. A 1.5x additive multiplier is required to maintain preferential thiocarbonyl surface anchoring."
             ),
         },
-        'Zn(OTf)2': {
-            'factor': 0.8,
-            'rationale': (
-                'Dual interfacial protection: Thiocarbonyl sulfur adsorption directs planar (002) plating while '
-                'OTf⁻ reduction generates a thin fluorinated interphase.'
+        "Zn(OTf)2": {
+            "factor": 0.8,
+            "rationale": (
+                "Dual interfacial protection: Thiocarbonyl sulfur adsorption directs planar (002) plating while "
+                "OTf⁻ reduction generates a thin fluorinated interphase."
             ),
         },
-        'Zn(TFSI)2': {
-            'factor': 0.7,
-            'rationale': 'Interfacial leveling in fluorinated WiSE; lower free water allows reduced dosage.',
+        "Zn(TFSI)2": {
+            "factor": 0.7,
+            "rationale": "Interfacial leveling in fluorinated WiSE; lower free water allows reduced dosage.",
         },
-        'Zn(ClO4)2': {
-            'factor': 1.0,
-            'rationale': 'Thiocarbonyl moderates rapid deposition flux induced by non-coordinating ClO₄⁻ anions.',
+        "Zn(ClO4)2": {
+            "factor": 1.0,
+            "rationale": "Thiocarbonyl moderates rapid deposition flux induced by non-coordinating ClO₄⁻ anions.",
         },
-        'Zn(CH3COO)2': {
-            'factor': 1.0,
-            'rationale': 'Thiocarbonyl operates harmoniously with acetate buffer without altering surface coordination.',
+        "Zn(CH3COO)2": {
+            "factor": 1.0,
+            "rationale": "Thiocarbonyl operates harmoniously with acetate buffer without altering surface coordination.",
         },
     },
-    'amide_urea': {
-        'ZnCl2': {
-            'factor': 1.2,
-            'rationale': (
-                'Intercalates into chlorozinc speciation network; forms deep eutectic solvates that reduce viscosity '
-                'and eliminate dendrite initiation.'
+    "amide_urea": {
+        "ZnCl2": {
+            "factor": 1.2,
+            "rationale": (
+                "Intercalates into chlorozinc speciation network; forms deep eutectic solvates that reduce viscosity "
+                "and eliminate dendrite initiation."
             ),
         },
-        'Zn(TFSI)2': {
-            'factor': 0.75,
-            'rationale': (
-                'Deep eutectic coordination with TFSI⁻ further suppresses free water activity, widening the cathodic '
-                'electrochemical stability window.'
+        "Zn(TFSI)2": {
+            "factor": 0.75,
+            "rationale": (
+                "Deep eutectic coordination with TFSI⁻ further suppresses free water activity, widening the cathodic "
+                "electrochemical stability window."
             ),
         },
-        'Zn(OTf)2': {
-            'factor': 0.85,
-            'rationale': 'Amide carbonyl coordination works synergistically with OTf⁻ decomposition into a dense hybrid SEI.',
+        "Zn(OTf)2": {
+            "factor": 0.85,
+            "rationale": "Amide carbonyl coordination works synergistically with OTf⁻ decomposition into a dense hybrid SEI.",
         },
-        'Zn(ClO4)2': {
-            'factor': 0.9,
-            'rationale': 'Carbonyl dipole regulates electric field and coordinates Zn²⁺, balancing perchlorate fast desolvation.',
+        "Zn(ClO4)2": {
+            "factor": 0.9,
+            "rationale": "Carbonyl dipole regulates electric field and coordinates Zn²⁺, balancing perchlorate fast desolvation.",
         },
-        'Zn(CH3COO)2': {
-            'factor': 1.0,
-            'rationale': 'Amide co-exists stably with acetate buffer equilibrium.',
+        "Zn(CH3COO)2": {
+            "factor": 1.0,
+            "rationale": "Amide co-exists stably with acetate buffer equilibrium.",
         },
     },
-    'sulfoxide': {
-        'ZnCl2': {
-            'factor': 1.2,
-            'rationale': 'Sulfoxide coordinates Zn²⁺ in chlorozinc network to reduce viscosity.',
+    "sulfoxide": {
+        "ZnCl2": {
+            "factor": 1.2,
+            "rationale": "Sulfoxide coordinates Zn²⁺ in chlorozinc network to reduce viscosity.",
         },
-        'Zn(OTf)2': {
-            'factor': 0.8,
-            'rationale': 'Sulfoxide modifies solvation sheath synergistically with OTf⁻ anions.',
+        "Zn(OTf)2": {
+            "factor": 0.8,
+            "rationale": "Sulfoxide modifies solvation sheath synergistically with OTf⁻ anions.",
         },
-        'Zn(TFSI)2': {
-            'factor': 0.7,
-            'rationale': 'Sulfoxide binds residual free water in WiSE electrolyte.',
+        "Zn(TFSI)2": {
+            "factor": 0.7,
+            "rationale": "Sulfoxide binds residual free water in WiSE electrolyte.",
         },
-        'Zn(ClO4)2': {
-            'factor': 1.0,
-            'rationale': 'Standard solvation coordination alongside ClO₄⁻.',
+        "Zn(ClO4)2": {
+            "factor": 1.0,
+            "rationale": "Standard solvation coordination alongside ClO₄⁻.",
         },
-        'Zn(CH3COO)2': {
-            'factor': 1.0,
-            'rationale': 'Functions stably with acetate buffer.',
+        "Zn(CH3COO)2": {
+            "factor": 1.0,
+            "rationale": "Functions stably with acetate buffer.",
         },
     },
 }
 
-# Explicit Zn salt patterns (highest precedence; earliest match wins across mixed strings)
-_EXPLICIT_ZN_SALT_PATTERNS: List[Tuple[str, re.Pattern]] = [
-    ('ZnSO4', re.compile(r'\bzn\s*so4\b|\bzinc\s+sulfate\b', re.IGNORECASE)),
-    (
-        'Zn(OTf)2',
-        re.compile(
-            r'\bzn\s*\(\s*(?:otf|cf3so3)\s*\)\s*2\b|\bzinc\s+(?:trifluoromethanesulfonate|triflate)\b',
-            re.IGNORECASE,
-        ),
-    ),
-    ('Zn(ClO4)2', re.compile(r'\bzn\s*\(\s*clo4\s*\)\s*2\b|\bzinc\s+perchlorate\b', re.IGNORECASE)),
-    (
-        'Zn(TFSI)2',
-        re.compile(
-            r'\bzn\s*\(\s*tfsi\s*\)\s*2\b|\bzinc\s+bis\s*\(\s*trifluoromethanesulfonyl\s*\)\s*imide\b',
-            re.IGNORECASE,
-        ),
-    ),
-    ('ZnCl2', re.compile(r'\bzn\s*cl2\b|\bzinc\s+chloride\b', re.IGNORECASE)),
-    (
-        'Zn(CH3COO)2',
-        re.compile(
-            r'\bzn\s*\(\s*(?:ch3coo|ch3co2|oac|ac)\s*\)\s*2\b|\bzinc\s+acetate\b',
-            re.IGNORECASE,
-        ),
-    ),
-]
-
-# Fallback anion/generic patterns when 'Zn'/'Zinc' prefix is omitted
-_GENERIC_SALT_PATTERNS: List[Tuple[str, re.Pattern]] = [
-    ('ZnSO4', re.compile(r'\bsulfate\b', re.IGNORECASE)),
-    ('Zn(OTf)2', re.compile(r'\b(?:trifluoromethanesulfonate|triflate|cf3so3|otf)\b', re.IGNORECASE)),
-    ('Zn(ClO4)2', re.compile(r'\b(?:perchlorate|clo4)\b', re.IGNORECASE)),
-    (
-        'Zn(TFSI)2',
-        re.compile(r'\b(?:bis\s*\(\s*trifluoromethanesulfonyl\s*\)\s*imide|tfsi)\b', re.IGNORECASE),
-    ),
-    ('ZnCl2', re.compile(r'\bchloride\b', re.IGNORECASE)),
-    ('Zn(CH3COO)2', re.compile(r'\b(?:acetate|ch3coo|ch3co2|oac)\b', re.IGNORECASE)),
-]
-
-# Case-sensitive molarity regex: matches uppercase 'M' or explicit 'molar'/'mol/L'/'mol dm-3',
-# NEVER misparsing lowercase molality 'm' (e.g. '30 m ZnCl2' or '20 m LiTFSI').
-_MOLARITY_RE = re.compile(
-    r'(?<!\d)(\d+(?:\.\d+)?)\s*(?:M(?![A-Za-z])|[mM]olar\b|[mM]ol\s*(?:/|\s+)\s*(?:[lL]|dm\s*3|dm-3|[lL]-1)\b)'
-)
-_CLAUSE_SPLIT_RE = re.compile(r'\s*(?:\+|;|,|\bvs\.?\b)\s*', re.IGNORECASE)
+_PROFILE_DEFAULT_MOLARITIES: Dict[str, float] = {
+    salt: float(cfg["default_molarity"]) for salt, cfg in CANONICAL_ELECTROLYTE_PROFILES.items()
+}
 
 
 def parse_salt_string(electrolyte_str: str) -> Tuple[str, float]:
-    """Parse an electrolyte string into canonical zinc salt key and molarity (M).
+    """Parse an electrolyte string into canonical zinc salt key and molarity (M)."""
+    return parse_salt_with_molarity(
+        electrolyte_str,
+        default_molarities=_PROFILE_DEFAULT_MOLARITIES,
+    )
 
-    - Recognizes all 6 canonical ZIB salts and common aliases (`CF3SO3`, `bis(trifluoromethanesulfonyl)imide`,
-      `Ac`, `OAc`, `CH3CO2`, Unicode subscripts).
-    - Prefers explicit zinc salts by earliest occurrence (handling `'2 M Zn(OTf)2 vs ZnSO4'` and
-      mixed WiSE `'20 m LiTFSI + 1 M Zn(TFSI)2'`).
-    - Distinguishes case-sensitive molarity (`M`, `molar`, `mol/L`) from molality (`m`), falling back to
-      the canonical salt default molarity when only molality or no molarity is reported.
-    """
-    if not electrolyte_str or not isinstance(electrolyte_str, str):
-        return ('ZnSO4', 2.0)
 
-    sub_map = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻·", "0123456789+- ")
-    s_norm = electrolyte_str.strip().translate(sub_map)
-    if not s_norm:
-        return ('ZnSO4', 2.0)
-
-    def _find_earliest(patterns: List[Tuple[str, re.Pattern]]) -> Tuple[Optional[str], Optional[re.Match]]:
-        best_salt: Optional[str] = None
-        best_match: Optional[re.Match] = None
-        for salt_key, pat in patterns:
-            m = pat.search(s_norm)
-            if m is not None and (best_match is None or m.start() < best_match.start()):
-                best_salt = salt_key
-                best_match = m
-        return best_salt, best_match
-
-    salt, salt_match = _find_earliest(_EXPLICIT_ZN_SALT_PATTERNS)
-    if salt is None:
-        salt, salt_match = _find_earliest(_GENERIC_SALT_PATTERNS)
-    if salt is None:
-        salt = 'ZnSO4'
-
-    molarity: Optional[float] = None
-
-    # First search inside the specific clause containing the matched Zn salt (avoids grabbing LiTFSI conc in mixtures)
-    if salt_match is not None:
-        clauses = list(_CLAUSE_SPLIT_RE.split(s_norm))
-        # Find exact clause slice overlapping salt_match.start()
-        cursor = 0
-        target_clause = s_norm
-        rel_salt_pos = salt_match.start()
-        for sep_m in _CLAUSE_SPLIT_RE.finditer(s_norm):
-            if cursor <= salt_match.start() < sep_m.start():
-                target_clause = s_norm[cursor : sep_m.start()]
-                rel_salt_pos = salt_match.start() - cursor
-                break
-            cursor = sep_m.end()
-        else:
-            target_clause = s_norm[cursor:]
-            rel_salt_pos = max(0, salt_match.start() - cursor)
-
-        clause_matches = list(_MOLARITY_RE.finditer(target_clause))
-        if clause_matches:
-            # Prefer the closest molarity immediately preceding the salt token in the same clause
-            preceding = [m for m in clause_matches if m.end() <= rel_salt_pos]
-            chosen = preceding[-1] if preceding else clause_matches[0]
-            val = float(chosen.group(1))
-            if math.isfinite(val) and val > 0.0:
-                molarity = val
-        elif len(clauses) == 1:
-            # Single-clause fallback
-            m_any = _MOLARITY_RE.search(s_norm)
-            if m_any is not None:
-                val = float(m_any.group(1))
-                if math.isfinite(val) and val > 0.0:
-                    molarity = val
-    else:
-        m_any = _MOLARITY_RE.search(s_norm)
-        if m_any is not None:
-            val = float(m_any.group(1))
-            if math.isfinite(val) and val > 0.0:
-                molarity = val
-
-    if molarity is None:
-        molarity = float(CANONICAL_ELECTROLYTE_PROFILES[salt]['default_molarity'])
-
-    return (salt, molarity)
+def is_unspecified_electrolyte(val: Optional[str]) -> bool:
+    """Return True if a baseline electrolyte string is missing or represents an unspecified placeholder."""
+    if not val or not isinstance(val, str):
+        return True
+    low = val.strip().lower()
+    return (not low) or ("unspecified" in low) or ("not reported" in low) or (low in {"none", "n/a", "unknown"})
 
 
 def resolve_concentration_to_mM(
@@ -418,7 +313,8 @@ def resolve_concentration_to_mM(
                 mw_calc = float(Descriptors.MolWt(mol))
                 if math.isfinite(mw_calc) and mw_calc > 0.0:
                     valid_mw = mw_calc
-        except Exception:
+        except (TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("RDKit MW calculation failed for SMILES %r: %s", smiles, exc)
             valid_mw = None
 
     conv_val, conv_unit, is_molar = parse_and_convert_concentration(
@@ -440,7 +336,6 @@ def resolve_concentration_to_mM(
         )
         return (float(fallback_conc_mM), 0.0, "mM", False, warn)
 
-    # Unconvertible non-molar unit (e.g., wt%, vol%, mol%, molal m, mg/mL without MW)
     warn = (
         f"Unconvertible concentration unit '{conv_unit}' (reported: {conv_val:g} {conv_unit}) "
         f"cannot be converted to molarity (mM) without solution density/MW; "
@@ -450,7 +345,328 @@ def resolve_concentration_to_mM(
     return (float(fallback_conc_mM), float(conv_val), conv_unit, False, warn)
 
 
-identify_functional_groups = detect_functional_groups
+# =====================================================================
+# Canonical Phase 1 -> Phase 2 Input Resolver (shared with orchestrator & CLI)
+# =====================================================================
+
+_RawExtractedFields = Tuple[
+    str,              # additive_name
+    Optional[str],    # smiles
+    Optional[float],  # mw
+    str,              # parent_electrolyte
+    bool,             # has_reported_salt
+    Any,              # raw_conc_value
+    Optional[str],    # raw_conc_unit
+    Optional[str],    # raw_conc_text
+    Optional[float],  # esol_logs
+]
+
+
+def _extract_from_additive(additive: ExtractedAdditive) -> _RawExtractedFields:
+    raw_val: Any = None
+    raw_unit: Optional[str] = None
+    raw_text: Optional[str] = None
+    if additive.optimal_concentration is not None and additive.optimal_concentration.value is not None:
+        raw_val = additive.optimal_concentration.value
+        raw_unit = additive.optimal_concentration.unit
+        raw_text = additive.optimal_concentration.raw_text
+    elif additive.concentration_range_tested:
+        c0 = additive.concentration_range_tested[0]
+        if c0.value is not None:
+            raw_val = c0.value
+            raw_unit = c0.unit
+            raw_text = c0.raw_text
+
+    parent_elyte = "2 M ZnSO4"
+    has_salt = False
+    if additive.battery_context is not None and not is_unspecified_electrolyte(
+        additive.battery_context.baseline_electrolyte
+    ):
+        parent_elyte = str(additive.battery_context.baseline_electrolyte)
+        has_salt = True
+
+    return additive.name, additive.smiles, None, parent_elyte, has_salt, raw_val, raw_unit, raw_text, None
+
+
+def _extract_from_candidate(candidate: CandidateMolecule) -> _RawExtractedFields:
+    mw = candidate.molecular_weight if candidate.molecular_weight > 0.0 else None
+    parent_elyte = "2 M ZnSO4"
+    has_salt = False
+    if not is_unspecified_electrolyte(candidate.parent_baseline_electrolyte):
+        parent_elyte = str(candidate.parent_baseline_electrolyte)
+        has_salt = True
+    raw_val = candidate.reported_concentration
+    raw_unit = candidate.reported_concentration_unit if raw_val is not None else None
+    return candidate.name, candidate.smiles, mw, parent_elyte, has_salt, raw_val, raw_unit, None, candidate.logs
+
+
+def _extract_from_extraction_result(
+    extraction: ExtractionResult,
+    *,
+    additive_index: int = 0,
+    candidate_index: Optional[int] = None,
+    additive_name_override: Optional[str] = None,
+) -> _RawExtractedFields:
+    if not extraction.additives and not extraction.candidate_molecules:
+        raise ValueError("ExtractionResult contains no additives or candidate molecules.")
+
+    if extraction.additives:
+        if additive_index < 0 or additive_index >= len(extraction.additives):
+            raise IndexError(
+                f"additive_index {additive_index} out of range (found {len(extraction.additives)} additives)."
+            )
+        base = _extract_from_additive(extraction.additives[additive_index])
+        base_name, base_smiles, base_mw, base_parent, base_has_salt, base_val, base_unit, base_text, base_esol = base
+        if not base_smiles or base_mw is None:
+            match_c = next(
+                (c for c in extraction.candidate_molecules if c.name.lower() == base_name.lower()),
+                None,
+            )
+            if match_c is not None:
+                base_smiles = base_smiles or match_c.smiles
+                if match_c.molecular_weight > 0.0:
+                    base_mw = match_c.molecular_weight
+    else:
+        idx0 = 0 if candidate_index is None else candidate_index
+        if idx0 < 0 or idx0 >= len(extraction.candidate_molecules):
+            raise IndexError(
+                f"candidate_index {idx0} out of range ({len(extraction.candidate_molecules)} candidates available)."
+            )
+        return _extract_from_candidate(extraction.candidate_molecules[idx0])
+
+    if candidate_index is not None:
+        if candidate_index < 0 or candidate_index >= len(extraction.candidate_molecules):
+            raise IndexError(
+                f"candidate_index {candidate_index} out of range "
+                f"({len(extraction.candidate_molecules)} candidates available)."
+            )
+        c_name, c_smiles, c_mw, c_parent, c_has_salt, c_val, c_unit, _, c_esol = _extract_from_candidate(
+            extraction.candidate_molecules[candidate_index]
+        )
+        return (
+            c_name,
+            c_smiles,
+            c_mw,
+            c_parent if c_has_salt else base_parent,
+            c_has_salt or base_has_salt,
+            c_val if c_val is not None else base_val,
+            c_unit if c_val is not None else base_unit,
+            None if c_val is not None else base_text,
+            c_esol if c_esol is not None else base_esol,
+        )
+
+    if additive_name_override:
+        ov_low = additive_name_override.strip().lower()
+        matched_cand = next((c for c in extraction.candidate_molecules if c.name.lower() == ov_low), None)
+        if matched_cand is not None:
+            c_name, c_smiles, c_mw, c_parent, c_has_salt, c_val, c_unit, _, c_esol = _extract_from_candidate(
+                matched_cand
+            )
+            return (
+                c_name,
+                c_smiles,
+                c_mw,
+                c_parent if c_has_salt else base_parent,
+                c_has_salt or base_has_salt,
+                c_val if c_val is not None else base_val,
+                c_unit if c_val is not None else base_unit,
+                None if c_val is not None else base_text,
+                c_esol if c_esol is not None else base_esol,
+            )
+        matched_add = next((a for a in extraction.additives if a.name.lower() == ov_low), None)
+        if matched_add is not None:
+            a_name, a_smiles, a_mw, a_parent, a_has_salt, a_val, a_unit, a_text, a_esol = _extract_from_additive(
+                matched_add
+            )
+            return (
+                a_name,
+                a_smiles,
+                a_mw,
+                a_parent if a_has_salt else base_parent,
+                a_has_salt or base_has_salt,
+                a_val if a_val is not None else base_val,
+                a_unit if a_val is not None else base_unit,
+                a_text if a_val is not None else base_text,
+                a_esol,
+            )
+        return str(additive_name_override), None, None, base_parent, base_has_salt, base_val, base_unit, base_text, None
+
+    return base_name, base_smiles, base_mw, base_parent, base_has_salt, base_val, base_unit, base_text, base_esol
+
+
+def _extract_from_dict(payload: Dict[str, Any]) -> _RawExtractedFields:
+    additive_name = str(payload.get("name") or payload.get("additive_name") or "Unknown Additive")
+    smiles_val = payload.get("smiles")
+    smiles = str(smiles_val) if smiles_val is not None else None
+
+    mw: Optional[float] = None
+    raw_mw = payload.get("molecular_weight", payload.get("mw"))
+    if raw_mw is not None and not isinstance(raw_mw, bool):
+        try:
+            mw_f = float(raw_mw)
+            if math.isfinite(mw_f) and mw_f > 0.0:
+                mw = mw_f
+        except (TypeError, ValueError):
+            mw = None
+
+    esol_logs: Optional[float] = None
+    if payload.get("logs") is not None:
+        try:
+            logs_f = float(payload["logs"])
+            if math.isfinite(logs_f):
+                esol_logs = logs_f
+        except (TypeError, ValueError):
+            esol_logs = None
+
+    raw_val: Any = None
+    raw_unit: Optional[str] = None
+    raw_text: Optional[str] = None
+    opt_c = payload.get("optimal_concentration")
+    if isinstance(opt_c, dict) and opt_c.get("value") is not None:
+        raw_val = opt_c.get("value")
+        raw_unit = opt_c.get("unit")
+        raw_text = opt_c.get("raw_text")
+    elif opt_c is not None and not isinstance(opt_c, dict):
+        raw_val = opt_c
+        raw_unit = payload.get("unit")
+    elif payload.get("reported_concentration") is not None:
+        raw_val = payload.get("reported_concentration")
+        raw_unit = payload.get("reported_concentration_unit") or payload.get("unit")
+    elif payload.get("published_concentration") is not None:
+        raw_val = payload.get("published_concentration")
+        raw_unit = payload.get("published_unit") or payload.get("unit") or "mM"
+    elif payload.get("published_conc_mM") is not None:
+        raw_val = payload.get("published_conc_mM")
+        raw_unit = payload.get("published_unit") or "mM"
+
+    parent_elyte = "2 M ZnSO4"
+    has_salt = False
+    b_ctx = payload.get("battery_context")
+    if isinstance(b_ctx, dict) and not is_unspecified_electrolyte(b_ctx.get("baseline_electrolyte")):
+        parent_elyte = str(b_ctx["baseline_electrolyte"])
+        has_salt = True
+    elif not is_unspecified_electrolyte(payload.get("parent_electrolyte")):
+        parent_elyte = str(payload["parent_electrolyte"])
+        has_salt = True
+    elif not is_unspecified_electrolyte(payload.get("parent_baseline_electrolyte")):
+        parent_elyte = str(payload["parent_baseline_electrolyte"])
+        has_salt = True
+
+    return additive_name, smiles, mw, parent_elyte, has_salt, raw_val, raw_unit, raw_text, esol_logs
+
+
+def resolve_formulation_inputs(
+    extraction: Union[ExtractionResult, CandidateMolecule, ExtractedAdditive, Dict[str, Any]],
+    *,
+    published_conc_override: Optional[float] = None,
+    published_unit_override: Optional[str] = None,
+    parent_electrolyte_override: Optional[str] = None,
+    additive_name_override: Optional[str] = None,
+    smiles_override: Optional[str] = None,
+    additive_index: int = 0,
+    candidate_index: Optional[int] = None,
+    esol_logs_override: Optional[float] = None,
+    fallback_conc_mM: float = 10.0,
+) -> Dict[str, Any]:
+    """
+    Single canonical Phase 1 -> Phase 2 MW-aware input & unit resolver shared across
+    `ConcentrationAnchorEngine`, `MAPOrchestrator`, and `optimization.planner_cli`.
+    """
+    if (
+        isinstance(extraction, dict)
+        and ("additives" in extraction or "candidate_molecules" in extraction)
+        and "paper_metadata" in extraction
+    ):
+        extraction = ExtractionResult.model_validate(extraction)
+
+    if isinstance(extraction, ExtractionResult):
+        fields = _extract_from_extraction_result(
+            extraction,
+            additive_index=additive_index,
+            candidate_index=candidate_index,
+            additive_name_override=additive_name_override,
+        )
+    elif isinstance(extraction, ExtractedAdditive):
+        fields = _extract_from_additive(extraction)
+    elif isinstance(extraction, CandidateMolecule):
+        fields = _extract_from_candidate(extraction)
+    elif isinstance(extraction, dict):
+        fields = _extract_from_dict(extraction)
+    else:
+        raise TypeError(f"Unsupported extraction input type: {type(extraction).__name__}")
+
+    (
+        additive_name,
+        smiles,
+        mw,
+        parent_electrolyte,
+        has_reported_salt,
+        raw_conc_value,
+        raw_conc_unit,
+        raw_conc_text,
+        extracted_esol,
+    ) = fields
+    resolved_esol_override = esol_logs_override if esol_logs_override is not None else extracted_esol
+
+    if additive_name_override is not None:
+        additive_name = str(additive_name_override)
+    if smiles_override is not None:
+        smiles = str(smiles_override)
+        mw = None
+    if parent_electrolyte_override is not None and not is_unspecified_electrolyte(parent_electrolyte_override):
+        parent_electrolyte = str(parent_electrolyte_override)
+        has_reported_salt = True
+
+    if published_conc_override is not None:
+        conc_reported = True
+        if published_unit_override and published_unit_override.strip().lower() != "mm":
+            conc_mM, pub_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
+                published_conc_override,
+                published_unit_override,
+                smiles=smiles,
+                mw=mw,
+                fallback_conc_mM=fallback_conc_mM,
+            )
+        else:
+            conc_mM = float(published_conc_override)
+            pub_raw = conc_mM
+            pub_unit = "mM"
+            is_molar = True
+            unit_warn = None
+    elif raw_conc_value is not None:
+        conc_reported = True
+        conc_mM, pub_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
+            raw_conc_value,
+            raw_conc_unit,
+            smiles=smiles,
+            mw=mw,
+            raw_text=raw_conc_text,
+            fallback_conc_mM=fallback_conc_mM,
+        )
+    else:
+        conc_reported = False
+        conc_mM = float(fallback_conc_mM)
+        pub_raw = float(fallback_conc_mM)
+        pub_unit = "mM"
+        is_molar = False
+        unit_warn = None
+
+    has_valid_conc = conc_reported and is_molar and (unit_warn is None)
+    is_unspec = not (has_valid_conc and has_reported_salt)
+
+    return {
+        "additive_name": additive_name or "Unknown Additive",
+        "smiles": smiles,
+        "published_conc_mM": conc_mM,
+        "published_concentration_raw": pub_raw,
+        "published_unit": pub_unit,
+        "is_molar_converted": is_molar,
+        "unit_conversion_warning": unit_warn,
+        "is_baseline_unspecified": is_unspec,
+        "reported_in_file": not is_unspec,
+        "parent_electrolyte": parent_electrolyte,
+        "esol_logs_override": resolved_esol_override,
+    }
 
 
 def _round_solubility(val_mM: float) -> float:
@@ -460,16 +676,167 @@ def _round_solubility(val_mM: float) -> float:
     return round(val_mM, 3)
 
 
+def _compute_esol_bounds(
+    mol: Any,
+    esol_logs_override: Optional[float],
+) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+    """Compute Delaney ESOL saturation limit & 80% safety ceiling (with domain-gating note)."""
+    if mol is not None:
+        esol_ok, esol_reason = is_esol_applicable(mol, esol_logs_override)
+        if esol_ok:
+            logs = esol_logs_override if esol_logs_override is not None else calculate_delaney_esol(mol)
+            if logs is not None and math.isfinite(float(logs)):
+                raw_sat = math.pow(10.0, float(logs) + 3.0)
+                return _round_solubility(raw_sat), _round_solubility(0.8 * raw_sat), None
+            return None, None, None
+        return (
+            None,
+            None,
+            f" Note: Delaney ESOL solubility ceiling is not applicable ({esol_reason}); "
+            f"verify aqueous solubility experimentally.",
+        )
+
+    if esol_logs_override is not None and _ESOL_MIN_LOGS < float(esol_logs_override) <= _ESOL_MAX_LOGS:
+        raw_sat = math.pow(10.0, float(esol_logs_override) + 3.0)
+        return _round_solubility(raw_sat), _round_solubility(0.8 * raw_sat), None
+    return None, None, None
+
+
+def _validate_anchor_inputs(
+    published_conc_mM: float,
+    ratio_min: float,
+    ratio_max: float,
+    esol_logs_override: Optional[float],
+) -> Tuple[float, float, float]:
+    """Validate finite anchor inputs via canonical `core.formulation_utils.validate_finite_float`."""
+    conc_f = validate_finite_float(published_conc_mM, "published_conc_mM", allow_zero=False)
+    try:
+        r_min = validate_finite_float(ratio_min, "ratio_min", allow_zero=True)
+        r_max = validate_finite_float(ratio_max, "ratio_max", allow_zero=False)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid exploration ratios: require 0 <= ratio_min < ratio_max (got {ratio_min!r}, {ratio_max!r})"
+        ) from exc
+    if r_min >= r_max:
+        raise ValueError(
+            f"Invalid exploration ratios: require 0 <= ratio_min < ratio_max (got {ratio_min!r}, {ratio_max!r})"
+        )
+    if esol_logs_override is not None:
+        if isinstance(esol_logs_override, bool) or not math.isfinite(float(esol_logs_override)):
+            raise ValueError(f"esol_logs_override must be finite, got {esol_logs_override!r}")
+    return conc_f, r_min, r_max
+
+
+def _parse_optional_smiles(smiles: Optional[str]) -> Any:
+    """Safely parse optional SMILES into an RDKit Mol with narrowed exception logging."""
+    if not smiles or not isinstance(smiles, str) or not smiles.strip():
+        return None
+    try:
+        mol = Chem.MolFromSmiles(smiles.strip())
+        if mol is not None and mol.GetNumAtoms() == 0:
+            return None
+        return mol
+    except (TypeError, ValueError, RuntimeError) as exc:
+        logger.warning("Failed to parse SMILES '%s': %s", smiles, exc)
+        return None
+
+
 class ConcentrationAnchorEngine:
     """Dynamically calculates concentration anchors for alternative electrolyte chemistries."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.profiles = CANONICAL_ELECTROLYTE_PROFILES
         self.scaling_rules = ELECTROLYTE_SCALING_RULES
 
     def get_canonical_profiles(self) -> Dict[str, Any]:
         """Return canonical electrolyte profiles dictionary."""
         return self.profiles
+
+    def _get_salt_demand(self, primary_fg: str, salt: str, conc_mM: float) -> Tuple[float, Optional[str]]:
+        if salt == "ZnSO4":
+            return 1.0, None
+        if primary_fg in self.scaling_rules and salt in self.scaling_rules[primary_fg]:
+            rule = self.scaling_rules[primary_fg][salt]
+            if "factor" in rule:
+                return float(rule["factor"]), rule.get("rationale")
+            if primary_fg == "polyol" and salt == "Zn(TFSI)2":
+                if conc_mM < 100.0:
+                    return float(rule["trace_factor"]), rule.get("rationale_trace")
+                return float(rule["cosolvent_factor"]), rule.get("rationale_cosolvent")
+        return DEMAND_RATIOS.get(salt, 1.0), None
+
+    def _resolve_scaling_and_rationale(
+        self,
+        *,
+        primary_fg: str,
+        parent_electrolyte: str,
+        parent_salt: str,
+        parent_molarity: float,
+        target_salt: str,
+        target_molarity: float,
+        published_conc_mM: float,
+    ) -> Tuple[float, str]:
+        """Compute cross-salt concentration scaling multiplier and mechanistic rationale."""
+        parent_demand, _ = self._get_salt_demand(primary_fg, parent_salt, published_conc_mM)
+        target_demand, r_target = self._get_salt_demand(primary_fg, target_salt, published_conc_mM)
+        scaling_factor = round(target_demand / parent_demand, 4)
+
+        if parent_salt == target_salt:
+            if abs(parent_molarity - target_molarity) < 0.1:
+                return (
+                    1.0,
+                    f"Target electrolyte matches published parent baseline ({parent_electrolyte}); "
+                    f"anchor maintained at 1.0x baseline.",
+                )
+            return (
+                1.0,
+                f"Same-salt molarity shift within {target_salt} ({parent_molarity:g} M -> {target_molarity:g} M): "
+                f"maintaining 1.0x baseline anchor while adapting salt exploration bounds to the target "
+                f"{target_salt} concentration regime.",
+            )
+
+        if parent_salt == "ZnSO4":
+            if r_target:
+                return scaling_factor, r_target
+            return (
+                scaling_factor,
+                f"General functional group behavior: Transitioning from {parent_salt} to {target_salt}. "
+                "Anchor centered on literature baseline with standard exploration margins.",
+            )
+
+        if target_salt == "ZnSO4":
+            if parent_salt == "Zn(OTf)2":
+                return (
+                    scaling_factor,
+                    f"Cross-salt transition from Zn(OTf)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x "
+                    f"without Zn(OTf)2 co-ion assistance; higher additive concentration required in baseline "
+                    f"ZnSO4 to effectively displace active water from the solvation sheath and suppress BZS passivation.",
+                )
+            if parent_salt == "ZnCl2":
+                return (
+                    scaling_factor,
+                    f"Cross-salt transition from ZnCl2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
+                    f"ZnSO4 lacks the intense competitive Cl- adsorption and severe EDL compaction of concentrated "
+                    f"chloride electrolytes, allowing lower additive dosage.",
+                )
+            if parent_salt == "Zn(TFSI)2":
+                return (
+                    scaling_factor,
+                    f"Cross-salt transition from Zn(TFSI)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
+                    f"baseline ZnSO4 features abundant free water requiring increased additive solvation participation.",
+                )
+            return (
+                scaling_factor,
+                f"Cross-salt transition from {parent_salt} to baseline ZnSO4: Rescaled anchor by {scaling_factor:.3f}x "
+                f"(demand ratio {target_demand:.2f}/{parent_demand:.2f}) to match baseline ZnSO4 solvation demands.",
+            )
+
+        return (
+            scaling_factor,
+            f"Cross-salt transition from {parent_salt} to {target_salt}: Relative electrolyte demand ratio "
+            f"({target_demand:.2f} in {target_salt} vs {parent_demand:.2f} in {parent_salt}) scales the anchor "
+            f"concentration by {scaling_factor:.3f}x for {primary_fg} additives.",
+        )
 
     def calculate_anchor(
         self,
@@ -488,158 +855,38 @@ class ConcentrationAnchorEngine:
         unit_conversion_warning: Optional[str] = None,
     ) -> ConcentrationAnchor:
         """Calculate electrolyte-adjusted concentration anchor and exploration bounds."""
-        if (
-            isinstance(published_conc_mM, bool)
-            or not isinstance(published_conc_mM, (int, float))
-            or not math.isfinite(float(published_conc_mM))
-            or float(published_conc_mM) <= 0.0
-        ):
-            raise ValueError(
-                f"published_conc_mM must be a finite positive number, got {published_conc_mM!r}"
-            )
-        if (
-            isinstance(ratio_min, bool)
-            or isinstance(ratio_max, bool)
-            or not math.isfinite(float(ratio_min))
-            or not math.isfinite(float(ratio_max))
-            or float(ratio_min) < 0.0
-            or float(ratio_max) <= 0.0
-            or float(ratio_min) >= float(ratio_max)
-        ):
-            raise ValueError(
-                f"Invalid exploration ratios: require 0 <= ratio_min < ratio_max (got {ratio_min!r}, {ratio_max!r})"
-            )
-        if esol_logs_override is not None:
-            if isinstance(esol_logs_override, bool) or not math.isfinite(float(esol_logs_override)):
-                raise ValueError(f"esol_logs_override must be finite, got {esol_logs_override!r}")
-
-        published_conc_mM = float(published_conc_mM)
-        ratio_min = float(ratio_min)
-        ratio_max = float(ratio_max)
+        published_conc_mM, ratio_min, ratio_max = _validate_anchor_inputs(
+            published_conc_mM, ratio_min, ratio_max, esol_logs_override
+        )
 
         parent_salt, parent_molarity = parse_salt_string(parent_electrolyte)
         target_salt, target_molarity = parse_salt_string(target_electrolyte)
 
-        mol = None
-        if smiles and isinstance(smiles, str) and smiles.strip():
-            try:
-                mol = Chem.MolFromSmiles(smiles.strip())
-                if mol is not None and mol.GetNumAtoms() == 0:
-                    mol = None
-            except Exception as e:
-                logger.warning(f"Failed to parse SMILES '{smiles}': {e}")
-                mol = None
+        mol = _parse_optional_smiles(smiles)
 
-        functional_groups = identify_functional_groups(mol, name=additive_name)
+        functional_groups: List[str] = detect_functional_groups(mol, name=additive_name)
+        primary_fg = next(
+            (fg for fg in ("quaternary_ammonium", "thiocarbonyl", "amide_urea", "sulfoxide", "polyol") if fg in functional_groups),
+            "general",
+        )
 
-        # Prioritize strong ionic/interfacial adsorption motifs over generic polyol classification
-        primary_fg = 'general'
-        for candidate in ('quaternary_ammonium', 'thiocarbonyl', 'amide_urea', 'sulfoxide', 'polyol'):
-            if candidate in functional_groups:
-                primary_fg = candidate
-                break
-
-        def _get_salt_demand(salt: str, conc: float) -> Tuple[float, Optional[str]]:
-            if salt == 'ZnSO4':
-                return 1.0, None
-            if primary_fg in self.scaling_rules and salt in self.scaling_rules[primary_fg]:
-                rule = self.scaling_rules[primary_fg][salt]
-                if 'factor' in rule:
-                    return float(rule['factor']), rule.get('rationale')
-                elif primary_fg == 'polyol' and salt == 'Zn(TFSI)2':
-                    if conc < 100.0:
-                        return float(rule['trace_factor']), rule.get('rationale_trace')
-                    else:
-                        return float(rule['cosolvent_factor']), rule.get('rationale_cosolvent')
-            return DEMAND_RATIOS.get(salt, 1.0), None
-
-        # Extract demand constants (default to 1.0 for standard ZnSO4 baseline)
-        parent_demand, _ = _get_salt_demand(parent_salt, published_conc_mM)
-        target_demand, r_target = _get_salt_demand(target_salt, published_conc_mM)
-
-        # Calculate relative cross-salt scaling ratio
-        relative_ratio = target_demand / parent_demand
-        scaling_factor = round(relative_ratio, 4)
-        rationale = ''
-
-        if parent_salt == target_salt:
-            scaling_factor = 1.0
-            if abs(parent_molarity - target_molarity) < 0.1:
-                rationale = (
-                    f"Target electrolyte matches published parent baseline ({parent_electrolyte}); "
-                    f"anchor maintained at 1.0x baseline."
-                )
-            else:
-                rationale = (
-                    f"Same-salt molarity shift within {target_salt} ({parent_molarity:g} M -> {target_molarity:g} M): "
-                    f"maintaining 1.0x baseline anchor while adapting salt exploration bounds to the target "
-                    f"{target_salt} concentration regime."
-                )
-        elif parent_salt == 'ZnSO4':
-            if r_target:
-                rationale = r_target
-            else:
-                rationale = (
-                    f"General functional group behavior: Transitioning from {parent_salt} to {target_salt}. "
-                    "Anchor centered on literature baseline with standard exploration margins."
-                )
-        else:
-            if target_salt == 'ZnSO4':
-                if parent_salt == 'Zn(OTf)2':
-                    rationale = (
-                        f"Cross-salt transition from Zn(OTf)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x "
-                        f"without Zn(OTf)2 co-ion assistance; higher additive concentration required in baseline "
-                        f"ZnSO4 to effectively displace active water from the solvation sheath and suppress BZS passivation."
-                    )
-                elif parent_salt == 'ZnCl2':
-                    rationale = (
-                        f"Cross-salt transition from ZnCl2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
-                        f"ZnSO4 lacks the intense competitive Cl- adsorption and severe EDL compaction of concentrated "
-                        f"chloride electrolytes, allowing lower additive dosage."
-                    )
-                elif parent_salt == 'Zn(TFSI)2':
-                    rationale = (
-                        f"Cross-salt transition from Zn(TFSI)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
-                        f"baseline ZnSO4 features abundant free water requiring increased additive solvation participation."
-                    )
-                else:
-                    rationale = (
-                        f"Cross-salt transition from {parent_salt} to baseline ZnSO4: Rescaled anchor by {scaling_factor:.3f}x "
-                        f"(demand ratio {target_demand:.2f}/{parent_demand:.2f}) to match baseline ZnSO4 solvation demands."
-                    )
-            else:
-                rationale = (
-                    f"Cross-salt transition from {parent_salt} to {target_salt}: Relative electrolyte demand ratio "
-                    f"({target_demand:.2f} in {target_salt} vs {parent_demand:.2f} in {parent_salt}) scales the anchor "
-                    f"concentration by {scaling_factor:.3f}x for {primary_fg} additives."
-                )
+        scaling_factor, rationale = self._resolve_scaling_and_rationale(
+            primary_fg=primary_fg,
+            parent_electrolyte=parent_electrolyte,
+            parent_salt=parent_salt,
+            parent_molarity=parent_molarity,
+            target_salt=target_salt,
+            target_molarity=target_molarity,
+            published_conc_mM=published_conc_mM,
+        )
 
         shifted_anchor_conc = round(published_conc_mM * scaling_factor, 4)
-
-        solubility_limit_mM: Optional[float] = None
-        solubility_ceiling_mM: Optional[float] = None
-        is_capped = False
-
-        if mol is not None:
-            esol_ok, esol_reason = is_esol_applicable(mol, esol_logs_override)
-            if esol_ok:
-                logs = esol_logs_override if esol_logs_override is not None else calculate_delaney_esol(mol)
-                if logs is not None and math.isfinite(float(logs)):
-                    raw_sat = math.pow(10.0, float(logs) + 3.0)
-                    solubility_limit_mM = _round_solubility(raw_sat)
-                    solubility_ceiling_mM = _round_solubility(0.8 * raw_sat)
-            else:
-                rationale += (
-                    f" Note: Delaney ESOL solubility ceiling is not applicable ({esol_reason}); "
-                    f"verify aqueous solubility experimentally."
-                )
-        elif esol_logs_override is not None and _ESOL_MIN_LOGS < float(esol_logs_override) <= _ESOL_MAX_LOGS:
-            raw_sat = math.pow(10.0, float(esol_logs_override) + 3.0)
-            solubility_limit_mM = _round_solubility(raw_sat)
-            solubility_ceiling_mM = _round_solubility(0.8 * raw_sat)
+        solubility_limit_mM, solubility_ceiling_mM, esol_note = _compute_esol_bounds(mol, esol_logs_override)
+        if esol_note:
+            rationale += esol_note
 
         raw_max_conc = round(ratio_max * shifted_anchor_conc, 4)
-
+        is_capped = False
         if solubility_ceiling_mM is not None and (
             raw_max_conc > solubility_ceiling_mM or shifted_anchor_conc > solubility_ceiling_mM
         ):
@@ -654,14 +901,13 @@ class ConcentrationAnchorEngine:
         else:
             max_conc = raw_max_conc
 
-        # Compute min_conc from post-capped anchor & strictly prevent zero-width collapse (min_conc >= max_conc)
         min_conc = round(ratio_min * shifted_anchor_conc, 4)
         if max_conc > 0.0 and min_conc >= max_conc:
             min_conc = round(max_conc * (ratio_min / ratio_max), 4)
             if min_conc >= max_conc:
                 min_conc = round(max_conc * 0.5, 6)
 
-        if 'quaternary_ammonium' in functional_groups and target_salt == 'Zn(TFSI)2':
+        if "quaternary_ammonium" in functional_groups and target_salt == "Zn(TFSI)2":
             rationale += (
                 " [CRITICAL ALERT: Quaternary ammonium cation paired with Zn(TFSI)2 risks "
                 "hydrophobic [NR4][TFSI] ion-pair precipitation.]"
@@ -689,7 +935,7 @@ class ConcentrationAnchorEngine:
             target_salt_molarity=target_molarity,
             scaling_factor=scaling_factor,
             shifted_anchor_conc=shifted_anchor_conc,
-            anchor_unit='mM',
+            anchor_unit="mM",
             min_conc=min_conc,
             max_conc=max_conc,
             solubility_limit_mM=solubility_limit_mM,
@@ -702,6 +948,30 @@ class ConcentrationAnchorEngine:
             unit_conversion_warning=unit_conversion_warning,
         )
 
+    def _anchor_from_resolved(
+        self,
+        resolved: Dict[str, Any],
+        *,
+        target_electrolyte: str,
+        ratio_min: float,
+        ratio_max: float,
+    ) -> ConcentrationAnchor:
+        return self.calculate_anchor(
+            additive_name=resolved["additive_name"],
+            published_conc_mM=resolved["published_conc_mM"],
+            parent_electrolyte=resolved["parent_electrolyte"],
+            target_electrolyte=target_electrolyte,
+            smiles=resolved["smiles"],
+            ratio_min=ratio_min,
+            ratio_max=ratio_max,
+            esol_logs_override=resolved["esol_logs_override"],
+            is_baseline_unspecified=resolved["is_baseline_unspecified"],
+            reported_in_file=resolved["reported_in_file"],
+            published_unit=resolved["published_unit"],
+            published_concentration_raw=resolved["published_concentration_raw"],
+            unit_conversion_warning=resolved["unit_conversion_warning"],
+        )
+
     def anchor_from_extracted_additive(
         self,
         additive: ExtractedAdditive,
@@ -710,60 +980,10 @@ class ConcentrationAnchorEngine:
         ratio_min: float = 0.2,
         ratio_max: float = 3.0,
     ) -> ConcentrationAnchor:
-        """
-        Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractedAdditive.
-        Extracts optimal published concentration (with MW-aware unit conversion), baseline electrolyte, and SMILES.
-        """
-        conc_mM = float(fallback_conc_mM)
-        pub_val_raw: Optional[float] = None
-        pub_unit = "mM"
-        unit_warn: Optional[str] = None
-        has_reported_molar_conc = False
-
-        if additive.optimal_concentration and additive.optimal_concentration.value is not None:
-            conc_mM, pub_val_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
-                additive.optimal_concentration.value,
-                additive.optimal_concentration.unit,
-                smiles=additive.smiles,
-                raw_text=additive.optimal_concentration.raw_text,
-                fallback_conc_mM=fallback_conc_mM,
-            )
-            has_reported_molar_conc = is_molar
-        elif additive.concentration_range_tested and len(additive.concentration_range_tested) > 0:
-            c0 = additive.concentration_range_tested[0]
-            if c0.value is not None:
-                conc_mM, pub_val_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
-                    c0.value,
-                    c0.unit,
-                    smiles=additive.smiles,
-                    raw_text=c0.raw_text,
-                    fallback_conc_mM=fallback_conc_mM,
-                )
-                has_reported_molar_conc = is_molar
-
-        parent_electrolyte = "2 M ZnSO4"
-        has_reported_salt = False
-        if additive.battery_context and additive.battery_context.baseline_electrolyte:
-            raw_salt = additive.battery_context.baseline_electrolyte
-            if raw_salt and "unspecified" not in str(raw_salt).lower() and "not reported" not in str(raw_salt).lower():
-                parent_electrolyte = raw_salt
-                has_reported_salt = True
-
-        is_unspec = not (has_reported_molar_conc and has_reported_salt)
-
-        return self.calculate_anchor(
-            additive_name=additive.name,
-            published_conc_mM=conc_mM,
-            parent_electrolyte=parent_electrolyte,
-            target_electrolyte=target_electrolyte,
-            smiles=additive.smiles,
-            ratio_min=ratio_min,
-            ratio_max=ratio_max,
-            is_baseline_unspecified=is_unspec,
-            reported_in_file=not is_unspec,
-            published_unit=pub_unit,
-            published_concentration_raw=pub_val_raw,
-            unit_conversion_warning=unit_warn,
+        """Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractedAdditive."""
+        resolved = resolve_formulation_inputs(additive, fallback_conc_mM=fallback_conc_mM)
+        return self._anchor_from_resolved(
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
         )
 
     def anchor_from_candidate_molecule(
@@ -776,53 +996,15 @@ class ConcentrationAnchorEngine:
         ratio_max: float = 3.0,
         fallback_conc_mM: float = 10.0,
     ) -> ConcentrationAnchor:
-        """
-        Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor for a CandidateMolecule.
-        Uses candidate.reported_concentration (with MW-aware unit conversion) when present, falling
-        back to parent_conc_mM (or fallback_conc_mM), and passes candidate.logs as esol_logs_override.
-        """
-        parent_elyte = parent_electrolyte or candidate.parent_baseline_electrolyte or "2 M ZnSO4"
+        """Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor for a CandidateMolecule."""
         effective_fallback = float(parent_conc_mM) if parent_conc_mM is not None else float(fallback_conc_mM)
-
-        conc_mM = effective_fallback
-        pub_val_raw: Optional[float] = None
-        pub_unit = "mM"
-        unit_warn: Optional[str] = None
-        has_reported_molar_conc = False
-
-        if candidate.reported_concentration is not None:
-            conc_mM, pub_val_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
-                candidate.reported_concentration,
-                candidate.reported_concentration_unit,
-                smiles=candidate.smiles,
-                mw=candidate.molecular_weight if candidate.molecular_weight > 0.0 else None,
-                fallback_conc_mM=effective_fallback,
-            )
-            has_reported_molar_conc = is_molar
-        elif parent_conc_mM is not None:
-            conc_mM = float(parent_conc_mM)
-
-        has_reported_salt = bool(
-            candidate.parent_baseline_electrolyte
-            and "unspecified" not in str(candidate.parent_baseline_electrolyte).lower()
-            and "not reported" not in str(candidate.parent_baseline_electrolyte).lower()
+        resolved = resolve_formulation_inputs(
+            candidate,
+            parent_electrolyte_override=parent_electrolyte,
+            fallback_conc_mM=effective_fallback,
         )
-        is_unspec = not (has_reported_molar_conc and has_reported_salt)
-
-        return self.calculate_anchor(
-            additive_name=candidate.name,
-            published_conc_mM=conc_mM,
-            parent_electrolyte=parent_elyte,
-            target_electrolyte=target_electrolyte,
-            smiles=candidate.smiles,
-            ratio_min=ratio_min,
-            ratio_max=ratio_max,
-            esol_logs_override=candidate.logs,
-            is_baseline_unspecified=is_unspec,
-            reported_in_file=not is_unspec,
-            published_unit=pub_unit,
-            published_concentration_raw=pub_val_raw,
-            unit_conversion_warning=unit_warn,
+        return self._anchor_from_resolved(
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
         )
 
     def anchor_from_extraction_result(
@@ -834,85 +1016,13 @@ class ConcentrationAnchorEngine:
         ratio_min: float = 0.2,
         ratio_max: float = 3.0,
     ) -> ConcentrationAnchor:
-        """
-        Complete Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractionResult object.
-        If candidate_index is specified, anchors for the AI-discovered candidate molecule, inheriting
-        the literature parent additive's published concentration and baseline electrolyte context when
-        the candidate does not carry its own reported concentration.
-        """
-        if not extraction.additives:
-            if extraction.candidate_molecules:
-                idx = 0 if candidate_index is None else candidate_index
-                if idx < 0 or idx >= len(extraction.candidate_molecules):
-                    raise IndexError(
-                        f"candidate_index {idx} out of range (found {len(extraction.candidate_molecules)} candidates)."
-                    )
-                return self.anchor_from_candidate_molecule(
-                    candidate=extraction.candidate_molecules[idx],
-                    target_electrolyte=target_electrolyte,
-                    ratio_min=ratio_min,
-                    ratio_max=ratio_max,
-                )
-            raise ValueError("ExtractionResult contains no extracted additives or candidate molecules.")
-
-        if additive_index < 0 or additive_index >= len(extraction.additives):
-            raise IndexError(
-                f"additive_index {additive_index} out of range (found {len(extraction.additives)} additives)."
-            )
-
-        parent_add = extraction.additives[additive_index]
-        parent_conc = 10.0
-        parent_pub_raw: Optional[float] = None
-        parent_pub_unit = "mM"
-        parent_unit_warn: Optional[str] = None
-        if parent_add.optimal_concentration and parent_add.optimal_concentration.value is not None:
-            parent_conc, parent_pub_raw, parent_pub_unit, _, parent_unit_warn = resolve_concentration_to_mM(
-                parent_add.optimal_concentration.value,
-                parent_add.optimal_concentration.unit,
-                smiles=parent_add.smiles,
-                raw_text=parent_add.optimal_concentration.raw_text,
-                fallback_conc_mM=10.0,
-            )
-
-        parent_elyte = (
-            parent_add.battery_context.baseline_electrolyte
-            if (parent_add.battery_context and parent_add.battery_context.baseline_electrolyte)
-            else "2 M ZnSO4"
+        """Complete Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractionResult."""
+        resolved = resolve_formulation_inputs(
+            extraction,
+            additive_index=additive_index,
+            candidate_index=candidate_index,
+            fallback_conc_mM=10.0,
         )
-
-        if candidate_index is not None:
-            if candidate_index < 0 or candidate_index >= len(extraction.candidate_molecules):
-                raise IndexError(
-                    f"candidate_index {candidate_index} out of range (found {len(extraction.candidate_molecules)} candidates)."
-                )
-            cand = extraction.candidate_molecules[candidate_index]
-            anchor_cand = self.anchor_from_candidate_molecule(
-                candidate=cand,
-                target_electrolyte=target_electrolyte,
-                parent_conc_mM=parent_conc,
-                parent_electrolyte=parent_elyte,
-                ratio_min=ratio_min,
-                ratio_max=ratio_max,
-            )
-            if cand.reported_concentration is None and parent_unit_warn is not None:
-                anchor_cand = anchor_cand.model_copy(
-                    update={
-                        "published_concentration": parent_pub_raw if parent_pub_raw is not None else anchor_cand.published_concentration,
-                        "published_unit": parent_pub_unit,
-                        "unit_conversion_warning": parent_unit_warn,
-                        "is_baseline_unspecified": True,
-                        "reported_in_file": False,
-                        "electrolyte_adjustment_rationale": (
-                            f"{anchor_cand.electrolyte_adjustment_rationale} [UNIT WARNING: {parent_unit_warn}]"
-                        ).strip(),
-                    }
-                )
-            return anchor_cand
-
-        return self.anchor_from_extracted_additive(
-            additive=parent_add,
-            target_electrolyte=target_electrolyte,
-            fallback_conc_mM=parent_conc,
-            ratio_min=ratio_min,
-            ratio_max=ratio_max,
+        return self._anchor_from_resolved(
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
         )

@@ -9,16 +9,22 @@ constrained multi-objective Bayesian Optimization (`BayesianOptimizationEngine`)
 Enforces shared physical feasibility constraints (`FormulationConstraints`) across all methods.
 """
 
+from __future__ import annotations
+
 import math
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from sklearn.gaussian_process.kernels import Kernel
 
 from core.formulation_utils import (
+    coerce_observations,
     compute_polytope_vertices,
     is_point_feasible,
+    round_point_preserving_feasibility,
     sample_feasible_candidates,
+    validate_finite_float,
 )
 from models import (
     ConcentrationAnchor,
@@ -36,19 +42,29 @@ from optimization.bo_engine import (
 )
 from optimization.concentration_anchor import CANONICAL_ELECTROLYTE_PROFILES
 
+# Backward-compatible private alias (use `core.formulation_utils.coerce_observations` directly)
+_coerce_prior_observations = coerce_observations
 
-def _validate_range(rng: List[float], name: str, *, allow_negative: bool = False) -> Tuple[float, float]:
+
+def _validate_range(
+    rng: Sequence[float],
+    name: str,
+    *,
+    allow_negative: bool = False,
+) -> Tuple[float, float]:
     """Validate a 2-element [min, max] numeric range."""
     if not isinstance(rng, (list, tuple)) or len(rng) != 2:
         raise ValueError(f"{name} must be a 2-element [min, max] sequence, got {rng!r}")
     lo, hi = rng[0], rng[1]
-    if isinstance(lo, bool) or isinstance(hi, bool):
-        raise ValueError(f"{name} bounds must be numeric, got {rng!r}")
-    lo_f, hi_f = float(lo), float(hi)
-    if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
-        raise ValueError(f"{name} bounds must be finite, got {rng!r}")
-    if not allow_negative and lo_f < 0.0:
-        raise ValueError(f"{name} lower bound must be >= 0, got {lo_f}")
+    if allow_negative:
+        if isinstance(lo, bool) or isinstance(hi, bool):
+            raise ValueError(f"{name} bounds must be numeric, got {rng!r}")
+        lo_f, hi_f = float(lo), float(hi)
+        if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
+            raise ValueError(f"{name} bounds must be finite, got {rng!r}")
+    else:
+        lo_f = validate_finite_float(lo, f"{name} lower bound", allow_zero=True)
+        hi_f = validate_finite_float(hi, f"{name} upper bound", allow_zero=True)
     if lo_f > hi_f:
         raise ValueError(f"{name} lower bound ({lo_f}) cannot exceed upper bound ({hi_f})")
     return lo_f, hi_f
@@ -60,37 +76,13 @@ def _round_point_preserving_feasibility(
     temp_raw: Optional[float],
     constraints: Optional[FormulationConstraints],
 ) -> Tuple[float, float, Optional[float]]:
-    """Round coordinates to 4 decimals (2 for temperature) without crossing a tight polytope boundary."""
-    add_r = round(max(0.0, float(add_raw)), 4)
-    salt_r = round(max(0.0, float(salt_raw)), 4)
-    temp_r = round(float(temp_raw), 2) if temp_raw is not None else None
-
-    if constraints is None or is_point_feasible(add_r, salt_r, constraints, temperature_C=temp_r):
-        return add_r, salt_r, temp_r
-
-    # Try directional 4-decimal roundings (floor/ceil) and pick the closest strictly feasible one
-    add_cands = sorted({
-        round(max(0.0, math.floor(add_raw * 1e4) / 1e4), 4),
-        add_r,
-        round(max(0.0, math.ceil(add_raw * 1e4) / 1e4), 4),
-    })
-    salt_cands = sorted({
-        round(max(0.0, math.floor(salt_raw * 1e4) / 1e4), 4),
-        salt_r,
-        round(max(0.0, math.ceil(salt_raw * 1e4) / 1e4), 4),
-    })
-    best_pair: Optional[Tuple[float, float]] = None
-    best_dist = float("inf")
-    for ac in add_cands:
-        for sc in salt_cands:
-            if is_point_feasible(ac, sc, constraints, temperature_C=temp_r):
-                d = (ac - add_raw) ** 2 + (sc - salt_raw) ** 2
-                if d < best_dist:
-                    best_dist = d
-                    best_pair = (ac, sc)
-    if best_pair is not None:
-        return best_pair[0], best_pair[1], temp_r
-    return add_r, salt_r, temp_r
+    """Round coordinates cleanly via canonical `core.formulation_utils.round_point_preserving_feasibility`."""
+    return round_point_preserving_feasibility(
+        add_raw,
+        salt_raw,
+        constraints,
+        temperature_C=temp_raw,
+    )
 
 
 def _project_point_to_feasible(
@@ -103,7 +95,6 @@ def _project_point_to_feasible(
     if is_point_feasible(float(point[0]), float(point[1]), constraints, temperature_C=temp_val):
         return point
 
-    # Binary search t in [0, 1] for largest feasible step along center -> point
     lo, hi = 0.0, 1.0
     best = feasible_center.copy()
     for _ in range(30):
@@ -118,67 +109,242 @@ def _project_point_to_feasible(
     return best
 
 
-def _coerce_prior_observations(prior_results: Optional[Sequence[Any]]) -> List[OptimizationObservation]:
-    """Convert heterogeneous prior records (OptimizationObservation / FormulatedCellResult / dict) to slim observations."""
-    if not prior_results:
-        return []
-    observations: List[OptimizationObservation] = []
-    for item in prior_results:
-        if isinstance(item, OptimizationObservation):
-            observations.append(item.model_copy(deep=True))
-        elif isinstance(item, FormulatedCellResult):
-            obs = OptimizationObservation.from_cell_result(item)
-            # Lightweight scalar-score test fixtures leave status="pending_cycling" without a report
-            if (
-                item.analysis_report is None
-                and obs.status == "pending_cycling"
-                and obs.performance_score is not None
-                and math.isfinite(obs.performance_score)
-            ):
-                obs = obs.model_copy(update={"status": "viable", "is_viable": True})
-            observations.append(obs)
-        elif isinstance(item, dict):
-            if "objectives" in item or "is_viable" in item:
-                observations.append(OptimizationObservation.model_validate(item))
-            else:
-                cell = FormulatedCellResult.model_validate(item)
-                obs = OptimizationObservation.from_cell_result(cell)
-                if (
-                    cell.analysis_report is None
-                    and obs.status == "pending_cycling"
-                    and obs.performance_score is not None
-                    and math.isfinite(obs.performance_score)
-                ):
-                    obs = obs.model_copy(update={"status": "viable", "is_viable": True})
-                observations.append(obs)
-        else:
-            # Duck-typed fallback for lightweight mock objects in tests
-            conc = float(getattr(item, "additive_conc_mM", 0.0))
-            salt = float(getattr(item, "salt_conc_M", 2.0))
-            temp = getattr(item, "temperature_C", None)
-            raw_score = getattr(item, "performance_score", None)
-            score = float(raw_score) if (raw_score is not None and math.isfinite(float(raw_score))) else None
-            observations.append(
-                OptimizationObservation(
-                    sample_id=str(getattr(item, "sample_id", f"S{len(observations) + 1:02d}")),
-                    vial_id=getattr(item, "vial_id", None),
-                    iteration_round=int(getattr(item, "iteration_round", 0)),
-                    additive_conc_mM=conc,
-                    salt_conc_M=salt,
-                    temperature_C=float(temp) if temp is not None else None,
-                    performance_score=score,
-                    status="viable" if score is not None else "pending_cycling",
-                    is_viable=score is not None,
-                )
-            )
-    return observations
-
-
 class DoEEngine:
     """Multi-factor Design of Experiments & Bayesian Optimization generator for autonomous electrolyte optimization."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.profiles = CANONICAL_ELECTROLYTE_PROFILES
+
+    def _resolve_domain(
+        self,
+        anchor: ConcentrationAnchor,
+        *,
+        salt_range_override: Optional[Sequence[float]] = None,
+        temperature_range: Optional[Sequence[float]] = None,
+        constraints: Optional[FormulationConstraints] = None,
+        additive_stock_conc_mM: Optional[float] = None,
+        salt_stock_conc_M: Optional[float] = None,
+        total_volume_uL: float = 2000.0,
+        min_pipette_uL: float = 5.0,
+        enforce_stock_balance: Optional[bool] = None,
+        enforce_min_pipette: Optional[bool] = None,
+    ) -> Tuple[Dict[str, Any], FormulationConstraints, Optional[Tuple[float, float]]]:
+        """Resolve salt/temperature bounds and canonical `FormulationConstraints` for any DoE/BO method."""
+        if anchor.min_conc > anchor.max_conc:
+            raise ValueError(
+                f"Anchor min_conc ({anchor.min_conc}) cannot exceed max_conc ({anchor.max_conc})"
+            )
+
+        target_salt = anchor.target_electrolyte_salt
+        profile = self.profiles.get(target_salt, self.profiles["ZnSO4"])
+
+        if salt_range_override is not None:
+            salt_min, salt_max = _validate_range(salt_range_override, "salt_range_override", allow_negative=False)
+        elif constraints is not None:
+            salt_min, salt_max = float(constraints.salt_min_M), float(constraints.salt_max_M)
+        else:
+            salt_min = float(profile["molarity_range"][0])
+            salt_max = float(profile["molarity_range"][1])
+
+        temp_bounds: Optional[Tuple[float, float]] = None
+        if temperature_range is not None:
+            temp_bounds = _validate_range(temperature_range, "temperature_range", allow_negative=True)
+        elif (
+            constraints is not None
+            and constraints.include_temperature
+            and constraints.temperature_min_C is not None
+            and constraints.temperature_max_C is not None
+        ):
+            temp_bounds = (float(constraints.temperature_min_C), float(constraints.temperature_max_C))
+
+        if constraints is not None:
+            active_constraints = constraints
+        else:
+            has_stocks = additive_stock_conc_mM is not None or salt_stock_conc_M is not None
+            eff_enforce_stock = has_stocks if enforce_stock_balance is None else bool(enforce_stock_balance)
+            eff_enforce_pip = has_stocks if enforce_min_pipette is None else bool(enforce_min_pipette)
+            active_constraints = FormulationConstraints.from_anchor(
+                anchor=anchor,
+                salt_range=(salt_min, salt_max),
+                temperature_range=temp_bounds,
+                additive_stock_conc_mM=additive_stock_conc_mM,
+                salt_stock_conc_M=salt_stock_conc_M,
+                total_volume_uL=total_volume_uL,
+                min_pipette_uL=min_pipette_uL,
+                enforce_stock_balance=eff_enforce_stock,
+                enforce_min_pipette=eff_enforce_pip,
+            )
+
+        eff_add_min = float(active_constraints.additive_min_mM)
+        eff_add_max = float(active_constraints.effective_additive_max_mM)
+        if eff_add_min > eff_add_max:
+            raise ValueError(
+                f"Effective additive lower bound ({eff_add_min}) exceeds upper bound ({eff_add_max})."
+            )
+        return profile, active_constraints, temp_bounds
+
+    @staticmethod
+    def _build_parameters(
+        anchor: ConcentrationAnchor,
+        profile: Dict[str, Any],
+        active_constraints: FormulationConstraints,
+        temp_bounds: Optional[Tuple[float, float]],
+        *,
+        best_conc: Optional[float] = None,
+        is_bo: bool = False,
+    ) -> List[DoEParameter]:
+        """Construct canonical 2- or 3-factor DoEParameter descriptors from active constraints."""
+        eff_add_min = float(active_constraints.additive_min_mM)
+        eff_add_max = float(active_constraints.effective_additive_max_mM)
+        salt_min = float(active_constraints.salt_min_M)
+        salt_max = float(active_constraints.salt_max_M)
+        target_salt = anchor.target_electrolyte_salt
+        suffix = " (BO)" if is_bo else ""
+
+        add_base = best_conc if best_conc is not None else anchor.shifted_anchor_conc
+        salt_base = float(profile["default_molarity"])
+        if is_bo:
+            salt_base = min(max(salt_base, salt_min), salt_max)
+
+        parameters = [
+            DoEParameter(
+                name="additive_conc_mM",
+                display_name=f"{anchor.additive_name} Concentration{suffix}",
+                unit="mM",
+                min_val=round(eff_add_min, 4),
+                max_val=round(eff_add_max, 4),
+                baseline_val=round(min(max(add_base, eff_add_min), eff_add_max), 4),
+            ),
+            DoEParameter(
+                name="salt_conc_M",
+                display_name=f"{target_salt} Salt Concentration{suffix}",
+                unit="M",
+                min_val=round(salt_min, 4) if is_bo else salt_min,
+                max_val=round(salt_max, 4) if is_bo else salt_max,
+                baseline_val=round(salt_base, 4) if is_bo else salt_base,
+            ),
+        ]
+
+        if temp_bounds is not None:
+            t_lo, t_hi = float(temp_bounds[0]), float(temp_bounds[1])
+            t_mid = (
+                round(0.5 * (t_lo + t_hi), 2)
+                if is_bo
+                else (25.0 if t_lo <= 25.0 <= t_hi else round(0.5 * (t_lo + t_hi), 2))
+            )
+            parameters.append(
+                DoEParameter(
+                    name="temperature_C",
+                    display_name=f"Operating / Formulation Temperature{suffix}",
+                    unit="°C",
+                    min_val=t_lo,
+                    max_val=t_hi,
+                    baseline_val=float(t_mid),
+                )
+            )
+        return parameters
+
+    def _run_bayesian_plan(
+        self,
+        *,
+        anchor: ConcentrationAnchor,
+        plan_anchor: ConcentrationAnchor,
+        active_constraints: FormulationConstraints,
+        num_samples: int,
+        seed: int,
+        prior_observations: Optional[Sequence[Any]],
+        al_strategy: str,
+        objectives: Optional[List[ObjectiveSpec]],
+        iteration_round: int,
+        start_sample_index: Optional[int],
+        min_dist_norm: float,
+        kernel_factory: Optional[Callable[[int], Kernel]],
+    ) -> Tuple[
+        List[FormulationPoint],
+        List[OptimizationObservation],
+        Dict[str, Any],
+        List[str],
+        str,
+        Optional[float],
+    ]:
+        """Shared constrained BO execution path backing both `create_plan('bayesian')` and `generate_adaptive_plan`."""
+        slim_obs = coerce_observations(prior_observations)
+        resolved_objectives = (
+            objectives
+            if objectives is not None and len(objectives) > 0
+            else infer_objectives_from_observations(slim_obs)
+        )
+        eff_start_idx = (
+            start_sample_index
+            if start_sample_index is not None
+            else (len(slim_obs) + 1 if slim_obs else 1)
+        )
+
+        bo_engine = BayesianOptimizationEngine(
+            constraints=active_constraints,
+            objectives=resolved_objectives,
+            kernel_factory=kernel_factory,
+        )
+        bo_engine.tell(slim_obs, seed=seed)
+        formulations, bo_diag = bo_engine.ask(
+            batch_size=num_samples,
+            strategy=al_strategy,
+            seed=seed,
+            min_dist_norm=min_dist_norm,
+            iteration_round=iteration_round,
+            start_sample_index=eff_start_idx,
+        )
+
+        viable_priors = [o for o in slim_obs if o.status != "pending_cycling" and o.is_viable]
+        best_conc: Optional[float] = None
+        best_score: Optional[float] = bo_diag.best_viable_score
+        if viable_priors:
+            from orchestration.scoring import score_observation
+
+            def _obs_merit(obs: OptimizationObservation) -> float:
+                sc = score_observation(obs, specs=resolved_objectives)
+                return float(sc) if (sc is not None and math.isfinite(sc)) else -float("inf")
+
+            best_obs = max(viable_priors, key=_obs_merit)
+            best_conc = float(best_obs.additive_conc_mM)
+            if best_score is None:
+                m_val = _obs_merit(best_obs)
+                best_score = round(m_val, 4) if math.isfinite(m_val) else None
+
+        lower_bound = float(active_constraints.additive_min_mM)
+        upper_bound = float(active_constraints.effective_additive_max_mM)
+        ceiling = active_constraints.solubility_ceiling_mM if active_constraints.solubility_applicable else None
+
+        warnings_list: List[str] = list(bo_diag.warnings)
+        is_capped_by_solubility = bool(
+            anchor.is_capped_by_solubility
+            or (ceiling is not None and float(anchor.max_conc) > float(ceiling) + 1e-9)
+        )
+        if is_capped_by_solubility and ceiling is not None:
+            warn_msg = (
+                f"Physical guardrail active: Delaney ESOL 80% saturation ceiling ({ceiling:.2f} mM) "
+                f"hard-enforced across Bayesian Optimization search domain."
+            )
+            if warn_msg not in warnings_list:
+                warnings_list.append(warn_msg)
+
+        rationale = plan_anchor.electrolyte_adjustment_rationale
+        if is_capped_by_solubility and ceiling is not None:
+            rationale += f" [BO round {iteration_round}: Delaney ESOL ceiling {ceiling:.2f} mM enforced]"
+        if is_capped_by_solubility:
+            plan_anchor.is_capped_by_solubility = True
+
+        extra_meta: Dict[str, Any] = {
+            "iteration_round": iteration_round,
+            "best_prior_conc_mM": best_conc,
+            "best_prior_score": best_score,
+            "al_strategy": bo_diag.strategy,
+            "warnings": warnings_list,
+            "is_capped_by_solubility": is_capped_by_solubility,
+            "bounded_range_mM": [round(lower_bound, 4), round(upper_bound, 4)],
+            "bo_diagnostics": bo_diag.model_dump(),
+        }
+        return formulations, slim_obs, extra_meta, warnings_list, rationale, best_conc
 
     def create_plan(
         self,
@@ -195,150 +361,69 @@ class DoEEngine:
         salt_stock_conc_M: Optional[float] = None,
         total_volume_uL: float = 2000.0,
         min_pipette_uL: float = 5.0,
+        enforce_stock_balance: Optional[bool] = None,
+        enforce_min_pipette: Optional[bool] = None,
         prior_observations: Optional[Sequence[Any]] = None,
         al_strategy: str = "balanced",
         objectives: Optional[List[ObjectiveSpec]] = None,
         iteration_round: int = 0,
         start_sample_index: Optional[int] = None,
         min_dist_norm: float = 0.03,
-        kernel_factory: Optional[Any] = None,
+        kernel_factory: Optional[Callable[[int], Kernel]] = None,
     ) -> DoEPlan:
         """
-        Generate a complete DoEPlan for autonomous battery formulation.
-
-        Args:
-            anchor: The ConcentrationAnchor instance for the additive.
-            method: 'lhs' (Latin Hypercube), 'sobol' (Sobol QMC), 'ccd' (inscribed Central Composite Design),
-                or 'bayesian' (constrained multi-objective Bayesian Optimization).
-            num_samples: Number of samples for LHS / Sobol / Bayesian (ignored for CCD; must be > 0).
-            seed: Random seed for reproducible sampling.
-            salt_range_override: Optional custom salt concentration bounds [min, max] in M.
-            temperature_range: Optional temperature bounds [min, max] in °C (adds Factor 3).
-            ccd_center_points: Number of replicate center points for CCD (default 3, must be >= 0).
-            alpha_mode: 'face' (alpha=1.0), 'rotatable' (alpha=2^(k/4)), or 'orthogonal' (Box-Wilson orthogonal).
-            constraints: Optional shared FormulationConstraints enforcing ESOL, stock-balance, and OT-2 pipette floor.
-            additive_stock_conc_mM: Optional locked additive stock (mM) when `constraints` is not supplied.
-            salt_stock_conc_M: Optional locked salt stock (M) when `constraints` is not supplied.
-            total_volume_uL: Vial total volume (uL) used when building constraints from stock arguments.
-            min_pipette_uL: Minimum OT-2 pipette volume (uL) used when building constraints from stock arguments.
-            prior_observations: Optional prior OptimizationObservation / FormulatedCellResult records for method='bayesian'.
-            al_strategy: Acquisition policy for method='bayesian' ('balanced', 'exploration'/'fastest', 'exploitation'/'refine').
-            objectives: Optional ObjectiveSpec list for method='bayesian' (inferred automatically if omitted).
-            iteration_round: Active-learning round index for method='bayesian'.
-            start_sample_index: Optional 1-based starting sample ID index for method='bayesian'.
-            min_dist_norm: Minimum normalized Euclidean separation from prior and intra-batch points for method='bayesian'.
-            kernel_factory: Optional custom GP kernel factory hook (e.g., Stage 4 RDKit Tanimoto kernels).
-
-        Returns:
-            DoEPlan instance.
+        Generate a complete DoEPlan for autonomous battery formulation (`lhs`, `sobol`, `ccd`, or `bayesian`).
         """
-        if anchor.min_conc > anchor.max_conc:
-            raise ValueError(
-                f"Anchor min_conc ({anchor.min_conc}) cannot exceed max_conc ({anchor.max_conc})"
-            )
+        profile, active_constraints, temp_bounds = self._resolve_domain(
+            anchor,
+            salt_range_override=salt_range_override,
+            temperature_range=temperature_range,
+            constraints=constraints,
+            additive_stock_conc_mM=additive_stock_conc_mM,
+            salt_stock_conc_M=salt_stock_conc_M,
+            total_volume_uL=total_volume_uL,
+            min_pipette_uL=min_pipette_uL,
+            enforce_stock_balance=enforce_stock_balance,
+            enforce_min_pipette=enforce_min_pipette,
+        )
 
         target_salt = anchor.target_electrolyte_salt
-        profile = self.profiles.get(target_salt, self.profiles['ZnSO4'])
-
-        if salt_range_override is not None:
-            salt_min, salt_max = _validate_range(salt_range_override, "salt_range_override", allow_negative=False)
-        elif constraints is not None:
-            salt_min, salt_max = float(constraints.salt_min_M), float(constraints.salt_max_M)
-        else:
-            salt_min = float(profile['molarity_range'][0])
-            salt_max = float(profile['molarity_range'][1])
-
-        temp_bounds: Optional[Tuple[float, float]] = None
-        if temperature_range is not None:
-            temp_bounds = _validate_range(temperature_range, "temperature_range", allow_negative=True)
-        elif constraints is not None and constraints.include_temperature:
-            temp_bounds = (float(constraints.temperature_min_C), float(constraints.temperature_max_C))
-
-        if constraints is not None:
-            active_constraints = constraints
-        else:
-            has_stocks = additive_stock_conc_mM is not None or salt_stock_conc_M is not None
-            active_constraints = FormulationConstraints.from_anchor(
-                anchor=anchor,
-                salt_range=(salt_min, salt_max),
-                temperature_range=temp_bounds,
-                additive_stock_conc_mM=additive_stock_conc_mM,
-                salt_stock_conc_M=salt_stock_conc_M,
-                total_volume_uL=total_volume_uL,
-                min_pipette_uL=min_pipette_uL,
-                enforce_stock_balance=has_stocks,
-                enforce_min_pipette=has_stocks,
-            )
-
-        eff_add_min = float(active_constraints.additive_min_mM)
-        eff_add_max = float(active_constraints.effective_additive_max_mM)
-        if eff_add_min > eff_add_max:
-            raise ValueError(
-                f"Effective additive lower bound ({eff_add_min}) exceeds upper bound ({eff_add_max})."
-            )
-
-        param_additive = DoEParameter(
-            name='additive_conc_mM',
-            display_name=f"{anchor.additive_name} Concentration",
-            unit='mM',
-            min_val=round(eff_add_min, 4),
-            max_val=round(eff_add_max, 4),
-            baseline_val=round(min(max(anchor.shifted_anchor_conc, eff_add_min), eff_add_max), 4),
-        )
-
-        param_salt = DoEParameter(
-            name='salt_conc_M',
-            display_name=f"{target_salt} Salt Concentration",
-            unit='M',
-            min_val=float(active_constraints.salt_min_M),
-            max_val=float(active_constraints.salt_max_M),
-            baseline_val=float(profile['default_molarity']),
-        )
-
-        parameters = [param_additive, param_salt]
-
-        if temp_bounds is not None:
-            t_mid = 25.0 if temp_bounds[0] <= 25.0 <= temp_bounds[1] else round(0.5 * (temp_bounds[0] + temp_bounds[1]), 2)
-            param_temp = DoEParameter(
-                name='temperature_C',
-                display_name='Operating / Formulation Temperature',
-                unit='°C',
-                min_val=float(temp_bounds[0]),
-                max_val=float(temp_bounds[1]),
-                baseline_val=float(t_mid),
-            )
-            parameters.append(param_temp)
-
         method_raw = (method or "lhs").strip().lower()
         plan_warnings: List[str] = []
         extra_meta: Dict[str, Any] = {}
         slim_prior_obs: List[OptimizationObservation] = []
         plan_anchor = anchor.model_copy(deep=True)
+        rationale = plan_anchor.electrolyte_adjustment_rationale
+        best_conc: Optional[float] = None
+        is_bo = False
 
-        if method_raw in ('lhs', 'latin_hypercube', 'latin hypercube'):
-            method_canonical = 'lhs'
+        if method_raw in ("lhs", "latin_hypercube", "latin hypercube"):
+            method_canonical = "lhs"
             if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
                 raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
+            parameters = self._build_parameters(plan_anchor, profile, active_constraints, temp_bounds)
             formulations = self._generate_lhs(
                 parameters=parameters,
                 num_samples=num_samples,
                 seed=seed,
                 constraints=active_constraints,
             )
-        elif method_raw in ('sobol', 'qmc', 'quasi_random'):
-            method_canonical = 'sobol'
+        elif method_raw in ("sobol", "qmc", "quasi_random"):
+            method_canonical = "sobol"
             if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
                 raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
+            parameters = self._build_parameters(plan_anchor, profile, active_constraints, temp_bounds)
             formulations = self._generate_sobol(
                 parameters=parameters,
                 num_samples=num_samples,
                 seed=seed,
                 constraints=active_constraints,
             )
-        elif method_raw in ('ccd', 'central_composite', 'central composite'):
-            method_canonical = 'ccd'
+        elif method_raw in ("ccd", "central_composite", "central composite"):
+            method_canonical = "ccd"
             if isinstance(ccd_center_points, bool) or not isinstance(ccd_center_points, int) or ccd_center_points < 0:
                 raise ValueError(f"ccd_center_points must be a non-negative integer, got {ccd_center_points!r}")
+            parameters = self._build_parameters(plan_anchor, profile, active_constraints, temp_bounds)
             formulations, ccd_meta, ccd_warns = self._generate_ccd(
                 parameters=parameters,
                 center_points=ccd_center_points,
@@ -347,64 +432,64 @@ class DoEEngine:
             )
             extra_meta.update(ccd_meta)
             plan_warnings.extend(ccd_warns)
-        elif method_raw in ('bayesian', 'bo', 'bayesian_optimization', 'bayes'):
-            method_canonical = 'bayesian'
+        elif method_raw in ("bayesian", "bo", "bayesian_optimization", "bayes"):
+            method_canonical = "bayesian"
+            is_bo = True
             if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
                 raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
-            slim_prior_obs = _coerce_prior_observations(prior_observations)
-            resolved_objectives = (
-                objectives
-                if objectives is not None and len(objectives) > 0
-                else infer_objectives_from_observations(slim_prior_obs)
-            )
-            bo_engine = BayesianOptimizationEngine(
-                constraints=active_constraints,
-                objectives=resolved_objectives,
-                kernel_factory=kernel_factory,
-            )
-            bo_engine.tell(slim_prior_obs, seed=seed)
-            formulations, bo_diag = bo_engine.ask(
-                batch_size=num_samples,
-                strategy=al_strategy,
+            formulations, slim_prior_obs, bo_meta, bo_warns, rationale, best_conc = self._run_bayesian_plan(
+                anchor=anchor,
+                plan_anchor=plan_anchor,
+                active_constraints=active_constraints,
+                num_samples=num_samples,
                 seed=seed,
-                min_dist_norm=min_dist_norm,
+                prior_observations=prior_observations,
+                al_strategy=al_strategy,
+                objectives=objectives,
                 iteration_round=iteration_round,
                 start_sample_index=start_sample_index,
+                min_dist_norm=min_dist_norm,
+                kernel_factory=kernel_factory,
             )
-            extra_meta['bo_diagnostics'] = bo_diag.model_dump()
-            extra_meta['al_strategy'] = bo_diag.strategy
-            plan_warnings.extend(bo_diag.warnings)
+            extra_meta.update(bo_meta)
+            plan_warnings.extend(bo_warns)
+            parameters = self._build_parameters(
+                plan_anchor, profile, active_constraints, temp_bounds, best_conc=best_conc, is_bo=True
+            )
         else:
             raise ValueError(
                 f"Unsupported DoE method '{method}'. Must be 'lhs', 'sobol', 'ccd', or 'bayesian'."
             )
 
-        plan_id = f"DOE_{target_salt}_{plan_anchor.additive_name.replace(' ', '_')}_{method_canonical.upper()}_{uuid.uuid4().hex[:6]}"
+        method_tag = f"BO_R{iteration_round}" if (is_bo and iteration_round > 0) else method_canonical.upper()
+        plan_id = f"DOE_{target_salt}_{plan_anchor.additive_name.replace(' ', '_')}_{method_tag}_{uuid.uuid4().hex[:6]}"
 
         meta: Dict[str, Any] = {
-            'seed': seed,
-            'num_formulations': len(formulations),
-            'num_factors': len(parameters),
-            'target_profile': profile['display_name'],
-            'constraints': active_constraints.model_dump(),
+            "seed": seed,
+            "num_formulations": len(formulations),
+            "num_factors": len(parameters),
+            "target_profile": profile["display_name"],
+            "constraints": active_constraints.model_dump(),
         }
         meta.update(extra_meta)
         if plan_warnings:
-            meta['warnings'] = plan_warnings
+            meta["warnings"] = plan_warnings
+
+        prior_obs_field: List[Union[OptimizationObservation, FormulatedCellResult]] = list(slim_prior_obs)
 
         return DoEPlan(
             plan_id=plan_id,
             additive_name=plan_anchor.additive_name,
             target_electrolyte_salt=target_salt,
-            target_salt_default_molarity=profile['default_molarity'],
+            target_salt_default_molarity=float(profile["default_molarity"]),
             target_salt_molarity_range=[float(active_constraints.salt_min_M), float(active_constraints.salt_max_M)],
             method=method_canonical,
             anchor=plan_anchor,
             parameters=parameters,
             formulations=formulations,
-            electrolyte_adjustment_rationale=plan_anchor.electrolyte_adjustment_rationale,
+            electrolyte_adjustment_rationale=rationale,
             iteration_round=iteration_round,
-            prior_observations=slim_prior_obs,
+            prior_observations=prior_obs_field,
             metadata=meta,
         )
 
@@ -442,10 +527,7 @@ class DoEEngine:
         seed: int,
         constraints: Optional[FormulationConstraints] = None,
     ) -> List[FormulationPoint]:
-        """
-        Generate Latin Hypercube Sampling (LHS) matrix strictly respecting FormulationConstraints.
-        Preserves exact 1-sample-per-stratum marginal stratification whenever unconstrained.
-        """
+        """Generate Latin Hypercube Sampling (LHS) matrix strictly respecting FormulationConstraints."""
         has_temp = len(parameters) >= 3
         if constraints is None:
             constraints = FormulationConstraints(
@@ -494,17 +576,14 @@ class DoEEngine:
         mode = (alpha_mode or "orthogonal").strip().lower()
         n_f = 2 ** k
         n_a = 2 * k
-        if mode == 'face':
-            return 1.0, 'face'
-        if mode == 'rotatable':
-            # Exact rotatable CCD: alpha = (2^k)^(1/4) = 2^(k/4)
-            return float(2.0 ** (k / 4.0)), 'rotatable'
-        if mode == 'orthogonal':
-            # Exact single-block Box-Wilson orthogonal quadratic CCD:
-            # alpha = sqrt((sqrt(N * n_f) - n_f) / 2), where N = n_f + n_a + n_c
+        if mode == "face":
+            return 1.0, "face"
+        if mode == "rotatable":
+            return float(2.0 ** (k / 4.0)), "rotatable"
+        if mode == "orthogonal":
             n_total = n_f + n_a + center_points
             radicand = (math.sqrt(float(n_total * n_f)) - float(n_f)) / 2.0
-            return float(math.sqrt(max(radicand, 0.0))), 'orthogonal'
+            return float(math.sqrt(max(radicand, 0.0))), "orthogonal"
         raise ValueError(
             f"Unsupported CCD alpha_mode '{alpha_mode}'. Must be 'face', 'rotatable', or 'orthogonal'."
         )
@@ -516,38 +595,27 @@ class DoEEngine:
         alpha_mode: str,
         constraints: Optional[FormulationConstraints] = None,
     ) -> Tuple[List[FormulationPoint], Dict[str, Any], List[str]]:
-        """
-        Generate an inscribed Central Composite Design (CCI / CCF) matrix strictly within factor bounds.
-
-        For `alpha > 1` (rotatable and orthogonal modes), coded coordinates are divided by `alpha` so
-        axial/star points lie on `[min_val, max_val]` and factorial points lie strictly inside at
-        `mid ± half / alpha`. This keeps `face`, `orthogonal`, and `rotatable` designs mathematically
-        distinct while guaranteeing every point respects physical parameter bounds.
-        """
+        """Generate an inscribed Central Composite Design (CCI / CCF) matrix strictly within factor bounds."""
         k = len(parameters)
         alpha, canonical_mode = self._compute_ccd_alpha(k, center_points, alpha_mode)
 
-        # Factorial block (2^k points at ±1)
         bounds_arrays = [np.array([-1.0, 1.0]) for _ in range(k)]
-        grid = np.meshgrid(*bounds_arrays, indexing='xy')
+        grid = np.meshgrid(*bounds_arrays, indexing="xy")
         factorial_points = np.vstack([g.ravel() for g in grid]).T
 
-        # Axial / star points (2k points at ±alpha)
         axial_points = np.empty((2 * k, k), dtype=float)
         axial_points[0::2] = -alpha * np.eye(k)
         axial_points[1::2] = alpha * np.eye(k)
 
-        # Center points (replicated for pure error estimation)
         if center_points > 0:
-            center_points_matrix = np.zeros((center_points, k), dtype=float)
-            all_coded = np.vstack([factorial_points, axial_points, center_points_matrix])
+            all_coded = np.vstack([factorial_points, axial_points, np.zeros((center_points, k), dtype=float)])
         else:
             all_coded = np.vstack([factorial_points, axial_points])
 
         point_types = (
-            ['factorial'] * len(factorial_points)
-            + ['axial'] * len(axial_points)
-            + ['center'] * center_points
+            ["factorial"] * len(factorial_points)
+            + ["axial"] * len(axial_points)
+            + ["center"] * center_points
         )
 
         min_vals = np.array([p.min_val for p in parameters], dtype=float)
@@ -555,14 +623,12 @@ class DoEEngine:
         mids = 0.5 * (min_vals + max_vals)
         halfs = 0.5 * (max_vals - min_vals)
 
-        # Inscribed scaling: scale coded matrix by max(1.0, alpha) so all points fit strictly in [min, max]
         scale_denom = max(1.0, alpha)
         physical_points = np.clip(mids + (all_coded / scale_denom) * halfs, min_vals, max_vals)
 
         ccd_warnings: List[str] = []
         n_projected = 0
 
-        # Project any CCD points violating stock-balance / pipette constraints into the feasible polytope
         if constraints is not None and (
             (constraints.enforce_stock_balance or constraints.enforce_min_pipette)
             and (constraints.additive_stock_conc_mM is not None or constraints.salt_stock_conc_M is not None)
@@ -600,12 +666,11 @@ class DoEEngine:
 
         formulations: List[FormulationPoint] = []
         for i, (coords, p_type) in enumerate(zip(physical_points, point_types)):
-            sample_id = f"S{i+1:02d}"
+            sample_id = f"S{i + 1:02d}"
             temp_raw = float(coords[2]) if k >= 3 else None
             add_val, salt_val, temp_val = _round_point_preserving_feasibility(
                 float(coords[0]), float(coords[1]), temp_raw, constraints
             )
-
             formulations.append(
                 FormulationPoint(
                     sample_id=sample_id,
@@ -616,19 +681,19 @@ class DoEEngine:
                 )
             )
 
-        ccd_meta = {
-            'ccd_alpha_mode': canonical_mode,
-            'ccd_alpha': round(alpha, 6),
-            'ccd_inscribed_scale': round(1.0 / scale_denom, 6),
-            'ccd_center_points': center_points,
-            'ccd_projected_points': n_projected,
+        ccd_meta: Dict[str, Any] = {
+            "ccd_alpha_mode": canonical_mode,
+            "ccd_alpha": round(alpha, 6),
+            "ccd_inscribed_scale": round(1.0 / scale_denom, 6),
+            "ccd_center_points": center_points,
+            "ccd_projected_points": n_projected,
         }
         return formulations, ccd_meta, ccd_warnings
 
     def generate_adaptive_plan(
         self,
         anchor: ConcentrationAnchor,
-        prior_results: List[Any],
+        prior_results: Sequence[Any],
         num_samples: int = 3,
         iteration_round: int = 1,
         seed: int = 42,
@@ -642,214 +707,34 @@ class DoEEngine:
         salt_stock_conc_M: Optional[float] = None,
         total_volume_uL: float = 2000.0,
         min_pipette_uL: float = 5.0,
+        enforce_stock_balance: Optional[bool] = None,
+        enforce_min_pipette: Optional[bool] = None,
         min_dist_norm: float = 0.03,
-        kernel_factory: Optional[Any] = None,
+        kernel_factory: Optional[Callable[[int], Kernel]] = None,
     ) -> DoEPlan:
         """
         Generate an adaptive multi-dimensional constrained Bayesian Optimization plan
-        from prior experimental observations (replaces legacy 1D heuristic, fixing A2-01 & A2-02).
-
-        Preserves backward-compatible signature while:
-        - Optimizing jointly over `(additive_conc_mM, salt_conc_M[, temperature_C])`.
-        - Enforcing ESOL 80% ceiling, linear stock-volume balance, `5.0 uL` pipetting floor,
-          and prior + intra-batch distance exclusion.
-        - Copying `anchor` instead of mutating caller's `ConcentrationAnchor` in place.
-        - Persisting slim `OptimizationObservation`s in `prior_observations` and full
-          `BODiagnostics` in `metadata['bo_diagnostics']`.
+        from prior experimental observations by delegating directly to `create_plan(method='bayesian')`.
         """
-        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
-            raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
-
-        target_salt = anchor.target_electrolyte_salt
-        profile = self.profiles.get(target_salt, self.profiles['ZnSO4'])
-
-        if salt_range_override is not None:
-            salt_min, salt_max = _validate_range(salt_range_override, "salt_range_override", allow_negative=False)
-        elif constraints is not None:
-            salt_min, salt_max = float(constraints.salt_min_M), float(constraints.salt_max_M)
-        else:
-            salt_min = float(profile['molarity_range'][0])
-            salt_max = float(profile['molarity_range'][1])
-
-        temp_bounds: Optional[Tuple[float, float]] = None
-        if temperature_range is not None:
-            temp_bounds = _validate_range(temperature_range, "temperature_range", allow_negative=True)
-        elif constraints is not None and constraints.include_temperature:
-            temp_bounds = (float(constraints.temperature_min_C), float(constraints.temperature_max_C))
-
-        if constraints is not None:
-            active_constraints = constraints
-        else:
-            has_stocks = additive_stock_conc_mM is not None or salt_stock_conc_M is not None
-            active_constraints = FormulationConstraints.from_anchor(
-                anchor=anchor,
-                salt_range=(salt_min, salt_max),
-                temperature_range=temp_bounds,
-                additive_stock_conc_mM=additive_stock_conc_mM,
-                salt_stock_conc_M=salt_stock_conc_M,
-                total_volume_uL=total_volume_uL,
-                min_pipette_uL=min_pipette_uL,
-                enforce_stock_balance=has_stocks,
-                enforce_min_pipette=has_stocks,
-            )
-
-        slim_obs = _coerce_prior_observations(prior_results)
-        if not slim_obs:
-            return self.create_plan(
-                anchor=anchor,
-                method="bayesian",
-                num_samples=num_samples,
-                seed=seed,
-                salt_range_override=[salt_min, salt_max],
-                temperature_range=list(temp_bounds) if temp_bounds is not None else None,
-                constraints=active_constraints,
-                prior_observations=[],
-                al_strategy=al_strategy,
-                objectives=objectives,
-                iteration_round=iteration_round,
-                start_sample_index=start_sample_index or 1,
-                min_dist_norm=min_dist_norm,
-                kernel_factory=kernel_factory,
-            )
-
-        resolved_objectives = (
-            objectives
-            if objectives is not None and len(objectives) > 0
-            else infer_objectives_from_observations(slim_obs)
-        )
-
-        if start_sample_index is None:
-            start_sample_index = len(slim_obs) + 1
-
-        bo_engine = BayesianOptimizationEngine(
-            constraints=active_constraints,
-            objectives=resolved_objectives,
-            kernel_factory=kernel_factory,
-        )
-        bo_engine.tell(slim_obs, seed=seed)
-        formulations, bo_diag = bo_engine.ask(
-            batch_size=num_samples,
-            strategy=al_strategy,
+        return self.create_plan(
+            anchor=anchor,
+            method="bayesian",
+            num_samples=num_samples,
             seed=seed,
-            min_dist_norm=min_dist_norm,
+            salt_range_override=salt_range_override,
+            temperature_range=temperature_range,
+            constraints=constraints,
+            additive_stock_conc_mM=additive_stock_conc_mM,
+            salt_stock_conc_M=salt_stock_conc_M,
+            total_volume_uL=total_volume_uL,
+            min_pipette_uL=min_pipette_uL,
+            enforce_stock_balance=enforce_stock_balance,
+            enforce_min_pipette=enforce_min_pipette,
+            prior_observations=prior_results,
+            al_strategy=al_strategy,
+            objectives=objectives,
             iteration_round=iteration_round,
             start_sample_index=start_sample_index,
-        )
-
-        # Compute summary metadata from viable priors cleanly without None/NaN issues
-        viable_priors = [o for o in slim_obs if o.status != "pending_cycling" and o.is_viable]
-        best_conc: Optional[float] = None
-        best_score: Optional[float] = bo_diag.best_viable_score
-        if viable_priors:
-            def _obs_merit(o: OptimizationObservation) -> float:
-                if o.performance_score is not None and math.isfinite(o.performance_score):
-                    return float(o.performance_score)
-                act_h = o.objectives.get("active_lifespan_hours")
-                ov_mv = o.objectives.get("mean_overpotential_mv")
-                if act_h is not None and ov_mv is not None:
-                    return float(act_h) / (1.0 + max(0.0, float(ov_mv)) / 50.0)
-                return -float("inf")
-
-            best_obs = max(viable_priors, key=_obs_merit)
-            best_conc = float(best_obs.additive_conc_mM)
-            if best_score is None:
-                m_val = _obs_merit(best_obs)
-                best_score = round(m_val, 4) if math.isfinite(m_val) else None
-
-        lower_bound = float(active_constraints.additive_min_mM)
-        upper_bound = float(active_constraints.effective_additive_max_mM)
-        ceiling = active_constraints.solubility_ceiling_mM if active_constraints.solubility_applicable else None
-
-        warnings_list: List[str] = list(bo_diag.warnings)
-        is_capped_by_solubility = bool(
-            anchor.is_capped_by_solubility
-            or (ceiling is not None and float(anchor.max_conc) > float(ceiling) + 1e-9)
-        )
-        if is_capped_by_solubility and ceiling is not None:
-            warn_msg = (
-                f"Physical guardrail active: Delaney ESOL 80% saturation ceiling ({ceiling:.2f} mM) "
-                f"hard-enforced across Bayesian Optimization search domain."
-            )
-            if warn_msg not in warnings_list:
-                warnings_list.append(warn_msg)
-
-        param_additive = DoEParameter(
-            name='additive_conc_mM',
-            display_name=f"{anchor.additive_name} Concentration (BO)",
-            unit='mM',
-            min_val=round(lower_bound, 4),
-            max_val=round(upper_bound, 4),
-            baseline_val=round(
-                min(max(best_conc if best_conc is not None else anchor.shifted_anchor_conc, lower_bound), upper_bound),
-                4,
-            ),
-        )
-        param_salt = DoEParameter(
-            name='salt_conc_M',
-            display_name=f"{target_salt} Salt Concentration (BO)",
-            unit='M',
-            min_val=round(float(active_constraints.salt_min_M), 4),
-            max_val=round(float(active_constraints.salt_max_M), 4),
-            baseline_val=round(
-                min(
-                    max(float(profile['default_molarity']), float(active_constraints.salt_min_M)),
-                    float(active_constraints.salt_max_M),
-                ),
-                4,
-            ),
-        )
-        parameters = [param_additive, param_salt]
-
-        if active_constraints.include_temperature:
-            t_lo = float(active_constraints.temperature_min_C)
-            t_hi = float(active_constraints.temperature_max_C)
-            parameters.append(
-                DoEParameter(
-                    name='temperature_C',
-                    display_name='Operating / Formulation Temperature (BO)',
-                    unit='°C',
-                    min_val=t_lo,
-                    max_val=t_hi,
-                    baseline_val=round(0.5 * (t_lo + t_hi), 2),
-                )
-            )
-
-        plan_id = f"DOE_{target_salt}_{anchor.additive_name.replace(' ', '_')}_BO_R{iteration_round}_{uuid.uuid4().hex[:6]}"
-        rationale = anchor.electrolyte_adjustment_rationale
-        if is_capped_by_solubility and ceiling is not None:
-            rationale += f" [BO round {iteration_round}: Delaney ESOL ceiling {ceiling:.2f} mM enforced]"
-
-        # Copy anchor rather than mutating caller's ConcentrationAnchor in place (A2-02)
-        plan_anchor = anchor.model_copy(deep=True)
-        if is_capped_by_solubility:
-            plan_anchor.is_capped_by_solubility = True
-
-        return DoEPlan(
-            plan_id=plan_id,
-            additive_name=plan_anchor.additive_name,
-            target_electrolyte_salt=target_salt,
-            target_salt_default_molarity=profile['default_molarity'],
-            target_salt_molarity_range=[float(active_constraints.salt_min_M), float(active_constraints.salt_max_M)],
-            method="bayesian",
-            anchor=plan_anchor,
-            parameters=parameters,
-            formulations=formulations,
-            electrolyte_adjustment_rationale=rationale,
-            iteration_round=iteration_round,
-            prior_observations=slim_obs,
-            metadata={
-                'seed': seed,
-                'num_formulations': len(formulations),
-                'num_factors': len(parameters),
-                'target_profile': profile['display_name'],
-                'iteration_round': iteration_round,
-                'best_prior_conc_mM': best_conc,
-                'best_prior_score': best_score,
-                'al_strategy': bo_diag.strategy,
-                'warnings': warnings_list,
-                'is_capped_by_solubility': is_capped_by_solubility,
-                'bounded_range_mM': [round(lower_bound, 4), round(upper_bound, 4)],
-                'constraints': active_constraints.model_dump(),
-                'bo_diagnostics': bo_diag.model_dump(),
-            },
+            min_dist_norm=min_dist_norm,
+            kernel_factory=kernel_factory,
         )

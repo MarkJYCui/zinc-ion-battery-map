@@ -13,7 +13,7 @@ Covers:
 import io
 import json
 import zipfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 import pytest
 from rdkit import Chem
 
@@ -26,14 +26,9 @@ from discovery.additive_importer import (
     generate_template_xlsx,
 )
 from discovery.similarity import RDKitSimilarityEngine
-from discovery.pubchem_client import PubChemClient, reset_pubchem_cache
+from discovery.pubchem_client import PubChemClient
 
-
-@pytest.fixture(autouse=True)
-def _isolate_cache(tmp_path):
-    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
-    yield
-    reset_pubchem_cache(None)
+pytestmark = pytest.mark.unit
 
 
 def test_a4_02_template_csv_and_xlsx_roundtrip_unit_is_mM():
@@ -245,3 +240,33 @@ def test_a4_04_pre_dedup_mw_conversion_unit_separation_and_unified_descriptors()
     assert urea_cand.logp == sim_desc["logp"]
     assert urea_cand.logs == sim_desc["logs"]
     assert urea_cand.molecular_weight == sim_desc["molecular_weight"]
+
+
+def test_cq4_04_deduplicate_closes_pubchem_client_session():
+    """CQ4-04: deduplicate_and_resolve_additives must close PubChemClient via context manager."""
+    close_calls: list[bool] = []
+    orig_close = PubChemClient.close
+
+    def _spy_close(self):
+        close_calls.append(True)
+        return orig_close(self)
+
+    with patch.object(PubChemClient, "close", _spy_close), \
+         patch.object(PubChemClient, "name_to_smiles", return_value=None):
+        cands, _ = deduplicate_and_resolve_additives(
+            [{"name": "UnknownTestCompoundXYZ", "concentration": "10 mM", "salt": "2 M ZnSO4"}],
+            resolve_pubchem=True,
+        )
+    assert len(cands) == 1
+    assert len(close_calls) == 1
+
+    # Also closes cleanly if an exception interrupts resolution
+    close_calls.clear()
+    with patch.object(PubChemClient, "close", _spy_close), \
+         patch.object(PubChemClient, "name_to_smiles", side_effect=RuntimeError("pubchem fail")):
+        with pytest.raises(RuntimeError, match="pubchem fail"):
+            deduplicate_and_resolve_additives(
+                [{"name": "UnknownTestCompoundXYZ", "concentration": "10 mM", "salt": "2 M ZnSO4"}],
+                resolve_pubchem=True,
+            )
+    assert len(close_calls) == 1

@@ -18,20 +18,15 @@ Tab 4 Hardening + "Feed Result into BO Campaign Ledger (Tell)" & Tab 5 Unified B
 from __future__ import annotations
 
 import ast
-import hashlib
 import io
-import json
-import math
-import re
+import logging
 import tempfile
 import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 import numpy as np
-import pandas as pd
 import pytest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -48,92 +43,6 @@ def _snapshot_output_dirs():
 
 def _all_markdown_text(at) -> str:
     return "\n".join(str(m.value) for m in at.markdown)
-
-
-def _extract_app_helpers(*names: str) -> Dict[str, Any]:
-    """Load selected pure helper functions from app.py via AST without running Streamlit UI."""
-    src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-
-    from analysis.analyzer_cli import run_analysis
-    from map_orchestrator import MAPOrchestrator, _build_locked_constraints
-    from models import (
-        BODiagnostics,
-        CampaignResult,
-        ConcentrationAnchor,
-        DispensingSchedule,
-        DoEParameter,
-        DoEPlan,
-        ElectrochemicalAnalysisReport,
-        ElectrochemicalTechnique,
-        ElectrodeGeometry,
-        FormulatedCellResult,
-        FormulationConstraints,
-        FormulationPoint,
-        NormalizedElectrochemicalData,
-        OptimizationObservation,
-        RoboticVial,
-    )
-    from optimization.bo_engine import get_default_objectives
-    from optimization.concentration_anchor import CANONICAL_ELECTROLYTE_PROFILES
-    from optimization.dispenser import RoboticDispenserEngine
-    from ui.i18n import format_failure_mode
-
-    ns: Dict[str, Any] = {
-        "Any": Any,
-        "Dict": Dict,
-        "List": List,
-        "Optional": Optional,
-        "Sequence": Sequence,
-        "Tuple": Tuple,
-        "Path": Path,
-        "io": io,
-        "re": re,
-        "math": math,
-        "json": json,
-        "hashlib": hashlib,
-        "tempfile": tempfile,
-        "datetime": datetime,
-        "timezone": timezone,
-        "np": np,
-        "pd": pd,
-        "run_analysis": run_analysis,
-        "MAPOrchestrator": MAPOrchestrator,
-        "_build_locked_constraints": _build_locked_constraints,
-        "BODiagnostics": BODiagnostics,
-        "CampaignResult": CampaignResult,
-        "ConcentrationAnchor": ConcentrationAnchor,
-        "DispensingSchedule": DispensingSchedule,
-        "DoEParameter": DoEParameter,
-        "DoEPlan": DoEPlan,
-        "ElectrochemicalAnalysisReport": ElectrochemicalAnalysisReport,
-        "ElectrochemicalTechnique": ElectrochemicalTechnique,
-        "ElectrodeGeometry": ElectrodeGeometry,
-        "FormulatedCellResult": FormulatedCellResult,
-        "FormulationConstraints": FormulationConstraints,
-        "FormulationPoint": FormulationPoint,
-        "NormalizedElectrochemicalData": NormalizedElectrochemicalData,
-        "OptimizationObservation": OptimizationObservation,
-        "RoboticVial": RoboticVial,
-        "get_default_objectives": get_default_objectives,
-        "CANONICAL_ELECTROLYTE_PROFILES": CANONICAL_ELECTROLYTE_PROFILES,
-        "RoboticDispenserEngine": RoboticDispenserEngine,
-        "format_failure_mode": format_failure_mode,
-    }
-
-    target_set = set(names)
-    for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            t_id = None
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                t_id = node.targets[0].id
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                t_id = node.target.id
-            if t_id in target_set:
-                exec(compile(ast.get_source_segment(src, node), "app.py", "exec"), ns)
-        elif isinstance(node, ast.FunctionDef) and node.name in target_set:
-            exec(compile(ast.get_source_segment(src, node), "app.py", "exec"), ns)
-    return ns
 
 
 def _make_benchmark_csv_bytes(duration_hours: float = 80.0, short_at_hour: Optional[float] = 60.0) -> bytes:
@@ -160,73 +69,71 @@ def _make_benchmark_csv_bytes(duration_hours: float = 80.0, short_at_hour: Optio
 
 @pytest.mark.unit
 def test_tabs45_static_hygiene_and_helper_contracts():
-    src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
-    tab4_marker = src.index("# TAB 4: STEP 3 ELECTROCHEMICAL ANALYSIS")
-    tab5_marker = src.index("# TAB 5: EXPERIMENT SUMMARY & EXPORT")
-    tab4_src = src[tab4_marker:tab5_marker]
-    tab5_src = src[tab5_marker:]
+    from ui.services.bo_ledger import (
+        _build_slim_observation_from_report,
+        _count_report_data_points,
+        _extract_tell_preview_from_report,
+        _match_filename_to_vial,
+        _parse_cycler_bytes_in_temp,
+    )
+
+    ui_paths = [
+        ROOT_DIR / "app.py",
+        ROOT_DIR / "ui" / "state" / "session.py",
+        ROOT_DIR / "ui" / "state" / "caches.py",
+        ROOT_DIR / "ui" / "services" / "bo_ledger.py",
+        *sorted((ROOT_DIR / "ui" / "tabs").glob("*.py")),
+    ]
+    ui_sources = {p.name: p.read_text(encoding="utf-8") for p in ui_paths}
+    combined_src = "\n".join(ui_sources.values())
 
     # Zero deprecated APIs, hardcoded white themes, unscoped 42px uploader CSS, or stale round_1.json reads
-    assert "use_container_width" not in src
-    assert "st.components.v1.html(" not in src
-    assert 'template="plotly_white"' not in src
-    assert "max-height: 42px" not in tab4_src
-    assert 'div[data-testid="stFileUploader"]' not in tab4_src
-    assert "rgba(255, 235, 235, 0.96)" not in tab4_src
-    assert 'dispensing_schedule_round_1.json' not in tab5_src
-    assert 'doe_plan_round_1.json' not in tab5_src
+    for fname, src in ui_sources.items():
+        assert "use_container_width" not in src, f"Deprecated use_container_width in {fname}"
+        assert "st.components.v1.html(" not in src, f"Deprecated components.v1.html in {fname}"
+        assert 'template="plotly_white"' not in src, f"Hardcoded plotly_white in {fname}"
+        assert "max-height: 42px" not in src, f"Unscoped 42px uploader clamp in {fname}"
+        assert 'div[data-testid="stFileUploader"]' not in src, f"Unscoped stFileUploader CSS in {fname}"
+        assert "rgba(255, 235, 235, 0.96)" not in src, f"Hardcoded light red banner in {fname}"
+        assert "dispensing_schedule_round_1.json" not in src, f"Stale round_1 schedule read in {fname}"
+        assert "doe_plan_round_1.json" not in src, f"Stale round_1 plan read in {fname}"
 
-    # Key T13b architectural contracts present
-    assert "accept_multiple_files=True" in tab4_src
-    assert "create_cv_figure(" in tab4_src
-    assert "create_lsv_figures(" in tab4_src
-    assert "create_eis_figure(" in tab4_src
-    assert "create_dqdv_figure(" in tab4_src
-    assert 'state_key="tab5_download_center"' in tab5_src
-    assert "st.iframe(" in tab5_src
-    assert "_build_custom_bo_campaign_result(" in tab5_src
-    assert "no_html=True" in src
+    # Key T13b architectural contracts present across app & extracted modules
+    assert "accept_multiple_files=True" in combined_src
+    assert "create_cv_figure(" in combined_src
+    assert "create_lsv_figures(" in combined_src
+    assert "create_eis_figure(" in combined_src
+    assert "create_dqdv_figure(" in combined_src
+    assert 'state_key="tab5_download_center"' in combined_src
+    assert "st.iframe(" in combined_src
+    assert "_build_custom_bo_campaign_result(" in combined_src
+    assert "no_html=True" in combined_src
 
-    # Every run_analysis(...) call in app.py must pass no_html=True, sample_id=, and file_source=
-    tree = ast.parse(src)
-    run_analysis_calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "run_analysis"
-    ]
+    # Every run_analysis(...) call across app.py, ui/services/bo_ledger.py, & ui/tabs/*.py
+    # must pass no_html=True, sample_id=, and file_source=
+    run_analysis_calls: List[tuple[str, ast.Call]] = []
+    for fname, src in ui_sources.items():
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "run_analysis"
+            ):
+                run_analysis_calls.append((fname, node))
     assert len(run_analysis_calls) >= 3
-    for call_node in run_analysis_calls:
+    for fname, call_node in run_analysis_calls:
         kw_names = {kw.arg for kw in call_node.keywords if kw.arg}
         assert {"no_html", "sample_id", "file_source"}.issubset(kw_names), (
-            f"run_analysis() call at line {call_node.lineno} missing required kwargs: {kw_names}"
+            f"run_analysis() call in {fname}:{call_node.lineno} missing required kwargs: {kw_names}"
         )
-
-    # Exercise pure helpers directly
-    ns = _extract_app_helpers(
-        "_BO_PROFILE_COLUMN_SPECS",
-        "_FILENAME_VIAL_TOKEN_RE",
-        "_fmt_metric",
-        "_safe_float_or_none",
-        "_hours_to_display_time_unit",
-        "_resolve_symm_active_metric",
-        "_parse_cycler_bytes_in_temp",
-        "_count_report_data_points",
-        "_normalize_sample_token",
-        "_match_filename_to_vial",
-        "_compute_observation_score",
-        "_extract_tell_preview_from_report",
-        "_build_slim_observation_from_report",
-        "_upsert_observations_into_ledger",
-    )
 
     # 1a. Temp-file parsing preserves uploaded filename/stem & writes ZERO reports/tmp*.html
     pre_rep, pre_camp = _snapshot_output_dirs()
     csv_short = _make_benchmark_csv_bytes(duration_hours=80.0, short_at_hour=50.0)
     csv_surv = _make_benchmark_csv_bytes(duration_hours=80.0, short_at_hour=None)
 
-    rep_short, err_s, sha_s = ns["_parse_cycler_bytes_in_temp"](
+    rep_short, err_s, sha_s = _parse_cycler_bytes_in_temp(
         csv_short, "Cell_S01_ZnZn_1mA.csv", "galvanostatic_symmetric"
     )
     assert err_s is None and rep_short is not None
@@ -237,7 +144,7 @@ def test_tabs45_static_hygiene_and_helper_contracts():
     assert len(sha_s) == 64
 
     # Same filename with updated bytes MUST produce a different SHA-256 fingerprint (A8-03)
-    rep_same_name, err_u, sha_u = ns["_parse_cycler_bytes_in_temp"](
+    rep_same_name, err_u, sha_u = _parse_cycler_bytes_in_temp(
         csv_surv, "Cell_S01_ZnZn_1mA.csv", "galvanostatic_symmetric"
     )
     assert err_u is None and rep_same_name is not None
@@ -263,25 +170,25 @@ def test_tabs45_static_hygiene_and_helper_contracts():
             status="pending_cycling", is_viable=False,
         ),
     ]
-    m1 = ns["_match_filename_to_vial"]("2026_Cell_S01_ZnSO4.csv", pending_ledger, None, None)
+    m1 = _match_filename_to_vial("2026_Cell_S01_ZnSO4.csv", pending_ledger, None, None)
     assert m1 is not None and m1["sample_id"] == "S01" and m1["vial_id"] == "A1"
 
-    m2 = ns["_match_filename_to_vial"]("BioLogic_A2_symm.mpt", pending_ledger, None, None)
+    m2 = _match_filename_to_vial("BioLogic_A2_symm.mpt", pending_ledger, None, None)
     assert m2 is not None and m2["sample_id"] == "S02" and m2["vial_id"] == "A2"
 
-    m3 = ns["_match_filename_to_vial"]("R1_S04_channel3.csv", pending_ledger, None, None)
+    m3 = _match_filename_to_vial("R1_S04_channel3.csv", pending_ledger, None, None)
     assert m3 is not None and m3["sample_id"] == "R1_S04" and m3["vial_id"] == "A4"
 
     # Should NOT falsely match a random salt filename
-    m_none = ns["_match_filename_to_vial"]("ZnSO4_2M_control_blank.csv", pending_ledger, None, None)
+    m_none = _match_filename_to_vial("ZnSO4_2M_control_blank.csv", pending_ledger, None, None)
     assert m_none is None
 
     # 1c. Survivor right-censoring toggle & slim OptimizationObservation (zero raw arrays)
-    prev_surv = ns["_extract_tell_preview_from_report"](rep_same_name)
+    prev_surv = _extract_tell_preview_from_report(rep_same_name)
     assert prev_surv["default_right_censored"] is True
     assert prev_surv["is_viable"] is True
 
-    obs_cens = ns["_build_slim_observation_from_report"](
+    obs_cens = _build_slim_observation_from_report(
         report=rep_same_name,
         sample_id="S01",
         vial_id="A1",
@@ -299,7 +206,7 @@ def test_tabs45_static_hygiene_and_helper_contracts():
     obs_json = obs_cens.model_dump_json()
     assert "voltage_v" not in obs_json and "time_s" not in obs_json
 
-    obs_uncens = ns["_build_slim_observation_from_report"](
+    obs_uncens = _build_slim_observation_from_report(
         report=rep_same_name,
         sample_id="S01",
         vial_id="A1",
@@ -339,7 +246,7 @@ def test_tabs45_static_hygiene_and_helper_contracts():
             mean_nucleation_overpotential_mv=35.0,
         ),
     )
-    prev_asym = ns["_extract_tell_preview_from_report"](rep_asym)
+    prev_asym = _extract_tell_preview_from_report(rep_asym)
     assert prev_asym["extra_metrics"]["neg_log10_ce_loss"] == pytest.approx(2.0, abs=1e-3)
 
     rep_eis = ElectrochemicalAnalysisReport(
@@ -360,7 +267,7 @@ def test_tabs45_static_hygiene_and_helper_contracts():
             characteristic_frequency_hz=0.0,
         ),
     )
-    pts_eis, dur_lbl_eis, dur_val_eis = ns["_count_report_data_points"](rep_eis)
+    pts_eis, dur_lbl_eis, dur_val_eis = _count_report_data_points(rep_eis)
     assert pts_eis == 4
     assert dur_lbl_eis == "Freq Span"
     assert "Hz" in dur_val_eis
@@ -592,23 +499,17 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
 @pytest.mark.ui
 def test_tab4_multifile_tell_commit_and_native_tab3_return():
     from streamlit.testing.v1 import AppTest
+    from ui.services.bo_ledger import (
+        _extract_tell_preview_from_report,
+        _parse_cycler_bytes_in_temp,
+    )
 
     pre_rep, pre_camp = _snapshot_output_dirs()
 
-    ns = _extract_app_helpers(
-        "_BO_PROFILE_COLUMN_SPECS",
-        "_fmt_metric",
-        "_safe_float_or_none",
-        "_resolve_symm_active_metric",
-        "_parse_cycler_bytes_in_temp",
-        "_count_report_data_points",
-        "_extract_tell_preview_from_report",
-    )
-
     csv_s01 = _make_benchmark_csv_bytes(duration_hours=80.0, short_at_hour=55.0)
     csv_a2 = _make_benchmark_csv_bytes(duration_hours=90.0, short_at_hour=None)
-    rep_s01, err1, sha1 = ns["_parse_cycler_bytes_in_temp"](csv_s01, "Cell_S01_60h_short.csv", "galvanostatic_symmetric")
-    rep_a2, err2, sha2 = ns["_parse_cycler_bytes_in_temp"](csv_a2, "Channel_A2_survivor.csv", "galvanostatic_symmetric")
+    rep_s01, err1, sha1 = _parse_cycler_bytes_in_temp(csv_s01, "Cell_S01_60h_short.csv", "galvanostatic_symmetric")
+    rep_a2, err2, sha2 = _parse_cycler_bytes_in_temp(csv_a2, "Channel_A2_survivor.csv", "galvanostatic_symmetric")
     assert err1 is None and err2 is None and rep_s01 is not None and rep_a2 is not None
 
     # Step 1: Initialize Custom Mode Tab 3 with Succinic acid (3 pending vials S01/A1, S02/A2, S03/A3)
@@ -634,14 +535,14 @@ def test_tab4_multifile_tell_commit_and_native_tab3_return():
             "sha256": sha1,
             "report": rep_s01,
             "error": None,
-            "preview": ns["_extract_tell_preview_from_report"](rep_s01),
+            "preview": _extract_tell_preview_from_report(rep_s01),
         },
         {
             "filename": "Channel_A2_survivor.csv",
             "sha256": sha2,
             "report": rep_a2,
             "error": None,
-            "preview": ns["_extract_tell_preview_from_report"](rep_a2),
+            "preview": _extract_tell_preview_from_report(rep_a2),
         },
     ]
     at.session_state["custom_analysis_report"] = rep_s01
@@ -693,7 +594,7 @@ def test_tab4_multifile_tell_commit_and_native_tab3_return():
             "sha256": sha2,
             "report": rep_a2,
             "error": None,
-            "preview": ns["_extract_tell_preview_from_report"](rep_a2),
+            "preview": _extract_tell_preview_from_report(rep_a2),
         }
     ]
     at.session_state["custom_analysis_report"] = rep_a2
@@ -734,20 +635,15 @@ def test_tab5_custom_bo_dossier_lazy_downloads_and_st_iframe():
     import export_engine
     import streamlit as st
     from streamlit.testing.v1 import AppTest
+    from ui.services.bo_ledger import (
+        _build_custom_bo_campaign_result,
+        _parse_cycler_bytes_in_temp,
+    )
 
     pre_rep, pre_camp = _snapshot_output_dirs()
 
-    ns = _extract_app_helpers(
-        "_BO_PROFILE_COLUMN_SPECS",
-        "_fmt_metric",
-        "_safe_float_or_none",
-        "_resolve_symm_active_metric",
-        "_parse_cycler_bytes_in_temp",
-        "_count_report_data_points",
-        "_extract_tell_preview_from_report",
-    )
     csv_champ = _make_benchmark_csv_bytes(duration_hours=95.0, short_at_hour=None)
-    rep_champ, err_c, sha_c = ns["_parse_cycler_bytes_in_temp"](
+    rep_champ, err_c, sha_c = _parse_cycler_bytes_in_temp(
         csv_champ, "S02_champion_95h.csv", "galvanostatic_symmetric"
     )
     assert err_c is None and rep_champ is not None
@@ -847,17 +743,7 @@ def test_tab5_custom_bo_dossier_lazy_downloads_and_st_iframe():
         assert not at.exception, f"Tab 5 Custom BO Dossier (expanded downloads) raised: {at.exception}"
 
         # Verify in-memory Round 0 & Round 1 download buttons exist AND BO_Trace sheet is generated
-        ns_build = _extract_app_helpers(
-            "_BO_PROFILE_COLUMN_SPECS",
-            "_safe_float_or_none",
-            "_coerce_ledger_observations",
-            "_compute_observation_score",
-            "_merge_round_plans",
-            "_merge_round_schedules",
-            "_build_tab3_active_constraints",
-            "_build_custom_bo_campaign_result",
-        )
-        built_camp = ns_build["_build_custom_bo_campaign_result"](at.session_state)
+        built_camp = _build_custom_bo_campaign_result(at.session_state)
         assert built_camp is not None
         assert built_camp.output_dir == ""
         assert len(built_camp.formulation_plans) == 2
@@ -879,3 +765,88 @@ def test_tab5_custom_bo_dossier_lazy_downloads_and_st_iframe():
 
     post_rep, post_camp = _snapshot_output_dirs()
     assert post_rep == pre_rep and post_camp == pre_camp
+
+
+@pytest.mark.unit
+def test_cq1a_01_build_custom_bo_campaign_result_uses_generate_schedule_and_surfaces_errors(caplog):
+    """CQ1a-01: ad-hoc BO dossier must call RoboticDispenserEngine.generate_schedule and surface errors."""
+    from models import OptimizationObservation
+    from optimization.dispenser import RoboticDispenserEngine
+    from ui.services.bo_ledger import _build_custom_bo_campaign_result
+
+    build_fn = _build_custom_bo_campaign_result
+
+    # 1. Valid ad-hoc ledger with NO round_schedules -> real calculated stock volumes (not water-only)
+    ss_valid = {
+        "selected_target_salt": "ZnSO4",
+        "bo_objective_profile": "Zn||Zn",
+        "al_strategy_code": "balanced",
+        "rack_format": "24-vial rack",
+        "total_vol_ul": 2000.0,
+        "custom_additive_name": "D-Sorbitol",
+        "custom_smiles": "O[C@H]([C@@H](O)[C@H](O)[C@H](O)CO)CO",
+        "bo_campaign_ledger": [
+            OptimizationObservation(
+                sample_id="S01",
+                vial_id="A1",
+                iteration_round=0,
+                additive_conc_mM=15.0,
+                salt_conc_M=2.0,
+                objectives={"active_lifespan_hours": 120.0, "mean_overpotential_mv": 32.0},
+                performance_score=74.1,
+                status="viable",
+                is_viable=True,
+                data_origin="wet_lab",
+            ),
+            OptimizationObservation(
+                sample_id="S02",
+                vial_id="A2",
+                iteration_round=0,
+                additive_conc_mM=30.0,
+                salt_conc_M=1.5,
+                objectives={"active_lifespan_hours": 180.0, "mean_overpotential_mv": 28.0},
+                performance_score=115.4,
+                status="viable",
+                is_viable=True,
+                data_origin="wet_lab",
+            ),
+        ],
+    }
+    camp = build_fn(ss_valid)
+    assert camp is not None
+    sched = camp.dispensing_schedule
+    assert len(sched.vials) == 2
+    for vial in sched.vials:
+        assert vial.is_feasible is True
+        assert vial.additive_stock_uL > 0.0
+        assert vial.salt_stock_uL > 0.0
+        assert vial.additive_stock_uL + vial.salt_stock_uL + vial.water_uL == pytest.approx(2000.0, abs=0.1)
+
+    # 2. Capacity-overflow ValueError (25 vials on 24-vial rack) -> logs warning, surfaces warning, infeasible vials
+    ss_overflow = dict(ss_valid)
+    ss_overflow["bo_campaign_ledger"] = [
+        OptimizationObservation(
+            sample_id=f"S{idx + 1:02d}",
+            vial_id=f"V{idx + 1}",
+            iteration_round=0,
+            additive_conc_mM=10.0 + idx,
+            salt_conc_M=2.0,
+            objectives={"active_lifespan_hours": 80.0, "mean_overpotential_mv": 35.0},
+            performance_score=48.0,
+            status="viable",
+            is_viable=True,
+            data_origin="wet_lab",
+        )
+        for idx in range(25)
+    ]
+    with caplog.at_level(logging.WARNING, logger="ui.services.bo_ledger"):
+        camp_ov = build_fn(ss_overflow)
+    assert camp_ov is not None
+    assert any("Failed to generate ad-hoc dispensing schedule" in rec.message for rec in caplog.records)
+    assert any("automatic dispensing schedule generation failed" in w.lower() for w in camp_ov.dispensing_schedule.warnings)
+    assert all(v.is_feasible is False for v in camp_ov.dispensing_schedule.vials)
+
+    # 3. Unexpected programming errors must NOT be silently swallowed
+    with patch.object(RoboticDispenserEngine, "generate_schedule", side_effect=RuntimeError("unexpected boom")):
+        with pytest.raises(RuntimeError, match="unexpected boom"):
+            build_fn(ss_valid)

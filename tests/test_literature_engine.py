@@ -4,8 +4,7 @@ Phase 1A -> Phase 2 handoff integrity (deduplicated from tests/test_discovery.py
 """
 
 import io
-import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 import pytest
 
 from discovery.literature_engine import (
@@ -13,7 +12,7 @@ from discovery.literature_engine import (
     format_cli_output,
     parse_llm_response,
 )
-from discovery.pubchem_client import PubChemClient, reset_pubchem_cache
+from discovery.pubchem_client import PubChemClient
 from models import (
     CandidateMolecule,
     Concentration,
@@ -23,12 +22,7 @@ from models import (
     ZincIonBatteryContext,
 )
 
-
-@pytest.fixture(autouse=True)
-def _isolate_runtime_cache(tmp_path):
-    reset_pubchem_cache(tmp_path / "pubchem_runtime_cache.json")
-    yield
-    reset_pubchem_cache(None)
+pytestmark = pytest.mark.unit
 
 
 def test_run_demo_pipeline_uses_verified_cc_by_sample():
