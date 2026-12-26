@@ -3,10 +3,10 @@ Stage 3 Micro-Task T13b Verification Suite:
 Tab 4 Hardening + "Feed Result into BO Campaign Ledger (Tell)" & Tab 5 Unified BO Dossier:
 - Zero `reports/tmp*_dashboard.html` leaks and zero `tmp*.csv` labels (`A8-03`)
 - SHA-256 + technique upload reparse key (`A8-03`)
-- Strictly `None`-safe & `is not None` (`0.0 h` / `0.0 Hz`) Tab 4 metrics, EIS `z_real_ohm`
-  count, `min`-unit axis conversion, theme-agnostic factory delegation (`create_cv_figure`,
-  `create_lsv_figures`, `create_eis_figure`, `create_dqdv_figure`), XSS escaping, and
-  removal of Tab 4's unscoped 42 px uploader `<style>` clamp (`A8-01`, `A8-02`, `A8-05`)
+- Strictly `None`-safe & `is not None` (`0.0 h`) Tab 4 metrics, `min`-unit axis
+  conversion, theme-agnostic factory delegation (`create_cv_figure`, `create_lsv_figures`,
+  `create_dqdv_figure`), Tab 4 EIS removal + Auto-Detect EIS guard (`D1-05`, `D1-06`),
+  XSS escaping, and removal of Tab 4's unscoped 42 px uploader `<style>` clamp (`A8-01`, `A8-02`, `A8-05`)
 - Multi-file batch QA ingestion -> filename-to-vial auto-matching -> BO Tell commit
   (with Cycle-1 short overpotential masking, right-censored toggle, SHA-256 provenance,
   and slim `OptimizationObservation`) -> native 1-click return to Tab 3
@@ -98,11 +98,16 @@ def test_tabs45_static_hygiene_and_helper_contracts():
         assert "dispensing_schedule_round_1.json" not in src, f"Stale round_1 schedule read in {fname}"
         assert "doe_plan_round_1.json" not in src, f"Stale round_1 plan read in {fname}"
 
-    # Key T13b architectural contracts present across app & extracted modules
+    # Key T13b architectural contracts present across app & extracted modules (EIS UI removed in FIX-01)
+    import ui.tabs.tab4_analysis as tab4_mod
+
     assert "accept_multiple_files=True" in combined_src
     assert "create_cv_figure(" in combined_src
     assert "create_lsv_figures(" in combined_src
-    assert "create_eis_figure(" in combined_src
+    assert "create_eis_figure(" not in combined_src
+    assert "def _render_eis_panel" not in combined_src
+    assert not hasattr(tab4_mod, "_render_eis_panel")
+    assert "eis" not in tab4_mod._TECHNIQUE_KEYS
     assert "create_dqdv_figure(" in combined_src
     assert 'state_key="tab5_download_center"' in combined_src
     assert "st.iframe(" in combined_src
@@ -406,7 +411,11 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
         assert not at.exception, f"Tab 4 Full Cell None CE crashed: {at.exception}"
         assert any("dQ/dV" in str(getattr(f.layout.title, "text", "")) for f in captured_figs)
 
-        # 2c. EIS with z_real_ohm point count & characteristic_frequency_hz == 0.0 -> "0.0 Hz"
+        # 2c. Auto-Detected EIS report is intercepted by unsupported-EIS guard (no blank plot / no BO Tell)
+        tech_sb = next(sb for sb in at.selectbox if sb.key == "step3_technique_selector")
+        assert "eis" not in tech_sb.options
+        assert not any("Impedance" in str(o) or "(EIS)" in str(o) for o in tech_sb.options)
+
         rep_eis = ElectrochemicalAnalysisReport(
             sample_id="EIS_zero_hz",
             file_source="EIS_zero_hz.mpt",
@@ -428,12 +437,58 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
         captured_figs.clear()
         at.session_state["custom_analysis_report"] = rep_eis
         at.run()
-        assert not at.exception, f"Tab 4 EIS crashed: {at.exception}"
-        eis_md = _all_markdown_text(at)
-        assert "Data Points: <b class=\"banner-metric\">5</b>" in eis_md
-        eis_metrics = {m.label: m.value for m in at.metric}
-        assert any(v == "0.0 Hz" for v in eis_metrics.values())
-        assert len(captured_figs) >= 1
+        assert not at.exception, f"Tab 4 EIS guard crashed: {at.exception}"
+        assert len(captured_figs) == 0, "Unsupported EIS report must not render a blank generic or Nyquist plot"
+        assert any("ZView" in str(w.value) and "RelaxIS" in str(w.value) for w in at.warning)
+        assert any("BO Studio" in str(i.value) and "R_ct" in str(i.value) for i in at.info)
+        assert not any(b.key == "btn_tab4_tell_commit_single" for b in at.button)
+
+        # Also guard reports with technique == "eis" even when report.eis is None
+        rep_eis_marker_only = ElectrochemicalAnalysisReport(
+            sample_id="EIS_marker_only",
+            file_source="EIS_marker_only.dta",
+            technique=ElectrochemicalTechnique.EIS,
+            geometry=ElectrodeGeometry(area_cm2=1.13),
+            processed_data=NormalizedElectrochemicalData(),
+            eis=None,
+        )
+        captured_figs.clear()
+        at.session_state["custom_analysis_report"] = rep_eis_marker_only
+        at.run()
+        assert not at.exception
+        assert len(captured_figs) == 0
+        assert any("ZView" in str(w.value) and "EIS_marker_only.dta" in str(w.value) for w in at.warning)
+        assert not any(b.key == "btn_tab4_tell_commit_single" for b in at.button)
+
+        # Batch QA flags EIS file as unsupported and excludes it from Batch Tell commit
+        at.session_state["custom_analysis_batch"] = [
+            {
+                "filename": "S01_c1_short.csv",
+                "sha256": "a" * 64,
+                "report": rep_c1_short,
+                "error": None,
+                "preview": None,
+            },
+            {
+                "filename": "EIS_zero_hz.mpt",
+                "sha256": "b" * 64,
+                "report": rep_eis,
+                "error": None,
+                "preview": None,
+            },
+        ]
+        at.session_state["tab4_active_batch_idx"] = 0
+        at.session_state["custom_analysis_report"] = rep_c1_short
+        at.run()
+        assert not at.exception
+        qa_df = at.dataframe[0].value
+        eis_qa_row = qa_df[qa_df["File"] == "EIS_zero_hz.mpt"].iloc[0]
+        assert eis_qa_row["Technique"] == "EIS"
+        assert eis_qa_row["Primary Metric"] == "N/A"
+        assert "ZView" in str(eis_qa_row["QA Flags"])
+        # Batch Tell button must NOT appear since only 1 supported (non-EIS) file exists in batch
+        assert not any(b.key == "btn_tab4_tell_commit_batch" for b in at.button)
+        at.session_state["custom_analysis_batch"] = []
 
         # 2d. LSV & CV factory delegation
         rep_lsv = ElectrochemicalAnalysisReport(

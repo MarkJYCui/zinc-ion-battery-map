@@ -331,7 +331,7 @@ def test_ui_sidebar_unified_controls_credits_and_demo_tab_visibility():
     2. Unified Sidebar unlocks Target Electrolyte, Objective Profile, DoE/BO, and OT-2 rack controls
        in Custom Mode while keeping Demo-only simulation knobs (`closed_loop_iterations`, `bo_oracle_seed`)
        strictly scoped to Demo Mode and keeping Gemini API key out of the sidebar in both modes.
-    3. Sidebar logo & tech stack badges render cleanly with no raw CSS leakage or dead external link cards.
+    3. Sidebar logo renders cleanly with no Credits/Tech Stack card, raw CSS leakage, or dead link cards.
     4. 'Automated Experiment Run' tab (`tab_run`) is visible ONLY in Demo Mode.
     """
     from localization import get_text
@@ -347,14 +347,21 @@ def test_ui_sidebar_unified_controls_credits_and_demo_tab_visibility():
     assert "closed_loop_iterations" not in slider_keys_custom
     assert not any("gemini" in (ti.key or "").lower() for ti in at.sidebar.text_input)
 
-    # Credits & logo hygiene
+    # Sidebar logo hygiene & Credits/Tech Stack removal (D1-01)
     sidebar_md = "\n".join(str(m.value) for m in at.sidebar.markdown)
     assert "https://github.com" not in sidebar_md
     assert "https://share.streamlit.io" not in sidebar_md
     assert "sidebar-link-card" not in sidebar_md
     assert "@media (prefers-color-scheme: dark)" not in sidebar_md
-    for token in ("RDKit", "OT-2", "Gemini AI", "PubChem", "Plotly", "Pydantic v2", "Streamlit"):
-        assert token in sidebar_md
+    for removed_token in (
+        "sidebar-credits-box",
+        "tech-icon-grid",
+        "tech-pill",
+        "Project Credits",
+        "Core Technologies",
+        "Mark Cui",
+    ):
+        assert removed_token not in sidebar_md
 
     # Automated Experiment Run tab hidden in Custom Mode; top-level tabs have no 'Step '
     tab_run_en = get_text("tab_run", lang="en")
@@ -1110,10 +1117,11 @@ def test_ui_tab4_cycler_uploads_xlsx_mpr_mpt_and_demo_benchmark():
     assert len(at_demo.exception) == 0
 
 
-def test_ui_tab4_first_class_cv_lsv_eis_fullcell_dqdv_and_trilingual():
+def test_ui_tab4_first_class_cv_lsv_eis_guard_fullcell_dqdv_and_trilingual():
     """
-    Verify dedicated first-class Tab 4 views for CV, LSV, EIS, and Full Cell (including lazy
-    `tab4_dqdv_exp` dQ/dV differential capacity expander) plus EN/FR/ZH rendering.
+    Verify dedicated first-class Tab 4 views for CV, LSV, and Full Cell (including lazy
+    `tab4_dqdv_exp` dQ/dV differential capacity expander), EIS removal from the selector
+    plus Auto-Detect EIS guard (no blank generic plot or BO Tell panel), and EN/FR/ZH rendering.
     """
     from localization import get_text
 
@@ -1195,7 +1203,11 @@ def test_ui_tab4_first_class_cv_lsv_eis_fullcell_dqdv_and_trilingual():
     lsv_vals = [m.value for m in at.metric]
     assert any("-0.095 V" in v for v in lsv_vals) and any("118.5 mV/dec" in v for v in lsv_vals)
 
-    # 3. EIS report
+    # 3. EIS removed from Tab 4 selector & auto-detected EIS report shows localized unsupported notice
+    tech_sb = next(sb for sb in at.selectbox if sb.key == "step3_technique_selector")
+    assert "eis" not in tech_sb.options
+    assert not any("Impedance" in str(o) or "(EIS)" in str(o) for o in tech_sb.options)
+
     eis_report = ElectrochemicalAnalysisReport(
         sample_id="EIS_Sample",
         file_source="eis_spec.dta",
@@ -1226,8 +1238,41 @@ def test_ui_tab4_first_class_cv_lsv_eis_fullcell_dqdv_and_trilingual():
     at.session_state["custom_analysis_report"] = eis_report
     at.run()
     assert len(at.exception) == 0
-    eis_vals = [m.value for m in at.metric]
-    assert any("2.25 Ω" in v for v in eis_vals) and any("26.25 Ω" in v for v in eis_vals)
+    assert len(at.get("plotly_chart")) == 0
+    assert not any("2.25 Ω" in m.value for m in at.metric)
+    assert not any(b.key == "btn_tab4_tell_commit_single" for b in at.button)
+    assert any("ZView" in str(w.value) and "RelaxIS" in str(w.value) for w in at.warning)
+    assert any("BO Studio" in str(i.value) for i in at.info)
+
+    # Verify localized unsupported-EIS notice across FR and ZH
+    for lang in ("fr", "zh"):
+        next(sb for sb in at.sidebar.selectbox if sb.key == "app_language").set_value(lang).run()
+        assert len(at.exception) == 0
+        assert len(at.get("plotly_chart")) == 0
+        assert any("ZView" in str(w.value) and "RelaxIS" in str(w.value) for w in at.warning)
+        assert any("R_ct" in str(i.value) for i in at.info)
+    next(sb for sb in at.sidebar.selectbox if sb.key == "app_language").set_value("en").run()
+
+    # Auto-Detect upload of an EIS CSV triggers the same unsupported-EIS guard end-to-end
+    eis_csv = (
+        "freq/Hz,Re(Z)/Ohm,-Im(Z)/Ohm\n"
+        "100000,2.25,0.10\n"
+        "10000,4.50,2.50\n"
+        "1000,8.00,6.50\n"
+        "100,14.00,9.00\n"
+        "10,22.00,5.20\n"
+        "1,28.50,0.40\n"
+    ).encode("utf-8")
+    at_eis_up = _new_app()
+    _goto_tab(at_eis_up, "analysis")
+    next(u for u in at_eis_up.file_uploader if u.key == "uploader_step3_cycler_file").upload(
+        "auto_detected_eis.csv", eis_csv
+    ).run()
+    assert len(at_eis_up.exception) == 0
+    assert len(at_eis_up.get("plotly_chart")) == 0
+    assert not any(b.key == "btn_tab4_tell_commit_single" for b in at_eis_up.button)
+    assert any("ZView" in str(w.value) and "auto_detected_eis.csv" in str(w.value) for w in at_eis_up.warning)
+    assert any("BO Studio" in str(i.value) for i in at_eis_up.info)
 
     # 4. Full Cell report + lazy dQ/dV differential capacity expander
     fc_report = ElectrochemicalAnalysisReport(

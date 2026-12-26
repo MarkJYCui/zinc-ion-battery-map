@@ -1,4 +1,4 @@
-"""Sidebar configuration, mode switching, BO/hardware controls, and credits renderer."""
+"""Sidebar configuration, mode switching, and BO/hardware controls."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from ui.state import (
     _sync_mode_namespaces,
     retain_localized_widget_keys,
 )
-from ui.tabs.shared import SidebarContext, render_sidebar_credits_card
+from ui.tabs.shared import SidebarContext
 
 _DEFAULT_ASSETS_DIR = Path(__file__).resolve().parent.parent.parent / "assets"
 _LANG_OPTIONS: Tuple[str, ...] = ("en", "fr", "zh")
@@ -377,9 +377,6 @@ def render_sidebar(*, assets_dir: Optional[Path] = None) -> SidebarContext:
             bo_enforce_stock_balance,
             bo_enforce_min_pipette,
         ) = _render_sidebar_hardware_controls()
-
-        st.markdown("---")
-        render_sidebar_credits_card()
 
     return SidebarContext(
         cur_lang=cur_lang,

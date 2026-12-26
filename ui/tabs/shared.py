@@ -40,125 +40,6 @@ _ABSTRACT_SALT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# (label, tooltip, viewBox, width, height, ((fill, d), ...))
-_SIDEBAR_TECH_PILLS: Tuple[
-    Tuple[str, str, str, int, int, Tuple[Tuple[str, str], ...]],
-    ...,
-] = (
-    (
-        "RDKit",
-        "RDKit Chemoinformatics & Delaney ESOL",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#00A896",
-                "M19 19a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 .59-1.41L9 4.17V3a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1.17l3.41 3.42A2 2 0 0 1 19 9v10zm-9-13.59L6.59 8.83A.5.5 0 0 0 6.41 9.17V19a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V9.17a.5.5 0 0 0-.18-.34L14 5.41V4h-4v1.41z",
-            ),
-        ),
-    ),
-    (
-        "OT-2",
-        "Opentrons OT-2 Liquid Handling Automation",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#02C39A",
-                "M12 2a2 2 0 0 1 2 2v2h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4V4a2 2 0 0 1 2-2zm-1 6H6v4h5V8zm7 0h-5v4h5V8zM6 14v4h5v-4H6zm7 0v4h5v-4h-5z",
-            ),
-        ),
-    ),
-    (
-        "Gemini AI",
-        "Google Gemini LLM Literature & PDF Extraction",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#8E75B2",
-                "M12 2C12 7.52 16.48 12 22 12C16.48 12 12 16.48 12 22C12 16.48 7.52 12 2 12C7.52 12 12 7.52 12 2Z",
-            ),
-        ),
-    ),
-    (
-        "PubChem",
-        "NCBI PubChem REST PUG Structure & Similarity API",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#2B7BBA",
-                "M12 2l8.66 5v10L12 22l-8.66-5V7L12 2zm0 2.31L5.34 8.15v7.7L12 19.69l6.66-3.84v-7.7L12 4.31zm0 2.69a5 5 0 1 1 0 10 5 5 0 0 1 0-10zm0 2a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
-            ),
-        ),
-    ),
-    (
-        "Plotly",
-        "Plotly Interactive Visualizations",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#636EFA",
-                "M3 3v18h18v-2H5V3H3zm4 14h2v-5H7v5zm4 0h2V7h-2v10zm4 0h2v-8h-2v8z",
-            ),
-        ),
-    ),
-    (
-        "Pydantic v2",
-        "Pydantic v2 Schema Validation",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#E92063",
-                "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z",
-            ),
-        ),
-    ),
-    (
-        "NumPy / Pandas",
-        "NumPy & Pandas Electrochemical Signal Processing",
-        "0 0 24 24",
-        16,
-        16,
-        (
-            (
-                "#4DABCF",
-                "M4 4h6v6H4V4zm10 0h6v6h-6V4zM4 14h6v6H4v-6zm10 0h6v6h-6v-6z",
-            ),
-        ),
-    ),
-    (
-        "Streamlit",
-        "Streamlit Dashboard Framework",
-        "7 4 19 11",
-        18,
-        11,
-        (
-            (
-                "#FF4B4B",
-                "M16.8193 10.7723L13.7268 9.19202L8.35854 6.44935C8.35363 6.44461 8.34383 6.44461 8.33893 6.44461C8.14292 6.35461 7.94201 6.54409 8.01552 6.73356L10.7508 13.4775L10.7513 13.4789C10.7543 13.4856 10.7567 13.4922 10.7597 13.4988C10.8719 13.7504 11.1169 13.9057 11.3835 13.9668C11.406 13.9716 11.4221 13.9759 11.4492 13.9811C11.4761 13.9869 11.5138 13.9948 11.5462 13.9972C11.5515 13.9976 11.5564 13.9976 11.5618 13.9981H11.5658C11.5697 13.9986 11.5736 13.9986 11.5775 13.9991H11.5829C11.5863 13.9995 11.5903 13.9995 11.5937 13.9995H11.6001C11.604 14 11.6079 14 11.6118 14H22.0352C22.0768 14 22.1175 13.9981 22.1567 13.9943C22.1694 13.9929 22.1817 13.9915 22.1939 13.9901C22.1954 13.9896 22.1974 13.9896 22.1988 13.9891C22.2072 13.9882 22.2155 13.9867 22.2238 13.9853C22.2361 13.9839 22.2483 13.9815 22.2606 13.9792C22.2851 13.9739 22.2962 13.9702 22.3295 13.9591C22.3627 13.9481 22.4179 13.9287 22.4525 13.9126C22.487 13.8965 22.511 13.8811 22.5399 13.8636C22.5757 13.8418 22.6097 13.8195 22.6442 13.7945C22.6591 13.7835 22.6693 13.7764 22.68 13.7665L22.6742 13.7632L16.8193 10.7723Z",
-            ),
-            (
-                "#BD1E2C",
-                "M25.2891 6.4494H25.2842L19.9139 9.19208L22.8992 13.4899L25.6277 6.73362V6.72414C25.6963 6.52519 25.4856 6.34519 25.2891 6.4494",
-            ),
-            (
-                "#FF7C7C",
-                "M17.1055 5.14529C16.9683 4.95155 16.6694 4.95155 16.5371 5.14529L13.7268 9.19205L16.8194 10.7723L22.6801 13.7664C22.7169 13.7316 22.7464 13.6977 22.7776 13.6618C22.8217 13.6092 22.8629 13.5529 22.8991 13.4899L19.9139 9.19205L17.1055 5.14529Z",
-            ),
-        ),
-    ),
-)
-
 
 @dataclass(frozen=True)
 class SidebarContext:
@@ -356,49 +237,6 @@ def render_gemini_status_banner(has_gemini: bool, cur_model: str, *, popover_sty
             bold=not popover_style,
             bg_alpha=0.12,
         )
-
-
-def build_sidebar_credits_html() -> str:
-    """Build the data-driven Sidebar Credits & Core Tech Stack card HTML."""
-    pill_parts = []
-    for label, tooltip, view_box, width, height, paths in _SIDEBAR_TECH_PILLS:
-        paths_html = "".join(f'<path fill="{fill}" d="{d}"/>' for fill, d in paths)
-        pill_parts.append(
-            f'<div class="tech-pill" title="{escape_html(tooltip)}">'
-            f'<svg viewBox="{view_box}" width="{width}" height="{height}" '
-            f'style="min-width: {width}px; margin-right: 5px;">{paths_html}</svg>'
-            f"<span>{escape_html(label)}</span>"
-            f"</div>"
-        )
-    pills_html = "".join(pill_parts)
-    return (
-        '<div class="sidebar-credits-box">'
-        f'<div style="margin-bottom: 5px;"><strong>{escape_html(tr("author_label"))}</strong>: <strong>Mark Cui</strong></div>'
-        '<div style="margin-bottom: 6px;">'
-        f'<div><strong>{escape_html(tr("partner_label"))}</strong>:</div>'
-        '<div style="padding-left: 10px; line-height: 1.45; margin-top: 2px;">'
-        "<div>• <strong>Gemini 3.8 Flash</strong></div>"
-        "<div>• <strong>Gemini 3.1 Pro</strong></div>"
-        "<div>• <strong>Gemini 4 Argon</strong></div>"
-        "</div>"
-        "</div>"
-        f'<div style="margin-bottom: 10px;"><strong>{escape_html(tr("platform_label"))}</strong>: Google Antigravity &amp; VS Code</div>'
-        f'<div style="font-weight: 600; margin-bottom: 6px; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.4px;">'
-        f'{escape_html(tr("core_tech_label"))}</div>'
-        f'<div class="tech-icon-grid">{pills_html}</div>'
-        "</div>"
-    )
-
-
-def render_sidebar_credits_card() -> None:
-    """Render the Sidebar Project Credits & Core Technologies card."""
-    header_txt = tr("credits_header")
-    prefix = "" if header_txt.startswith("👨‍🔬") else "👨‍🔬 "
-    st.markdown(
-        f'<div class="sidebar-section-title">{prefix}{escape_html(header_txt)}</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(build_sidebar_credits_html(), unsafe_allow_html=True)
 
 
 def render_experiment_setup_banner(
@@ -1162,7 +1000,6 @@ __all__ = [
     "build_doe_rationale_card_html",
     "build_hero_winner_card_html",
     "build_literature_paper_card_view",
-    "build_sidebar_credits_html",
     "build_tech_file_banner_html",
     "format_baseline_salt_html",
     "format_extraction_method_badge",
@@ -1181,7 +1018,6 @@ __all__ = [
     "render_ot2_download_buttons",
     "render_pagination_bar",
     "render_section_title",
-    "render_sidebar_credits_card",
     "render_stage_metric_card",
     "render_tech_file_banner",
 ]

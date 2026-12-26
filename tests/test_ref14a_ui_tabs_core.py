@@ -20,7 +20,6 @@ from ui.tabs import (
     build_batch_pdf_card_html,
     build_hero_winner_card_html,
     build_literature_paper_card_view,
-    build_sidebar_credits_html,
     format_baseline_salt_html,
     format_extraction_method_badge,
     format_reported_concentration_html,
@@ -91,11 +90,18 @@ def test_ref14a_shared_badges_credits_and_hero_card_escaping():
     assert "ZnSO₄" in format_baseline_salt_html("2 M ZnSO4")
     assert "badge-amber" in format_baseline_salt_html("Unspecified / Not reported")
 
-    credits_html = build_sidebar_credits_html()
-    assert 'class="sidebar-credits-box"' in credits_html
-    assert 'class="tech-icon-grid"' in credits_html
-    for tech in ("RDKit", "OT-2", "Gemini AI", "PubChem", "Plotly", "Pydantic v2", "NumPy / Pandas", "Streamlit"):
-        assert tech in credits_html
+    import ui.styles as styles_mod
+    import ui.tabs as ui_tabs_mod
+    import ui.tabs.shared as shared_mod
+
+    # Sidebar Credits helpers, pills, and exclusive CSS rules are cleanly removed (D1-01)
+    assert not hasattr(shared_mod, "build_sidebar_credits_html")
+    assert not hasattr(shared_mod, "render_sidebar_credits_card")
+    assert not hasattr(shared_mod, "_SIDEBAR_TECH_PILLS")
+    assert not hasattr(ui_tabs_mod, "build_sidebar_credits_html")
+    assert not hasattr(ui_tabs_mod, "render_sidebar_credits_card")
+    for removed_css in (".sidebar-credits-box", ".sidebar-section-title", ".tech-icon-grid", ".tech-pill"):
+        assert removed_css not in styles_mod.CUSTOM_CSS
 
     hero_html = build_hero_winner_card_html(
         sample_id='S01<script>1</script>',

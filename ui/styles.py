@@ -144,7 +144,7 @@ CUSTOM_CSS: str = """
     }
 
     /* Adaptive Metric Cards, Hero Typography & Badges */
-    .metric-card, .metric-card-hero, .callout-box, .stage1-card, .stage2-card, .tech-pill {
+    .metric-card, .metric-card-hero, .callout-box, .stage1-card, .stage2-card {
         background: rgba(128, 128, 128, 0.08) !important;
         color: inherit !important;
     }
@@ -248,33 +248,12 @@ CUSTOM_CSS: str = """
     .stage1-title, .stage2-title { margin-top: 0; color: inherit !important; font-weight: 700; }
     .stage-desc { font-size: 0.85rem; color: inherit !important; }
 
-    /* Sidebar Logo, Credits & Tech Stack Pills */
+    /* Sidebar Logo */
     .sidebar-logo-container { width: 100%; margin-bottom: 12px; color: inherit !important; }
     .sidebar-logo-container svg { width: 100%; height: auto; display: block; color: inherit !important; }
     .sidebar-logo-container :is(text, tspan, .logo-title-zib, .logo-title-map, .logo-badge-txt, .logo-sub-txt) {
         fill: currentColor !important;
         color: inherit !important;
-    }
-    .sidebar-section-title { font-size: 0.96rem; font-weight: 700; margin: 18px 0 8px 0; color: inherit !important; letter-spacing: 0.2px; }
-    .sidebar-credits-box {
-        background: rgba(128, 128, 128, 0.06) !important;
-        border: 1px solid rgba(128, 128, 128, 0.2);
-        border-radius: 8px;
-        padding: 12px 14px;
-        font-size: 0.86rem;
-        margin-bottom: 12px;
-        color: inherit !important;
-    }
-    .sidebar-credits-box :is(strong, div) { color: inherit !important; }
-    .tech-icon-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 8px; }
-    .tech-pill {
-        display: flex;
-        align-items: center;
-        border: 1px solid rgba(128, 128, 128, 0.2);
-        padding: 5px 8px;
-        border-radius: 6px;
-        font-size: 0.78rem;
-        font-weight: 600;
     }
 
     /* Step 1: Batch PDF & Online Search Action Rows (13" & 31" Screen Alignment) */

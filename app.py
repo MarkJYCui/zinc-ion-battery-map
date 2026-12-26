@@ -42,7 +42,7 @@ inject_global_styles()
 init_session_state()
 
 # -----------------------------------------------------------------------------
-# Sidebar: Configuration, Automation Parameters & Project Credits
+# Sidebar: Configuration & Automation Parameters
 # -----------------------------------------------------------------------------
 sidebar_ctx = render_sidebar()
 

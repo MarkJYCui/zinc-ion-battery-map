@@ -15,7 +15,6 @@ from analysis.visualization import (
     create_asymmetric_figures,
     create_cv_figure,
     create_dqdv_figure,
-    create_eis_figure,
     create_full_cell_figures,
     create_generic_figures,
     create_lsv_figures,
@@ -68,7 +67,6 @@ _TECHNIQUE_KEYS: Tuple[str, ...] = (
     "galvanostatic_full_cell",
     "cv",
     "lsv",
-    "eis",
 )
 
 
@@ -81,8 +79,26 @@ def _get_technique_labels() -> Dict[str, str]:
         "galvanostatic_full_cell": tr("technique_full_cell"),
         "cv": tr("technique_cv"),
         "lsv": tr("technique_lsv"),
-        "eis": tr("technique_eis"),
     }
+
+
+def _is_unsupported_eis_report(report: Optional[ElectrochemicalAnalysisReport]) -> bool:
+    """Return True when a parsed report represents EIS raw data (unsupported in Tab 4)."""
+    if report is None:
+        return False
+    tech_str = report.technique.value if hasattr(report.technique, "value") else str(report.technique)
+    return bool(getattr(report, "eis", None) is not None or str(tech_str).strip().lower() == "eis")
+
+
+def _render_unsupported_eis_notice(active_report: ElectrochemicalAnalysisReport) -> None:
+    """Render localized unsupported-EIS guard directing users to ZView/RelaxIS and Tab 3 BO Studio."""
+    raw_name = str(active_report.file_source or active_report.sample_id or "EIS")
+    safe_name = raw_name.replace("`", "'").replace("\n", " ").replace("\r", " ")
+    st.warning(
+        tr("tab4_eis_unsupported_warning", filename=safe_name),
+        title=tr("tab4_eis_unsupported_title"),
+    )
+    st.info(tr("tab4_eis_unsupported_bo_info"))
 
 
 # -----------------------------------------------------------------------------
@@ -402,7 +418,11 @@ def _render_tab4_bo_tell_panel(
             f"(Provenance SHA-256: `{active_sha256[:12]}…`)"
         )
 
-        valid_batch = [item for item in (parsed_batch or []) if item.get("report") is not None]
+        valid_batch = [
+            item
+            for item in (parsed_batch or [])
+            if item.get("report") is not None and not _is_unsupported_eis_report(item.get("report"))
+        ]
         if len(valid_batch) > 1:
             _render_tab4_batch_tell_section(
                 ss=ss,
@@ -495,15 +515,29 @@ def _ingest_uploaded_cycler_files(
     st.session_state["custom_analysis_batch"] = new_batch
     st.session_state["uploaded_cycler_fingerprint"] = batch_fingerprint
 
-    first_valid = next((it for it in new_batch if it.get("report") is not None), None)
+    first_supported = next(
+        (
+            it
+            for it in new_batch
+            if it.get("report") is not None and not _is_unsupported_eis_report(it.get("report"))
+        ),
+        None,
+    )
+    first_valid = first_supported or next((it for it in new_batch if it.get("report") is not None), None)
     if first_valid is not None:
         st.session_state["custom_analysis_report"] = first_valid["report"]
         st.session_state["tab4_active_batch_idx"] = new_batch.index(first_valid)
         if len(new_batch) == 1:
-            st.success(f"Successfully parsed and analyzed {first_valid['filename']}!")
+            if first_supported is not None:
+                st.success(f"Successfully parsed and analyzed {first_valid['filename']}!")
         else:
-            n_ok = sum(1 for it in new_batch if it.get("report") is not None)
-            st.success(f"Successfully parsed {n_ok}/{len(new_batch)} cycler files for batch QA review.")
+            n_ok = sum(
+                1
+                for it in new_batch
+                if it.get("report") is not None and not _is_unsupported_eis_report(it.get("report"))
+            )
+            if n_ok > 0:
+                st.success(f"Successfully parsed {n_ok}/{len(new_batch)} cycler files for batch QA review.")
     else:
         st.session_state["custom_analysis_report"] = None
 
@@ -539,6 +573,20 @@ def _build_batch_qa_rows(
             )
             continue
 
+        if _is_unsupported_eis_report(it_rep):
+            qa_rows.append(
+                {
+                    "File": item["filename"],
+                    "Technique": "EIS",
+                    "Matched Sample": it_match["sample_id"] if it_match else it_rep.sample_id,
+                    "Vial": it_match["vial_id"] if it_match else "—",
+                    "Primary Metric": "N/A",
+                    "Secondary Metric": "N/A",
+                    "QA Flags": tr("tab4_eis_unsupported_qa_flag"),
+                }
+            )
+            continue
+
         flags_txt = "; ".join(it_prev["qa_warnings"]) if (it_prev and it_prev["qa_warnings"]) else "OK"
         qa_rows.append(
             {
@@ -552,6 +600,16 @@ def _build_batch_qa_rows(
             }
         )
     return qa_rows
+
+
+def _format_batch_file_option(item: Dict[str, Any]) -> str:
+    """Format an uploaded batch file entry for Tab 4's active-file inspection selectbox."""
+    fname = str(item["filename"])
+    if _is_unsupported_eis_report(item.get("report")):
+        return f"{fname} (EIS — {tr('tab4_eis_unsupported_title')})"
+    prev = item.get("preview")
+    profile = prev["suggested_profile"] if prev else "Parsed"
+    return f"{fname} ({profile})"
 
 
 def _render_batch_qa_summary(
@@ -599,10 +657,7 @@ def _render_batch_qa_summary(
                     "Inspect Analyzed File",
                     options=valid_indices,
                     index=valid_indices.index(cur_idx),
-                    format_func=lambda idx: (
-                        f"{parsed_batch[idx]['filename']} "
-                        f"({parsed_batch[idx]['preview']['suggested_profile'] if parsed_batch[idx].get('preview') else 'Parsed'})"
-                    ),
+                    format_func=lambda idx: _format_batch_file_option(parsed_batch[idx]),
                     key="tab4_active_batch_file_select",
                 )
             )
@@ -636,7 +691,7 @@ def _resolve_active_report(
 
 
 # -----------------------------------------------------------------------------
-# 6-Technique Analysis Panels + Generic Fallback
+# 5-Technique Analysis Panels + Generic Fallback
 # -----------------------------------------------------------------------------
 
 
@@ -1085,56 +1140,6 @@ def _render_lsv_panel(active_report: ElectrochemicalAnalysisReport) -> None:
         )
 
 
-def _render_eis_panel(
-    active_report: ElectrochemicalAnalysisReport,
-    *,
-    safe_file_src_html: str,
-) -> None:
-    """Render Electrochemical Impedance Spectroscopy metrics and Nyquist spectrum."""
-    eis = active_report.eis
-    if eis is None:
-        return
-    d = active_report.processed_data
-
-    render_section_title(tr("sec_eis_metrics"))
-    col_eis1, col_eis2, col_eis3, col_eis4 = st.columns(4)
-    with col_eis1:
-        st.metric(tr("eis_rs"), _fmt_metric(eis.solution_resistance_rs_ohm, ".2f", " Ω"))
-    with col_eis2:
-        st.metric(tr("eis_rct"), _fmt_metric(eis.charge_transfer_resistance_rct_ohm, ".2f", " Ω"))
-    with col_eis3:
-        st.metric(tr("eis_f_apex"), _fmt_metric(eis.characteristic_frequency_hz, ".1f", " Hz"))
-    with col_eis4:
-        st.metric(tr("eis_circuit"), eis.equivalent_circuit or "R_s + R_ct // CPE")
-
-    if d is None:
-        st.warning("Raw impedance spectrum data (z_real_ohm, z_imag_ohm) is missing from report metadata.")
-        return
-
-    meta = d.metadata if isinstance(getattr(d, "metadata", None), dict) else {}
-    if not (meta.get("z_real_ohm") and meta.get("z_imag_ohm")):
-        st.warning("Raw impedance spectrum data (z_real_ohm, z_imag_ohm) is missing from report metadata.")
-    fig_nyquist = create_eis_figure(active_report)
-    fig_nyquist.update_layout(
-        title=dict(text=f"{escape_html(tr('chart_nyquist_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
-        xaxis=dict(title=tr("chart_nyquist_x"), automargin=True),
-        yaxis=dict(
-            title=tr("chart_nyquist_y"),
-            scaleanchor="x",
-            scaleratio=1,
-            automargin=True,
-        ),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-    )
-    st.plotly_chart(
-        fig_nyquist,
-        width="stretch",
-        config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_eis_nyquist"}},
-        alt=f"EIS Nyquist impedance spectrum (-Z'' vs Z') for {active_report.file_source}",
-    )
-
-
 def _render_generic_panel(
     active_report: ElectrochemicalAnalysisReport,
     *,
@@ -1216,11 +1221,17 @@ def _render_tab4_dataset_exports(active_report: ElectrochemicalAnalysisReport) -
 
 
 def render_tab4_analysis(ctx: SidebarContext) -> None:
-    """Render Tab 4 (Step 3: Electrochemical Analysis, 6-Technique Panels, & BO Tell)."""
+    """Render Tab 4 (Step 3: Electrochemical Analysis, 5-Technique Panels, & BO Tell)."""
     st.markdown(f"### **{tr('tab4_title' if ctx.is_demo else 'tab4_title_custom')}**")
     st.markdown(tr("tab4_desc"))
 
     technique_labels = _get_technique_labels()
+    if (
+        "step3_technique_selector" in st.session_state
+        and st.session_state["step3_technique_selector"] not in _TECHNIQUE_KEYS
+    ):
+        st.session_state["step3_technique_selector"] = "auto"
+
     col_u1, col_u2 = st.columns([2.0, 1.4], vertical_alignment="top")
     with col_u1:
         uploaded_cycler_files = st.file_uploader(
@@ -1257,6 +1268,10 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
         st.info(tr("custom_mode_step3_empty_notice"))
         return
 
+    if _is_unsupported_eis_report(active_report):
+        _render_unsupported_eis_notice(active_report)
+        return
+
     if not active_filename:
         active_filename = active_report.file_source or f"{active_report.sample_id}.csv"
     if not active_sha256:
@@ -1286,8 +1301,6 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
         _render_cv_panel(active_report, safe_file_src_html=safe_file_src_html)
     elif active_report.lsv:
         _render_lsv_panel(active_report)
-    elif active_report.eis:
-        _render_eis_panel(active_report, safe_file_src_html=safe_file_src_html)
     else:
         _render_generic_panel(active_report, safe_file_src_html=safe_file_src_html)
 
