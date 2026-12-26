@@ -136,6 +136,18 @@ def test_localization_100_percent_trilingual_parity_and_copy_fixes(caplog):
         assert "10.3390/batteries10030097" in T[lang]["btn_load_sample_pdf_help"]
         assert "TEABr" not in T[lang]["btn_load_sample_pdf"]
         assert "gemini-3.5-flash-lite" not in T[lang]["gemini_model_custom_placeholder"]
+        assert "gemini-2.5-flash" not in T[lang]["gemini_model_custom_placeholder"]
+        for preset_key in (
+            "gemini_model_35_flash_lite",
+            "gemini_model_31_flash_lite",
+            "gemini_model_helium",
+            "gemini_model_4_neon",
+            "gemini_model_4_carbon",
+            "gemini_model_custom_option",
+        ):
+            assert T[lang][preset_key].strip()
+        for removed_key in ("gemini_model_38_flash", "gemini_model_31_pro", "gemini_model_4_argon"):
+            assert removed_key not in T[lang]
         assert "10.3390/batteries10030097" in T[lang]["demo_campaign_modal_steps"]
         # Key new BO UX keys must exist and be non-empty
         for bo_key in (

@@ -42,6 +42,9 @@ from discovery.extraction.heuristics import (
     match_known_additive_exact as _match_known_additive_exact,
 )
 from discovery.extraction.llm_client import (
+    BATCH_MAX_OUTPUT_TOKENS as _BATCH_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS as _DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_NAME as _DEFAULT_MODEL_NAME,
     GENAI_AVAILABLE as GENAI_AVAILABLE,
     coerce_valid_paper_index as _coerce_valid_paper_index_impl,
     create_genai_client as _create_genai_client,
@@ -93,7 +96,7 @@ class PaperExtractor:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-3.5-flash-lite",
+        model_name: str = _DEFAULT_MODEL_NAME,
         domain_config: Optional[ZIBDomainConfig] = None,
         timeout_seconds: float = 60.0,
         min_request_interval: float = 4.0,
@@ -120,9 +123,7 @@ class PaperExtractor:
         else:
             logger.info("Gemini API key not found. Running in advanced domain heuristic extraction mode.")
 
-    # -----------------------------------------------------------------------
-    # Hardened PDF Parsing (delegates to discovery.extraction.pdf_reader)
-    # -----------------------------------------------------------------------
+    # --- Hardened PDF Parsing (delegates to discovery.extraction.pdf_reader) ---
 
     def _open_pdf_reader(
         self,
@@ -176,9 +177,7 @@ class PaperExtractor:
     def _strip_references_section(text: str) -> str:
         return _strip_references_section_impl(text)
 
-    # -----------------------------------------------------------------------
-    # Unified Gemini Client Invocation (delegates to discovery.extraction.llm_client)
-    # -----------------------------------------------------------------------
+    # --- Unified Gemini Client Invocation (delegates to discovery.extraction.llm_client) ---
 
     def _enforce_rpm_limit(self) -> None:
         _enforce_rpm_limit_impl(self._last_llm_request_monotonic, self.min_request_interval)
@@ -192,7 +191,7 @@ class PaperExtractor:
         contents: str,
         system_instruction: str,
         response_schema: Any,
-        max_output_tokens: int = 4096,
+        max_output_tokens: int = _DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> str:
         raw_text, completed_ts = _invoke_gemini_impl(
             self._genai_client,
@@ -263,7 +262,7 @@ class PaperExtractor:
                     contents=_build_single_extraction_contents(cleaned_body_text),
                     system_instruction=EXTRACTION_PROMPT,
                     response_schema=_LLMSingleExtractionSchema,
-                    max_output_tokens=4096,
+                    max_output_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
                 )
                 payload = self._call_llm_structured(raw_text)
 
@@ -295,9 +294,7 @@ class PaperExtractor:
                 )
             return [], f"LLM extraction failed ({exc}); no electrolyte additive identified by offline heuristic fallback."
 
-    # -----------------------------------------------------------------------
-    # Offline Heuristic Extraction (delegates to discovery.extraction.heuristics)
-    # -----------------------------------------------------------------------
+    # --- Offline Heuristic Extraction (delegates to discovery.extraction.heuristics) ---
 
     def _extract_concentration_for_additive(
         self,
@@ -317,9 +314,7 @@ class PaperExtractor:
     def _extract_heuristic_from_text(self, text: str) -> List[ExtractedAdditive]:
         return _extract_heuristic_from_text_impl(text, self.domain_config)
 
-    # -----------------------------------------------------------------------
-    # Batch Paper Extraction
-    # -----------------------------------------------------------------------
+    # --- Batch Paper Extraction ---
 
     @staticmethod
     def _coerce_valid_paper_index(raw_idx: Any, batch_len: int) -> Optional[int]:
@@ -384,7 +379,7 @@ class PaperExtractor:
                             contents=user_contents,
                             system_instruction=BATCH_EXTRACTION_SYSTEM_PROMPT,
                             response_schema=_LLMBatchExtractionSchema,
-                            max_output_tokens=8192,
+                            max_output_tokens=_BATCH_MAX_OUTPUT_TOKENS,
                         )
                         payload = _parse_llm_json(raw_resp)
                     batch_extracted = self._parse_batch_payload(payload, len(batch_papers), paper_source_texts)

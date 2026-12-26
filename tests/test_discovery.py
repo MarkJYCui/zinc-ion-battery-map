@@ -1333,14 +1333,14 @@ def test_paper_extractor_and_engine_default_and_custom_model():
     ext_default = PaperExtractor()
     assert ext_default.model_name == "gemini-3.5-flash-lite"
 
-    ext_custom = PaperExtractor(model_name="gemini-3.1-pro")
-    assert ext_custom.model_name == "gemini-3.1-pro"
+    ext_custom = PaperExtractor(model_name="gemini-4-neon")
+    assert ext_custom.model_name == "gemini-4-neon"
 
     engine_default = LiteratureDiscoveryEngine()
     assert engine_default.extractor.model_name == "gemini-3.5-flash-lite"
 
-    engine_custom = LiteratureDiscoveryEngine(llm_model="gemini-3.8-flash")
-    assert engine_custom.extractor.model_name == "gemini-3.8-flash"
+    engine_custom = LiteratureDiscoveryEngine(llm_model="gemini-helium")
+    assert engine_custom.extractor.model_name == "gemini-helium"
 
 
 def test_graphene_oxide_paper_extraction_honest_conc_and_clean_name():
@@ -2453,6 +2453,8 @@ def test_a3_04_and_a3_05_gemini_schema_fencing_fallback_rpm_batch_and_evidence()
     assert mock_client.models.generate_content.call_count == 2
 
     # Inspect primary & fallback call configs
+    from google.genai import types as genai_types
+
     call1_kw = mock_client.models.generate_content.call_args_list[0].kwargs
     call2_kw = mock_client.models.generate_content.call_args_list[1].kwargs
     assert call1_kw["model"] == "gemini-3.5-flash-lite"
@@ -2460,7 +2462,11 @@ def test_a3_04_and_a3_05_gemini_schema_fencing_fallback_rpm_batch_and_evidence()
     assert call1_kw["config"].response_schema is _LLMSingleExtractionSchema
     assert call1_kw["config"].system_instruction == EXTRACTION_PROMPT
     assert call1_kw["config"].http_options.timeout == 45_000
-    assert call1_kw["config"].max_output_tokens == 4096
+    assert call1_kw["config"].max_output_tokens == 16_384
+    assert call1_kw["config"].temperature is None
+    assert call2_kw["config"].temperature is None
+    assert call1_kw["config"].thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
+    assert call2_kw["config"].thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
     # EXTRACTION_PROMPT must NOT be duplicated in contents, and closing fence must be escaped
     assert "CRITICAL RULES:" not in call1_kw["contents"]
     assert "<MANUSCRIPT_DATA>" in call1_kw["contents"]
@@ -2543,9 +2549,124 @@ def test_a3_04_and_a3_05_gemini_schema_fencing_fallback_rpm_batch_and_evidence()
     b1_kw = mock_batch_client.models.generate_content.call_args_list[0].kwargs
     assert b1_kw["config"].response_schema is _LLMBatchExtractionSchema
     assert b1_kw["config"].system_instruction == BATCH_EXTRACTION_SYSTEM_PROMPT
+    assert b1_kw["config"].max_output_tokens == 32_768
+    assert b1_kw["config"].temperature is None
     assert "[PAPER_MARKER]" in b1_kw["contents"]
     assert mock_sleep.call_count == 1
     assert mock_sleep.call_args[0][0] > 3.5  # <= 15 RPM (>= ~4.0s interval)
+
+
+def test_fix03_gemini_bidirectional_fallback_no_temperature_and_thinking_budget():
+    """Verify FIX-03 (D1-03): bidirectional 3.5<->3.1 flash-lite fallback, no deprecated temperature, and safe thinking/output-token budgets."""
+    from google.genai import types as genai_types
+    from discovery.extraction.llm_client import (
+        DEFAULT_MODEL_NAME,
+        FALLBACK_MODEL_NAME,
+        THINKING_MODEL_MIN_OUTPUT_TOKENS,
+        _build_generate_config,
+        get_fallback_model,
+        invoke_gemini,
+        resolve_max_output_tokens,
+        resolve_thinking_level,
+    )
+    from discovery.extractor import _LLMSingleExtractionSchema
+
+    assert DEFAULT_MODEL_NAME == "gemini-3.5-flash-lite"
+    assert FALLBACK_MODEL_NAME == "gemini-3.1-flash-lite"
+
+    # 1. Bidirectional fallback never retries the same model
+    assert get_fallback_model("gemini-3.5-flash-lite") == "gemini-3.1-flash-lite"
+    assert get_fallback_model("gemini-3.1-flash-lite") == "gemini-3.5-flash-lite"
+    assert get_fallback_model("models/gemini-3.5-flash-lite") == "gemini-3.1-flash-lite"
+    assert get_fallback_model("models/gemini-3.1-flash-lite") == "gemini-3.5-flash-lite"
+    for preset in ("gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"):
+        assert get_fallback_model(preset) == "gemini-3.5-flash-lite"
+
+    # 2. Model-family thinking level & truncation-safe output-token budgets
+    assert resolve_thinking_level("gemini-3.5-flash-lite") == "MINIMAL"
+    assert resolve_thinking_level("gemini-3.1-flash-lite") == "MINIMAL"
+    assert resolve_thinking_level("gemini-helium") == "LOW"
+    assert resolve_thinking_level("gemini-4-neon") == "LOW"
+    assert resolve_thinking_level("gemini-4-carbon") == "LOW"
+    assert resolve_thinking_level("gemma-4-31b-it") is None
+
+    assert resolve_max_output_tokens("gemini-3.5-flash-lite", 16_384) == 16_384
+    for thinking_model in ("gemini-helium", "gemini-4-neon", "gemini-4-carbon"):
+        assert resolve_max_output_tokens(thinking_model, 4096) == THINKING_MODEL_MIN_OUTPUT_TOKENS
+        assert resolve_max_output_tokens(thinking_model, 65_536) == 65_536
+
+    # 3. _build_generate_config removes deprecated temperature and applies safe ThinkingConfig per model
+    for model_id, expected_level, expected_min_tokens in (
+        ("gemini-3.5-flash-lite", genai_types.ThinkingLevel.MINIMAL, 4096),
+        ("gemini-3.1-flash-lite", genai_types.ThinkingLevel.MINIMAL, 4096),
+        ("gemini-helium", genai_types.ThinkingLevel.LOW, 32_768),
+        ("gemini-4-neon", genai_types.ThinkingLevel.LOW, 32_768),
+        ("gemini-4-carbon", genai_types.ThinkingLevel.LOW, 32_768),
+    ):
+        cfg = _build_generate_config(
+            system_instruction="sys",
+            response_schema=_LLMSingleExtractionSchema,
+            max_output_tokens=4096,
+            timeout_ms=30_000,
+            model_name=model_id,
+        )
+        assert cfg.temperature is None
+        assert cfg.max_output_tokens == expected_min_tokens
+        assert cfg.thinking_config is not None
+        assert cfg.thinking_config.thinking_level == expected_level
+
+    custom_cfg = _build_generate_config(
+        system_instruction="sys",
+        response_schema=_LLMSingleExtractionSchema,
+        max_output_tokens=16_384,
+        timeout_ms=30_000,
+        model_name="gemma-4-31b-it",
+    )
+    assert custom_cfg.temperature is None
+    assert custom_cfg.thinking_config is None
+    assert custom_cfg.max_output_tokens == 16_384
+
+    # 4. invoke_gemini with primary gemini-3.1-flash-lite falls back to gemini-3.5-flash-lite
+    mock_client_31 = MagicMock()
+    ok_resp = MagicMock()
+    ok_resp.text = '{"additives": [], "summary": "ok"}'
+    mock_client_31.models.generate_content.side_effect = [RuntimeError("quota exhausted"), ok_resp]
+    raw_out, _ = invoke_gemini(
+        mock_client_31,
+        model_name="gemini-3.1-flash-lite",
+        contents="paper text",
+        system_instruction="sys",
+        response_schema=_LLMSingleExtractionSchema,
+        max_retries=0,
+        min_request_interval=0.0,
+    )
+    assert raw_out == ok_resp.text
+    assert [c.kwargs["model"] for c in mock_client_31.models.generate_content.call_args_list] == [
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+
+    # 5. invoke_gemini with primary gemini-4-carbon lifts budget on call 1 and adapts thinking on fallback call 2
+    mock_client_g4 = MagicMock()
+    mock_client_g4.models.generate_content.side_effect = [RuntimeError("503 unavailable"), ok_resp]
+    invoke_gemini(
+        mock_client_g4,
+        model_name="gemini-4-carbon",
+        contents="paper text",
+        system_instruction="sys",
+        response_schema=_LLMSingleExtractionSchema,
+        max_output_tokens=4096,
+        max_retries=0,
+        min_request_interval=0.0,
+    )
+    c1, c2 = mock_client_g4.models.generate_content.call_args_list
+    assert c1.kwargs["model"] == "gemini-4-carbon"
+    assert c1.kwargs["config"].max_output_tokens == 32_768
+    assert c1.kwargs["config"].thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
+    assert c1.kwargs["config"].temperature is None
+    assert c2.kwargs["model"] == "gemini-3.5-flash-lite"
+    assert c2.kwargs["config"].thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
+    assert c2.kwargs["config"].temperature is None
 
 
 def test_a3_05_pdf_parsing_guards_and_safe_download_open_access_pdf(tmp_path):

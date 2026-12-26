@@ -12,7 +12,12 @@ from discovery.extraction.heuristics import (
     match_known_additive_exact,
 )
 from discovery.extraction.llm_client import (
+    BATCH_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_NAME,
+    FALLBACK_MODEL_NAME,
     GENAI_AVAILABLE,
+    THINKING_MODEL_MIN_OUTPUT_TOKENS,
     coerce_valid_paper_index,
     create_genai_client,
     enforce_rpm_limit,
@@ -20,6 +25,8 @@ from discovery.extraction.llm_client import (
     get_fallback_model,
     invoke_gemini,
     is_transient_gemini_error,
+    resolve_max_output_tokens,
+    resolve_thinking_level,
 )
 from discovery.extraction.pdf_reader import (
     DEFAULT_MAX_PDF_BYTES,
@@ -56,12 +63,17 @@ from discovery.extraction.prompts import (
 
 __all__ = [
     "BATCH_EXTRACTION_SYSTEM_PROMPT",
+    "BATCH_MAX_OUTPUT_TOKENS",
+    "DEFAULT_MAX_OUTPUT_TOKENS",
     "DEFAULT_MAX_PDF_BYTES",
     "DEFAULT_MAX_PDF_CHARS",
     "DEFAULT_MAX_PDF_PAGES",
+    "DEFAULT_MODEL_NAME",
     "EXTRACTION_PROMPT",
+    "FALLBACK_MODEL_NAME",
     "GENAI_AVAILABLE",
     "GENERIC_NON_ADDITIVES",
+    "THINKING_MODEL_MIN_OUTPUT_TOKENS",
     "_LLMAdditiveSchema",
     "_LLMBatchExtractionSchema",
     "_LLMBatchPaperItemSchema",
@@ -95,6 +107,8 @@ __all__ = [
     "open_pdf_reader",
     "parse_batch_extraction_payload",
     "parse_llm_json",
+    "resolve_max_output_tokens",
+    "resolve_thinking_level",
     "strip_references_section",
     "verify_evidence_in_text",
 ]

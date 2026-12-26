@@ -54,6 +54,16 @@ _SAMPLE_PDF_PATH = Path(__file__).resolve().parent.parent.parent / "samples" / "
 _DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _ONLINE_PAGE_SIZE = 10
 
+_LEGACY_GEMINI_MODEL_MIGRATIONS: Dict[str, str] = {
+    "gemini-4-argon": "gemini-4-carbon",
+    "gemini-3.1-pro": "gemini-4-neon",
+    "gemini-3.1-pro-preview": "gemini-4-neon",
+    "gemini-3.8-flash": "gemini-helium",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-4-neon",
+}
+
 _QUICK_SEARCH_CHIPS: Tuple[Tuple[str, str, str], ...] = (
     ("chip_trehalose", "btn_chip_trehalose", "trehalose zinc ion battery electrolyte additive"),
     ("chip_teabr", "btn_chip_teabr", "tetraethylammonium bromide zinc ion battery electrolyte additive"),
@@ -78,14 +88,41 @@ def _get_active_gemini_api_key() -> Optional[str]:
     return env_key or None
 
 
+def _migrate_legacy_gemini_model(raw_model: Any) -> str:
+    """Auto-migrate deprecated or removed Gemini preset IDs to active equivalents."""
+    model_id = str(raw_model or "").strip()
+    if not model_id:
+        return _DEFAULT_GEMINI_MODEL
+    lowered = model_id.lower()
+    if lowered in _LEGACY_GEMINI_MODEL_MIGRATIONS:
+        return _LEGACY_GEMINI_MODEL_MIGRATIONS[lowered]
+    if lowered.startswith("gemini-2.5-pro"):
+        return "gemini-4-neon"
+    if lowered.startswith("gemini-2.5-"):
+        return _DEFAULT_GEMINI_MODEL
+    return model_id
+
+
+def _get_active_gemini_model(ss: Optional[MutableMapping[str, Any]] = None) -> str:
+    """Return active Gemini model ID, migrating legacy/deprecated session selections in-place."""
+    state_map = ss if ss is not None else cast(MutableMapping[str, Any], st.session_state)
+    raw_val = state_map.get("gemini_selected_model")
+    if not raw_val:
+        return _DEFAULT_GEMINI_MODEL
+    migrated = _migrate_legacy_gemini_model(raw_val)
+    if migrated != raw_val:
+        state_map["gemini_selected_model"] = migrated
+    return migrated
+
+
 def _get_gemini_model_options_map() -> Dict[str, str]:
     """Return localized display label -> verified Gemini API endpoint model ID map."""
     return {
         tr("gemini_model_35_flash_lite"): "gemini-3.5-flash-lite",
         tr("gemini_model_31_flash_lite"): "gemini-3.1-flash-lite",
-        tr("gemini_model_38_flash"): "gemini-3.8-flash",
-        tr("gemini_model_31_pro"): "gemini-3.1-pro-preview",
-        tr("gemini_model_4_argon"): "gemini-4-argon",
+        tr("gemini_model_helium"): "gemini-helium",
+        tr("gemini_model_4_neon"): "gemini-4-neon",
+        tr("gemini_model_4_carbon"): "gemini-4-carbon",
         tr("gemini_model_custom_option"): "custom",
     }
 
@@ -214,11 +251,8 @@ def _render_gemini_settings_popover(scope: str) -> None:
     ss: MutableMapping[str, Any] = cast(MutableMapping[str, Any], st.session_state)
     has_gemini = bool(_get_active_gemini_api_key())
 
-    if ss.get("gemini_selected_model") == "gemini-3.1-pro":
-        ss["gemini_selected_model"] = "gemini-3.1-pro-preview"
-
+    cur_model = _get_active_gemini_model(ss)
     options_map = _get_gemini_model_options_map()
-    cur_model = str(ss.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
     state = _seed_gemini_popover_state(scope, ss, options_map, cur_model)
 
     popover_label = (
@@ -640,7 +674,7 @@ def _render_online_search_controls(is_demo: bool) -> Tuple[str, bool, str, int, 
     st.caption(tr("sec_literature_search_desc"))
     st.info(tr("online_search_opt_notice"))
 
-    cur_active_gemini_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+    cur_active_gemini_model = _get_active_gemini_model()
     render_gemini_status_banner(bool(_get_active_gemini_api_key()), cur_active_gemini_model)
 
     if "lit_search_append_checkbox" not in st.session_state:
@@ -980,7 +1014,7 @@ def _execute_online_literature_search(
         return
 
     active_gemini_key = _get_active_gemini_api_key()
-    active_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+    active_model = _get_active_gemini_model()
     with st.status(tr("mining_status_in_progress"), expanded=True) as status_box:
         offset_label = f" (Offset: {query_offset})" if query_offset > 0 else ""
         status_box.write(
@@ -1631,7 +1665,7 @@ def _render_batch_pdf_subtab(ctx: SidebarContext) -> None:
     st.caption(tr("sec_batch_pdf_desc"))
     st.info(tr("batch_pdf_online_opt_notice"))
 
-    cur_active_gemini_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+    cur_active_gemini_model = _get_active_gemini_model()
     render_gemini_status_banner(bool(_get_active_gemini_api_key()), cur_active_gemini_model)
 
     uploader_version = int(st.session_state.get("batch_pdf_uploader_version", 0))
@@ -1706,7 +1740,7 @@ def _render_batch_pdf_subtab(ctx: SidebarContext) -> None:
         if files_to_process:
             progress_bar = st.progress(0.0)
             status_text = st.empty()
-            active_model = str(st.session_state.get("gemini_selected_model") or _DEFAULT_GEMINI_MODEL)
+            active_model = _get_active_gemini_model()
             active_batch_gemini_key = _get_active_gemini_api_key()
             extractor = PaperExtractor(api_key=active_batch_gemini_key, model_name=active_model)
             lit_engine = LiteratureDiscoveryEngine(
@@ -1777,11 +1811,15 @@ def render_tab2_discovery(ctx: SidebarContext) -> None:
 
 
 __all__ = [
+    "_LEGACY_GEMINI_MODEL_MIGRATIONS",
     "_apply_batch_pdf_additive",
     "_apply_batch_pdf_suggested",
     "_commit_batch_pdf_candidate",
     "_compute_batch_pdf_descriptors",
     "_get_active_gemini_api_key",
+    "_get_active_gemini_model",
+    "_get_gemini_model_options_map",
+    "_migrate_legacy_gemini_model",
     "_render_gemini_settings_popover",
     "_resolve_batch_pdf_conc_and_salt",
     "_upsert_batch_pdf_tier1_candidate",

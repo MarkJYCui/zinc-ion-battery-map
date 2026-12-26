@@ -288,12 +288,16 @@ def test_step1_and_batch_localization_contracts():
             assert not lbl.startswith("[")
             assert "~" not in lbl and "30s" not in lbl and "min" not in lbl
 
-        # Batch guardrail & quota copy
+        # Batch guardrail & refreshed Gemini model-tier / AI Studio quota copy (FIX-03)
         assert "25" in get_text("pdf_batch_guardrail_tip", lang=lang)
         pop_help = get_text("gemini_popover_button_help", lang=lang)
-        assert "2,500" in pop_help or "2 500" in pop_help
+        assert "5" in pop_help and "AI Studio" in pop_help
         quota_html = get_text("gemini_quota_card_html", lang=lang)
-        assert "500" in quota_html and "20" in quota_html and "5" in quota_html
+        assert "5" in quota_html and "15" in quota_html and "AI Studio" in quota_html
+        assert "Helium" in quota_html and "Neon" in quota_html and "Carbon" in quota_html
+        for retired_txt in ("gemini-2.5-flash", "4 Argon", "3.1 Pro", "3.8 Flash"):
+            assert retired_txt not in quota_html
+        assert "gemini-2.5-flash" not in get_text("gemini_model_custom_placeholder", lang=lang)
         assert "1/5" in get_text("mining_stage_retrieval", lang=lang)
         assert "5/5" in get_text("mining_stage_finalizing", lang=lang)
 
@@ -309,6 +313,57 @@ def test_step1_and_batch_localization_contracts():
         clean = re.sub(r"[ \t]+", " ", clean)
         clean = re.sub(r" *\n *", "\n", clean).strip()
         assert "  " not in clean and " ." not in clean and "\n\n" in clean
+
+
+def test_fix03_gemini_presets_and_legacy_model_migration_unit():
+    """Verify FIX-03 5-preset+Custom lineup order and legacy session model migration shim."""
+    from ui.tabs.tab2_discovery import (
+        _get_active_gemini_model,
+        _get_gemini_model_options_map,
+        _migrate_legacy_gemini_model,
+    )
+
+    opts_map = _get_gemini_model_options_map()
+    assert list(opts_map.values()) == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "custom",
+    ]
+
+    for legacy_id, target_id in (
+        ("gemini-4-argon", "gemini-4-carbon"),
+        ("gemini-3.1-pro", "gemini-4-neon"),
+        ("gemini-3.1-pro-preview", "gemini-4-neon"),
+        ("gemini-3.8-flash", "gemini-helium"),
+        ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
+        ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
+        ("gemini-2.5-pro", "gemini-4-neon"),
+        ("gemini-2.5-pro-exp-03-25", "gemini-4-neon"),
+        ("gemini-2.5-flash-preview-09-2025", "gemini-3.5-flash-lite"),
+        ("", "gemini-3.5-flash-lite"),
+        (None, "gemini-3.5-flash-lite"),
+    ):
+        assert _migrate_legacy_gemini_model(legacy_id) == target_id
+
+    # Active presets & custom models pass through unchanged
+    for keep_id in (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemma-4-31b-it",
+    ):
+        assert _migrate_legacy_gemini_model(keep_id) == keep_id
+
+    # _get_active_gemini_model migrates in-place inside session mapping
+    ss = {"gemini_selected_model": "gemini-4-argon"}
+    assert _get_active_gemini_model(ss) == "gemini-4-carbon"
+    assert ss["gemini_selected_model"] == "gemini-4-carbon"
 
 
 def test_universal_conventional_chemical_formulas():

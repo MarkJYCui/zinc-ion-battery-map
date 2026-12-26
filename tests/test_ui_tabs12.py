@@ -72,7 +72,14 @@ def test_tabs12_static_hygiene_and_helper_contracts():
     assert "create_bo_surface_figure" in combined_src
     assert "create_bo_convergence_figure" in combined_src
     assert "demo_campaign_modal_winner_summary_bo" in combined_src
-    assert '"gemini-3.1-pro-preview"' in combined_src
+    for preset_id in (
+        '"gemini-3.5-flash-lite"',
+        '"gemini-3.1-flash-lite"',
+        '"gemini-helium"',
+        '"gemini-4-neon"',
+        '"gemini-4-carbon"',
+    ):
+        assert preset_id in combined_src
 
     # Verify _fmt_metric, _format_lengthscales, & _hash_mined_records directly
     assert _fmt_metric(None) == "N/A"
@@ -517,6 +524,22 @@ def test_tab2_gemini_popover_validation_clear_vs_env_and_model_sync(monkeypatch)
     md_all = _all_markdown_text(at)
     assert "<script>alert(9)</script>" not in md_all
     assert "&lt;script&gt;alert(9)&lt;/script&gt;" in md_all
+
+    # Legacy/deprecated session model IDs auto-migrate cleanly (FIX-03 / D1-04)
+    for legacy_id, expected_id in (
+        ("gemini-4-argon", "gemini-4-carbon"),
+        ("gemini-3.1-pro", "gemini-4-neon"),
+        ("gemini-3.1-pro-preview", "gemini-4-neon"),
+        ("gemini-3.8-flash", "gemini-helium"),
+        ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
+        ("gemini-2.5-pro", "gemini-4-neon"),
+    ):
+        at.session_state["_gemini_custom_mode_active"] = False
+        at.session_state["gemini_selected_model"] = legacy_id
+        at.run()
+        assert not at.exception
+        assert at.session_state["gemini_selected_model"] == expected_id
+        assert expected_id in _all_markdown_text(at)
 
 
 # ---------------------------------------------------------------------------

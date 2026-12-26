@@ -608,8 +608,9 @@ def test_ui_tab2_gemini_popover_models_help_and_clear_key():
     """
     Verify shared Gemini settings popover across Online Search & Batch PDF subtabs:
     - Password masking, Streamlit 1.68 native `pop.proto.popover.help`, active badge.
-    - Verified official model presets (`gemini-3.1-pro-preview`, `gemini-3.5-flash-lite`,
-      `gemini-3.1-flash-lite`, `gemini-3.8-flash`, `gemini-4-argon`) + custom model ID sync.
+    - Verified official 5-preset + Custom lineup (`gemini-3.5-flash-lite`,
+      `gemini-3.1-flash-lite`, `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `custom`)
+      without retired `gemini-2.5-flash` placeholder.
     - Save Key increments `gemini_popover_version`; Clear Key resets `gemini_api_key`.
     """
     at = _new_app()
@@ -619,7 +620,7 @@ def test_ui_tab2_gemini_popover_models_help_and_clear_key():
     assert len(gemini_pops) >= 2
     for pop in gemini_pops:
         help_txt = getattr(pop.proto.popover, "help", "")
-        assert "2,500" in help_txt or "500" in help_txt
+        assert "5" in help_txt and "AI Studio" in help_txt
 
     # Password masking & Save Key flow
     key_input = next(ti for ti in at.text_input if (ti.key or "").startswith("online_search_gemini_api_key_input"))
@@ -634,23 +635,41 @@ def test_ui_tab2_gemini_popover_models_help_and_clear_key():
     assert at.session_state.get("gemini_popover_version", 0) == prev_ver + 1
     assert "gemini-3.5-flash-lite" in _all_md(at)
 
-    # Model presets include verified official IDs (including gemini-3.1-pro-preview & gemini-4-argon)
+    # Model presets include all 5 approved current IDs + Custom (6 total options)
     model_sbs = [sb for sb in at.selectbox if "gemini_model_select" in str(sb.key)]
     assert len(model_sbs) >= 2
     online_sb = model_sbs[0]
+    assert len(online_sb.options) == 6
     assert any("3.5 Flash-Lite" in o for o in online_sb.options)
-    assert any("3.1 Pro" in o for o in online_sb.options)
-    assert any("4 Argon" in o for o in online_sb.options)
+    assert any("3.1 Flash-Lite" in o for o in online_sb.options)
+    assert any("Helium" in o for o in online_sb.options)
+    assert any("4 Neon" in o for o in online_sb.options)
+    assert any("4 Carbon" in o for o in online_sb.options)
+    assert not any("4 Argon" in o or "3.8 Flash" in o or "3.1 Pro" in o for o in online_sb.options)
 
-    online_sb.select_index(3).run()
+    # Selecting index 2 -> gemini-helium, index 3 -> gemini-4-neon, index 4 -> gemini-4-carbon
+    online_sb.select_index(2).run()
     assert len(at.exception) == 0
-    assert at.session_state.get("gemini_selected_model") == "gemini-3.1-pro-preview"
-    assert "gemini-3.1-pro-preview" in _all_md(at)
+    assert at.session_state.get("gemini_selected_model") == "gemini-helium"
+    assert "gemini-helium" in _all_md(at)
 
-    # Custom model option syncs cleanly
+    model_sbs = [sb for sb in at.selectbox if "gemini_model_select" in str(sb.key)]
+    model_sbs[0].select_index(3).run()
+    assert len(at.exception) == 0
+    assert at.session_state.get("gemini_selected_model") == "gemini-4-neon"
+    assert "gemini-4-neon" in _all_md(at)
+
+    model_sbs = [sb for sb in at.selectbox if "gemini_model_select" in str(sb.key)]
+    model_sbs[0].select_index(4).run()
+    assert len(at.exception) == 0
+    assert at.session_state.get("gemini_selected_model") == "gemini-4-carbon"
+    assert "gemini-4-carbon" in _all_md(at)
+
+    # Custom model option syncs cleanly and never suggests retired gemini-2.5-flash
     model_sbs = [sb for sb in at.selectbox if "gemini_model_select" in str(sb.key)]
     model_sbs[0].select_index(len(model_sbs[0].options) - 1).run()
     custom_in = next(ti for ti in at.text_input if "gemini_custom_model_input" in str(ti.key))
+    assert "gemini-2.5-flash" not in str(getattr(custom_in.proto, "placeholder", ""))
     custom_in.input("gemini-custom-preview-id").run()
     assert at.session_state.get("gemini_selected_model") == "gemini-custom-preview-id"
 

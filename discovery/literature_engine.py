@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from rdkit import Chem
 
+from discovery.extraction.llm_client import DEFAULT_MODEL_NAME as _DEFAULT_LLM_MODEL
 from discovery.extractor import (
     GENERIC_NON_ADDITIVES,
     PaperExtractor,
@@ -185,7 +186,7 @@ class LiteratureDiscoveryEngine:
         gemini_api_key: Optional[str] = None,
         semantic_scholar_api_key: Optional[str] = None,
         candidate_pool: Optional[List[Dict[str, str]]] = None,
-        llm_model: str = "gemini-3.5-flash-lite",
+        llm_model: str = _DEFAULT_LLM_MODEL,
     ) -> None:
         self.search_client = SemanticScholarClient(api_key=semantic_scholar_api_key)
         self.similarity_engine = RDKitSimilarityEngine(candidate_pool=candidate_pool)

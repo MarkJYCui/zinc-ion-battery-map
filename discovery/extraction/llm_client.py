@@ -28,6 +28,36 @@ logger = logging.getLogger("PaperExtractor")
 
 DEFAULT_MODEL_NAME = "gemini-3.5-flash-lite"
 FALLBACK_MODEL_NAME = "gemini-3.1-flash-lite"
+DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+BATCH_MAX_OUTPUT_TOKENS = 32_768
+THINKING_MODEL_MIN_OUTPUT_TOKENS = 32_768
+
+_NON_TEXT_MODEL_TOKENS: Tuple[str, ...] = (
+    "image",
+    "tts",
+    "live",
+    "transcribe",
+    "embedding",
+    "decision",
+    "omni",
+    "lyria",
+    "genie",
+)
+
+_MINIMAL_THINKING_PREFIXES: Tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
+)
+
+_LOW_THINKING_PREFIXES: Tuple[str, ...] = (
+    "gemini-helium",
+    "gemini-4-",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro",
+    "gemini-3-pro",
+)
 
 TRANSIENT_ERROR_TOKENS: Tuple[str, ...] = (
     "503",
@@ -43,6 +73,14 @@ TRANSIENT_ERROR_TOKENS: Tuple[str, ...] = (
 )
 
 _INT_STRING_RE = re.compile(r"-?\d+")
+
+
+def _normalize_model_id(model_name: str) -> str:
+    """Return lowercase model ID stripped of whitespace and optional ``models/`` prefix."""
+    normalized = (model_name or "").strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/") :]
+    return normalized
 
 
 def create_genai_client(
@@ -68,7 +106,39 @@ def create_genai_client(
 
 def get_fallback_model(model_name: str) -> str:
     """Return the paired fallback Flash-Lite model name for automatic failover."""
-    return FALLBACK_MODEL_NAME if model_name == DEFAULT_MODEL_NAME else DEFAULT_MODEL_NAME
+    return FALLBACK_MODEL_NAME if _normalize_model_id(model_name) == DEFAULT_MODEL_NAME else DEFAULT_MODEL_NAME
+
+
+def resolve_thinking_level(model_name: str) -> Optional[str]:
+    """Return a compact ``ThinkingLevel`` name safe for ``model_name``, or ``None`` if unknown.
+
+    Prevents Gemini 4 / Helium default ``high``/``medium`` thinking budgets from exhausting
+    ``max_output_tokens`` during structured JSON extraction while never sending unsupported
+    levels (e.g., ``MINIMAL`` is unsupported on Gemini 4 Neon/Carbon/Hydrogen).
+    """
+    bare = _normalize_model_id(model_name)
+    if not bare or any(tok in bare for tok in _NON_TEXT_MODEL_TOKENS):
+        return None
+    if bare.startswith(_MINIMAL_THINKING_PREFIXES):
+        return "MINIMAL"
+    if bare.startswith(_LOW_THINKING_PREFIXES):
+        return "LOW"
+    return None
+
+
+def resolve_max_output_tokens(model_name: str, requested_tokens: int) -> int:
+    """Return a truncation-safe ``max_output_tokens`` budget for ``model_name``.
+
+    On Gemini 4 and Helium models, thinking tokens share ``max_output_tokens`` with output text;
+    enforcing at least 32,768 tokens avoids premature JSON truncation without requiring long decode.
+    """
+    safe_req = max(1, int(requested_tokens))
+    bare = _normalize_model_id(model_name)
+    if bare.startswith(("gemini-helium", "gemini-4-")) and not any(
+        tok in bare for tok in _NON_TEXT_MODEL_TOKENS
+    ):
+        return max(safe_req, THINKING_MODEL_MIN_OUTPUT_TOKENS)
+    return safe_req
 
 
 def enforce_rpm_limit(
@@ -96,18 +166,32 @@ def _build_generate_config(
     response_schema: Any,
     max_output_tokens: int,
     timeout_ms: int,
+    model_name: str = DEFAULT_MODEL_NAME,
 ) -> Any:
     """Build a ``google.genai.types.GenerateContentConfig`` enforcing structured JSON output."""
     if _genai_types is None:
         raise RuntimeError("google-genai SDK is not installed in the active Python environment.")
-    return _genai_types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        response_mime_type="application/json",
-        response_schema=response_schema,
-        temperature=0.1,
-        max_output_tokens=max_output_tokens,
-        http_options=_genai_types.HttpOptions(timeout=timeout_ms),
-    )
+
+    effective_max_tokens = resolve_max_output_tokens(model_name, max_output_tokens)
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "response_mime_type": "application/json",
+        "response_schema": response_schema,
+        "max_output_tokens": effective_max_tokens,
+        "http_options": _genai_types.HttpOptions(timeout=timeout_ms),
+    }
+
+    thinking_level_name = resolve_thinking_level(model_name)
+    if thinking_level_name is not None and hasattr(_genai_types, "ThinkingConfig"):
+        level_enum = getattr(_genai_types, "ThinkingLevel", None)
+        level_val = (
+            getattr(level_enum, thinking_level_name, thinking_level_name)
+            if level_enum is not None
+            else thinking_level_name
+        )
+        config_kwargs["thinking_config"] = _genai_types.ThinkingConfig(thinking_level=level_val)
+
+    return _genai_types.GenerateContentConfig(**config_kwargs)
 
 
 def invoke_gemini(
@@ -117,7 +201,7 @@ def invoke_gemini(
     contents: str,
     system_instruction: str,
     response_schema: Any,
-    max_output_tokens: int = 4096,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     timeout_ms: int = 60_000,
     max_retries: int = 2,
     last_request_monotonic: Optional[float] = None,
@@ -126,6 +210,7 @@ def invoke_gemini(
     """
     Unified Gemini API invocation with:
     - Pydantic ``response_schema`` enforcement + explicit ``HttpOptions(timeout=...)``
+    - Model-aware compact ``ThinkingConfig`` & truncation-safe ``max_output_tokens``
     - Single-pass ``system_instruction`` separation (never duplicated in ``contents``)
     - True ``<= 15 RPM`` rate limiting across consecutive calls
     - Exponential backoff retries on transient 429/503/timeout spikes
@@ -138,7 +223,7 @@ def invoke_gemini(
 
     fallback_model = get_fallback_model(model_name)
     models_to_try = [model_name]
-    if fallback_model != model_name:
+    if _normalize_model_id(fallback_model) != _normalize_model_id(model_name):
         models_to_try.append(fallback_model)
 
     last_err: Optional[Exception] = None
@@ -151,6 +236,7 @@ def invoke_gemini(
                     response_schema=response_schema,
                     max_output_tokens=max_output_tokens,
                     timeout_ms=timeout_ms,
+                    model_name=active_model,
                 )
                 response = genai_client.models.generate_content(
                     model=active_model,
