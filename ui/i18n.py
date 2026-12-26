@@ -68,6 +68,23 @@ def format_fg_label(fg_key: str, lang: str = "en") -> str:
     return fg_key.replace("_", " ").title()
 
 
+def format_similarity_metric(metric: Optional[str], lang: str = "en") -> str:
+    """Format a similarity_metric tag with localized source and qualifier labels."""
+    raw = str(metric or "").strip()
+    if not raw:
+        return "Tanimoto"
+    out = raw
+    for src, loc_key in (
+        ("Curated DB", "sim_source_curated_db"),
+        ("PubChem Live", "sim_source_pubchem_live"),
+        ("Core-Standardized", "sim_core_standardized"),
+        ("below threshold fallback", "sim_below_threshold_fallback"),
+    ):
+        if src in out:
+            out = out.replace(src, get_text(loc_key, lang=lang))
+    return out
+
+
 _PROVENANCE_SPEC: Dict[str, Tuple[str, str, str]] = {
     "uploaded": ("provenance_uploaded", "badge-teal", "📤"),
     "batch_pdf": ("provenance_batch_pdf", "badge-amber", "📑"),

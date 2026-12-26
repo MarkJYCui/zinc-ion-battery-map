@@ -25,6 +25,7 @@ from discovery.similarity import (
     detect_functional_groups,
     is_esol_applicable,
 )
+from localization import get_text
 from models import (
     CandidateMolecule,
     ConcentrationAnchor,
@@ -287,6 +288,7 @@ def resolve_concentration_to_mM(
     mw: Optional[float] = None,
     raw_text: Optional[str] = None,
     fallback_conc_mM: float = 10.0,
+    lang: str = "en",
 ) -> Tuple[float, float, str, bool, Optional[str]]:
     """Convert a reported additive concentration into mM using MW-aware conversion.
 
@@ -297,6 +299,7 @@ def resolve_concentration_to_mM(
     Returns:
         `(conc_mM, published_value, published_unit, is_molar_converted, warning_msg)`
     """
+    resolved_lang = (lang or "en").strip().lower()
     valid_mw: Optional[float] = None
     if mw is not None and not isinstance(mw, bool):
         try:
@@ -330,16 +333,19 @@ def resolve_concentration_to_mM(
     if is_molar:
         if conv_val > 0.0:
             return (float(conv_val), float(conv_val), "mM", True, None)
-        warn = (
-            f"Reported concentration is 0 mM; falling back to {fallback_conc_mM:g} mM "
-            f"anchor baseline to construct a positive exploration window."
+        warn = get_text(
+            "conc_unit_warn_zero",
+            lang=resolved_lang,
+            fallback=f"{fallback_conc_mM:g}",
         )
         return (float(fallback_conc_mM), 0.0, "mM", False, warn)
 
-    warn = (
-        f"Unconvertible concentration unit '{conv_unit}' (reported: {conv_val:g} {conv_unit}) "
-        f"cannot be converted to molarity (mM) without solution density/MW; "
-        f"using {fallback_conc_mM:g} mM fallback anchor instead of mislabeling '{conv_unit}' as mM."
+    warn = get_text(
+        "conc_unit_warn_unconvertible",
+        lang=resolved_lang,
+        unit=conv_unit,
+        val=f"{conv_val:g}",
+        fallback=f"{fallback_conc_mM:g}",
     )
     logger.warning(warn)
     return (float(fallback_conc_mM), float(conv_val), conv_unit, False, warn)

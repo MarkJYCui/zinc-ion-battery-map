@@ -14,11 +14,12 @@ import streamlit as st
 from discovery.formula_utils import format_chem_formula, get_chemical_formula, normalize_condition_key
 from discovery.literature_engine import LiteratureDiscoveryEngine
 from discovery.similarity import CURATED_ZIB_ADDITIVES
+from localization import get_text
 from map_orchestrator import sync_custom_formulation_pipeline
 from models import CandidateMolecule, ConcentrationAnchor, DispensingSchedule, DoEPlan, ExtractionResult
 from optimization.concentration_anchor import resolve_concentration_to_mM
 from ui.helpers import DEFAULT_DOE_SAMPLES, is_unspecified_text
-from ui.i18n import get_candidate_provenance, infer_candidate_provenance_key, tr
+from ui.i18n import format_similarity_metric, get_candidate_provenance, infer_candidate_provenance_key, tr
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ def _ensure_candidate_provenance(
 
 
 def _resolve_candidate_concentration_mM(
-    cand: CandidateMolecule, fallback_conc_mM: float = 10.0,
+    cand: CandidateMolecule, fallback_conc_mM: float = 10.0, lang: str = "en",
 ) -> Tuple[float, str, bool, Optional[str]]:
     """Resolve reported concentration to mM without coercing non-molar units."""
     if cand.reported_concentration is None:
@@ -97,7 +98,7 @@ def _resolve_candidate_concentration_mM(
     mw_val = cand.molecular_weight if (cand.molecular_weight and cand.molecular_weight > 0) else None
     conc_mM, _pub, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
         value=cand.reported_concentration, unit=cand.reported_concentration_unit,
-        smiles=cand.smiles or None, mw=mw_val, fallback_conc_mM=float(fallback_conc_mM),
+        smiles=cand.smiles or None, mw=mw_val, fallback_conc_mM=float(fallback_conc_mM), lang=lang,
     )
     return (float(conc_mM), pub_unit, bool(is_molar), unit_warn)
 
@@ -280,7 +281,9 @@ def format_tier_option(
         _, p_label, _, p_icon = get_candidate_provenance(cand, lang=cur_lang)
         return f"{cand.name}{f_disp} — {c_disp} [{s_disp}] [{p_icon} {p_label}]"
     sim = cand.similarity_score if cand.similarity_score is not None else 0.5
-    return f"{cand.name}{f_disp} — Sim: {sim:.2f} [{cand.similarity_metric or 'Tanimoto'}]"
+    sim_lbl = get_text("tier2_option_sim_label", lang=cur_lang)
+    metric_disp = format_similarity_metric(cand.similarity_metric, lang=cur_lang)
+    return f"{cand.name}{f_disp} — {sim_lbl}: {sim:.2f} [{metric_disp}]"
 
 
 def _resolve_candidate_smiles(cand: CandidateMolecule) -> str:
@@ -352,9 +355,12 @@ def apply_candidate_to_session(
         )
     _sync_active_additive_mirrors(c_name, c_smiles)
 
+    cur_lang = str(st.session_state.get("app_language", "en") or "en")
     safe_fallback = float(published_conc_input) if (published_conc_input and float(published_conc_input) > 0.0) else 15.0
     if cand.reported_concentration is not None:
-        c_conc, pub_unit, is_molar_conv, unit_warn = _resolve_candidate_concentration_mM(cand, fallback_conc_mM=10.0)
+        c_conc, pub_unit, is_molar_conv, unit_warn = _resolve_candidate_concentration_mM(
+            cand, fallback_conc_mM=10.0, lang=cur_lang,
+        )
     else:
         c_conc, pub_unit, is_molar_conv, unit_warn = safe_fallback, "mM", False, None
 

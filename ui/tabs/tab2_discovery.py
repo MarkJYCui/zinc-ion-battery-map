@@ -342,8 +342,10 @@ def _resolve_batch_pdf_conc_and_salt(
     mw: Optional[float],
 ) -> Dict[str, Any]:
     """Resolve Batch PDF additive concentration (preserving wt%/non-molar units) & baseline salt."""
+    cur_lang = str(st.session_state.get("app_language", "en") or "en")
     has_rep_conc = bool(add.optimal_concentration and add.optimal_concentration.value is not None)
     unit_warn: Optional[str] = None
+    warn_meta: Optional[Dict[str, Any]] = None
     if has_rep_conc:
         ext_conc, pub_raw, pub_unit, is_molar, unit_warn = resolve_concentration_to_mM(
             value=add.optimal_concentration.value,
@@ -352,7 +354,17 @@ def _resolve_batch_pdf_conc_and_salt(
             mw=mw,
             raw_text=add.optimal_concentration.raw_text,
             fallback_conc_mM=10.0,
+            lang=cur_lang,
         )
+        if unit_warn:
+            warn_meta = {
+                "value": add.optimal_concentration.value,
+                "unit": add.optimal_concentration.unit,
+                "smiles": smiles or None,
+                "mw": mw,
+                "raw_text": add.optimal_concentration.raw_text,
+                "fallback_conc_mM": 10.0,
+            }
         rep_conc_val: Optional[float] = float(ext_conc) if is_molar else float(pub_raw)
         rep_conc_unit: Optional[str] = "mM" if is_molar else pub_unit
     else:
@@ -374,6 +386,7 @@ def _resolve_batch_pdf_conc_and_salt(
         "pub_unit": pub_unit,
         "is_molar": is_molar,
         "unit_warn": unit_warn,
+        "warn_meta": warn_meta,
         "rep_conc_val": rep_conc_val,
         "rep_conc_unit": rep_conc_unit,
         "ext_salt": ext_salt,
@@ -472,14 +485,19 @@ def _commit_batch_pdf_candidate(
             new_anchor.published_unit = parsed["pub_unit"]
             new_anchor.published_concentration = float(parsed["pub_raw"])
             st.session_state["unit_conversion_warning"] = eff_warn
+            if parsed.get("warn_meta"):
+                st.session_state["_unit_conversion_warning_meta"] = parsed["warn_meta"]
+            else:
+                st.session_state.pop("_unit_conversion_warning_meta", None)
         else:
             st.session_state.pop("unit_conversion_warning", None)
+            st.session_state.pop("_unit_conversion_warning_meta", None)
         st.session_state["bridged_additive_name"] = cand.name
         if esol_none_notice and new_anchor.solubility_ceiling_mM is None:
             st.session_state["last_extracted_notice"] = esol_none_notice
     except Exception as sync_exc:
         logger.warning("Batch PDF formulation pipeline sync failed for '%s': %s", cand.name, sync_exc)
-        st.error(f"Failed to synchronize formulation pipeline for '{cand.name}': {sync_exc}")
+        st.error(tr("batch_pdf_sync_failed_error", name=cand.name, error=str(sync_exc)))
         return
     st.rerun()
 
@@ -519,9 +537,14 @@ def _apply_batch_pdf_additive(
     if parsed["has_rep_conc"] and parsed["is_molar"]:
         toast_conc = f"{parsed['ext_conc']:.1f} mM"
     elif parsed["has_rep_conc"]:
-        toast_conc = f"{parsed['pub_raw']:g} {parsed['pub_unit']} (exploratory {parsed['ext_conc']:.1f} mM)"
+        toast_conc = tr(
+            "conc_nonmolar_exploratory",
+            val=f"{parsed['pub_raw']:g}",
+            unit=parsed["pub_unit"],
+            fallback=f"{parsed['ext_conc']:.1f}",
+        )
     else:
-        toast_conc = f"{parsed['ext_conc']:.1f} mM (assumed)"
+        toast_conc = tr("conc_assumed_label", val=f"{parsed['ext_conc']:.1f}")
     toast_notice = tr(
         "extraction_success_toast",
         name=ext_name,
@@ -593,10 +616,7 @@ def _apply_batch_pdf_suggested(
         total_vol_ul=total_vol_ul,
         is_demo=is_demo,
         show_toast=True,
-        esol_none_notice=(
-            f"Applied suggested additive '{sugg.name}' "
-            "(Delaney ESOL outside domain — verify solubility empirically)."
-        ),
+        esol_none_notice=tr("suggested_additive_applied_esol_outside", name=sugg.name),
     )
 
 
@@ -761,7 +781,7 @@ def _render_online_search_controls(is_demo: bool) -> Tuple[str, bool, str, int, 
         raw_limit = st.selectbox(
             tr("search_limit_label"),
             options=search_depth_options,
-            format_func=lambda d: depth_labels.get(d, f"{d} Papers"),
+            format_func=lambda d: depth_labels.get(d, f"{d} {tr('search_limit_papers_label')}"),
             key="lit_search_limit_select",
             label_visibility="collapsed",
         )
@@ -873,6 +893,7 @@ def _collect_unique_additives_from_records(
 
 
 def _build_first_extracted_notice(first_add: Any) -> str:
+    cur_lang = str(st.session_state.get("app_language", "en") or "en")
     opt_c = getattr(first_add, "optimal_concentration", None)
     if opt_c and getattr(opt_c, "value", None) is not None:
         c_mm, raw_v, raw_u, is_molar, _ = resolve_concentration_to_mM(
@@ -881,21 +902,27 @@ def _build_first_extracted_notice(first_add: Any) -> str:
             smiles=getattr(first_add, "smiles", None),
             raw_text=getattr(opt_c, "raw_text", None),
             fallback_conc_mM=10.0,
+            lang=cur_lang,
         )
         toast_conc = f"{c_mm:.1f} mM" if is_molar else f"{raw_v:g} {raw_u}"
     else:
-        toast_conc = "10.0 mM (default)"
+        toast_conc = tr("conc_default_label", val="10.0")
     bc = getattr(first_add, "battery_context", None)
-    ext_salt = (
+    raw_salt = (
         bc.baseline_electrolyte
         if (bc and getattr(bc, "baseline_electrolyte", None))
         else "Unspecified / Not reported"
+    )
+    parent_disp = (
+        tr("baseline_salt_unspecified")
+        if is_unspecified_text(raw_salt)
+        else format_chem_formula(raw_salt)
     )
     return tr(
         "extraction_success_toast",
         name=first_add.name,
         conc=toast_conc,
-        parent=format_chem_formula(ext_salt),
+        parent=parent_disp,
     )
 
 
@@ -1016,7 +1043,7 @@ def _execute_online_literature_search(
     active_gemini_key = _get_active_gemini_api_key()
     active_model = _get_active_gemini_model()
     with st.status(tr("mining_status_in_progress"), expanded=True) as status_box:
-        offset_label = f" (Offset: {query_offset})" if query_offset > 0 else ""
+        offset_label = f" ({tr('mining_offset_label', offset=query_offset)})" if query_offset > 0 else ""
         status_box.write(
             f"🔍 **{tr('mining_start_query')}:** `{q_text}` "
             f"({search_limit} {tr('search_limit_papers_label')}{offset_label})"
@@ -1065,7 +1092,12 @@ def _execute_online_literature_search(
             if search_warn:
                 status_box.write(f"⚠️ {search_warn}")
 
-            lit_progress_bar.progress(0.20, text=f"🤖 {tr('mining_stage_extraction')}")
+            stage2_bar_txt = (
+                f"🤖 {tr('mining_stage_extraction')}"
+                if active_gemini_key
+                else f"⚙️ {tr('mining_stage_extracting')}"
+            )
+            lit_progress_bar.progress(0.20, text=stage2_bar_txt)
             papers_to_extract = _dedup_papers_for_extraction(found, seen_dois, seen_titles)
             extractor = PaperExtractor(api_key=active_gemini_key, model_name=active_model)
 
@@ -1085,10 +1117,8 @@ def _execute_online_literature_search(
                         f"({len(accum_res)}/{len(papers_to_extract)})"
                     )
                 else:
-                    b_msg = (
-                        f"⚙️ {tr('mining_status_extracting')} "
-                        f"(Papers {p_start}–{p_end} / {len(papers_to_extract)})..."
-                    )
+                    papers_rng = tr("mining_papers_range", start=p_start, end=p_end, total=len(papers_to_extract))
+                    b_msg = f"⚙️ {tr('mining_status_extracting')} ({papers_rng})..."
                 lit_progress_bar.progress(pct, text=b_msg)
                 status_box.write(b_msg)
 
@@ -1127,14 +1157,11 @@ def _execute_online_literature_search(
         except Exception as lit_exc:
             logger.exception("Online literature search & extraction failed")
             status_box.update(
-                label="❌ Literature search / extraction failed",
+                label=f"❌ {tr('mining_failed_status_label')}",
                 state="error",
                 expanded=True,
             )
-            st.error(
-                f"Literature search or chemical extraction encountered an error: {lit_exc}. "
-                "Please verify your network connection, API key, or search query and retry."
-            )
+            st.error(tr("mining_failed_error_body", error=str(lit_exc)))
 
 
 def _render_online_search_page_cards(
@@ -1358,10 +1385,7 @@ def _resolve_batch_pdf_inputs(load_sample_pdf_btn: bool, uploaded_pdfs: Any) -> 
             sample_stream = io.BytesIO(_SAMPLE_PDF_PATH.read_bytes())
             sample_stream.name = _SAMPLE_PDF_PATH.name
             return [sample_stream]
-        st.error(
-            f"Benchmark sample PDF not found at `{_SAMPLE_PDF_PATH.name}`. "
-            "Please upload a research paper PDF manually."
-        )
+        st.error(tr("batch_pdf_sample_not_found_error", filename=_SAMPLE_PDF_PATH.name))
         return []
     if uploaded_pdfs:
         return list(uploaded_pdfs)
@@ -1390,10 +1414,12 @@ def _extract_batch_pdf_files(
             raw_text = extractor.extract_text_from_pdf(pdf_item)
             additives, summary = extractor.extract_from_text(raw_text)
             if active_batch_gemini_key and getattr(extractor, "last_error", None):
-                pdf_errors.append(f"{fname}: Gemini fallback ({str(extractor.last_error)[:120]})")
+                pdf_errors.append(
+                    tr("batch_pdf_gemini_fallback_error", filename=fname, error=str(extractor.last_error)[:120])
+                )
         except Exception as pdf_exc:
             logger.warning("Failed to parse/extract PDF '%s': %s", fname, pdf_exc)
-            err_msg = f"Failed to parse '{fname}': {pdf_exc}"
+            err_msg = tr("batch_pdf_parse_failed_error", filename=fname, error=str(pdf_exc))
             pdf_errors.append(err_msg)
             batch_results.append(
                 {
@@ -1495,7 +1521,7 @@ def _resolve_batch_pdf_two_tier(
             st.session_state["show_formulation_reminder_modal"] = True
     except Exception as tier_exc:
         logger.exception("Batch PDF candidate generation failed")
-        st.error(f"Candidate structure resolution failed: {tier_exc}")
+        st.error(tr("batch_pdf_resolution_failed_error", error=str(tier_exc)))
 
 
 def _build_batch_pdf_summary_rows(batch_saved: Sequence[Mapping[str, Any]]) -> List[Dict[str, str]]:
@@ -1521,10 +1547,15 @@ def _build_batch_pdf_summary_rows(batch_saved: Sequence[Mapping[str, Any]]) -> L
             )
             base_salt = tr("baseline_salt_unspecified") if is_unspecified_text(raw_salt) else raw_salt
             mechs_str = ", ".join(add.primary_mechanisms) if add.primary_mechanisms else (add.mechanism_summary or "")
-            sugg_source = "PubChem" if (sugg and "PubChem" in sugg.similarity_metric) else "Curated"
+            sugg_source = (
+                tr("batch_pdf_source_pubchem")
+                if (sugg and "PubChem" in sugg.similarity_metric)
+                else tr("batch_pdf_source_curated")
+            )
+            sim_lbl = tr("tier2_option_sim_label")
             sugg_str = (
                 f"{sugg.name} ({get_chemical_formula(sugg.smiles, sugg.name)}) "
-                f"[Sim: {sugg.similarity_score:.2f} | {sugg_source}]"
+                f"[{sim_lbl}: {sugg.similarity_score:.2f} | {sugg_source}]"
                 if sugg
                 else "—"
             )
@@ -1575,7 +1606,7 @@ def _render_batch_pdf_results(batch_saved: List[Dict[str, Any]], ctx: SidebarCon
         hide_index=True,
         width="stretch",
         height=min(240, 45 + len(summary_table_rows) * 35),
-        alt="Summary table of electrolyte additives, concentrations, baseline salts, and mechanisms extracted from uploaded PDFs",
+        alt=tr("alt_batch_pdf_summary_table"),
     )
 
     b_csv_data, b_xlsx_bytes = _get_cached_mined_exports(
@@ -1752,7 +1783,7 @@ def _render_batch_pdf_subtab(ctx: SidebarContext) -> None:
             )
             _resolve_batch_pdf_two_tier(extracted_additives_list, batch_results, lit_engine, progress_bar)
             if pdf_errors:
-                st.error("PDF processing warnings/errors:\n- " + "\n- ".join(pdf_errors))
+                st.error(tr("batch_pdf_warnings_header") + "\n- " + "\n- ".join(pdf_errors))
             done_msg = tr(
                 "batch_pdf_success_notice",
                 docs_count=len(files_to_process),
@@ -1779,6 +1810,20 @@ def render_tab2_discovery(ctx: SidebarContext) -> None:
     st.markdown(tr("tab2_desc"))
 
     if st.session_state.get("unit_conversion_warning"):
+        warn_meta = st.session_state.get("_unit_conversion_warning_meta")
+        if isinstance(warn_meta, Mapping):
+            cur_lang = str(st.session_state.get("app_language", "en") or "en")
+            _, _, _, _, localized_warn = resolve_concentration_to_mM(
+                value=warn_meta.get("value"),
+                unit=warn_meta.get("unit"),
+                smiles=warn_meta.get("smiles"),
+                mw=warn_meta.get("mw"),
+                raw_text=warn_meta.get("raw_text"),
+                fallback_conc_mM=float(warn_meta.get("fallback_conc_mM", 10.0)),
+                lang=cur_lang,
+            )
+            if localized_warn:
+                st.session_state["unit_conversion_warning"] = localized_warn
         st.warning(str(st.session_state["unit_conversion_warning"]))
 
     lit_input_tabs = st.tabs(

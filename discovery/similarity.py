@@ -23,6 +23,8 @@ from discovery.chem.compatibility import (
     COMPATIBILITY_MATRIX as COMPATIBILITY_MATRIX,
     assess_electrolyte_compatibility as assess_electrolyte_compatibility,
     generate_chemoinformatic_rationale as generate_chemoinformatic_rationale,
+    localize_candidate_compatibility_note as localize_candidate_compatibility_note,
+    resolve_compatibility_status_code as resolve_compatibility_status_code,
 )
 from discovery.chem.descriptors import (
     FG_PATTERNS as FG_PATTERNS,
@@ -79,8 +81,10 @@ __all__ = [
     "get_morgan_fingerprint",
     "is_esol_applicable",
     "is_non_small_molecule",
+    "localize_candidate_compatibility_note",
     "normalize_baseline_salt",
     "resolve_chemical_name_to_smiles",
     "resolve_chemical_structure",
+    "resolve_compatibility_status_code",
     "standardize_organic_core",
 ]

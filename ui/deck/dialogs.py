@@ -91,7 +91,7 @@ def _render_post_extraction_reminder_dialog(is_demo_mode: bool = True) -> None:
                 st.space("small")
             dont_show = st.checkbox(
                 tr("modal_dont_show_again"), key="chk_dont_show_formulation_reminder",
-                help="Do not show this workflow tip again in this session",
+                help=tr("modal_dont_show_again_help"),
             )
             st.space("small")
 
@@ -188,7 +188,7 @@ def _render_upload_popover(
 
     with st.popover(
         f"📤 {tr('btn_upload_additives')}", width=width, key=f"upload_additives_popover_{key_suffix}",
-        help="Import up to 5,000 additives from .csv, .tsv, .xlsx, .txt, .json, or .sdf with auto-deduplication",
+        help=tr("upload_popover_help"),
     ):
         st.markdown(
             f'<div style="font-size: 0.96rem; font-weight: 700; margin-bottom: 2px;">📤 {escape_html(tr("upload_additives_title"))}</div>',
@@ -220,7 +220,7 @@ def _render_upload_popover(
         )
         up_labels = {"append": tr("upload_mode_append"), "replace": tr("upload_mode_replace")}
         up_mode = st.radio(
-            "Import Mode", ["append", "replace"], index=0, format_func=lambda x: up_labels.get(x, x),
+            tr("upload_import_mode_label"), ["append", "replace"], index=0, format_func=lambda x: up_labels.get(x, x),
             horizontal=True, label_visibility="collapsed", key=f"upload_mode_radio_{key_suffix}",
         )
         resolve_pc = st.checkbox(
@@ -233,9 +233,9 @@ def _render_upload_popover(
         for notice in notices:
             st.caption(f"ℹ️ {notice}")
         if not raw_recs:
-            st.warning("No valid additive records found. Please ensure the file has an 'Additive Name' column or uses our template.")
+            st.warning(tr("upload_no_valid_records_warning"))
             return
-        st.success(f"✅ Found {len(raw_recs)} records in file.")
+        st.success(f"✅ {tr('upload_records_found_success', count=len(raw_recs))}")
         if st.button(f"🚀 {tr('btn_import_additives')}", type="primary", width="stretch", key=f"btn_commit_upload_additives_{key_suffix}"):
             _commit_uploaded_candidates(raw_recs, up_mode=up_mode, resolve_pubchem=resolve_pc)
 
@@ -289,11 +289,12 @@ def _apply_edit_to_candidate(
 def _render_edit_form_fields(
     cand: CandidateMolecule, idx: int,
 ) -> Tuple[str, str, float, str, str, str, str]:
+    cur_lang = str(st.session_state.get("app_language", "en") or "en")
     edit_name = st.text_input(tr("edit_additive_name_label"), value=cand.name, key=f"edit_name_in_{idx}")
     cur_salt = cand.parent_baseline_electrolyte or "2 M ZnSO4"
     edit_salt = st.text_input(
         tr("baseline_electrolyte"), value="2 M ZnSO4" if is_unspecified_text(cur_salt) else cur_salt,
-        help="e.g. 2 M ZnSO4, 1 M Zn(OTf)2, 3 M Zn(OTf)2, 0.5 M Zn(ClO4)2", key=f"edit_salt_in_{idx}",
+        help=tr("edit_baseline_salt_help"), key=f"edit_salt_in_{idx}",
     )
     orig_unit = (cand.reported_concentration_unit or "mM").strip() or "mM"
     unit_opts = list(_EDIT_UNIT_OPTIONS)
@@ -306,10 +307,12 @@ def _render_edit_form_fields(
         conc_lbl = re.sub(r"\(mM\)", f"({orig_unit})", tr("edit_concentration_label")) if orig_unit != "mM" else tr("edit_concentration_label")
         edit_conc = st.number_input(conc_lbl, value=cur_conc, min_value=0.0, max_value=1_000_000.0, step=1.0, key=f"edit_conc_in_{idx}")
     with col_eu:
-        edit_unit = st.selectbox("Unit", options=unit_opts, index=unit_opts.index(orig_unit), key=f"edit_unit_in_{idx}")
+        edit_unit = st.selectbox(tr("edit_unit_label"), options=unit_opts, index=unit_opts.index(orig_unit), key=f"edit_unit_in_{idx}")
 
     mw_val = cand.molecular_weight if (cand.molecular_weight and cand.molecular_weight > 0) else None
-    _, _, _, is_molar, warn = resolve_concentration_to_mM(value=edit_conc, unit=edit_unit, smiles=cand.smiles or None, mw=mw_val, fallback_conc_mM=10.0)
+    _, _, _, is_molar, warn = resolve_concentration_to_mM(
+        value=edit_conc, unit=edit_unit, smiles=cand.smiles or None, mw=mw_val, fallback_conc_mM=10.0, lang=cur_lang,
+    )
     if not is_molar and warn:
         st.warning(warn)
 
@@ -318,7 +321,7 @@ def _render_edit_form_fields(
     cur_mechs = ", ".join(cand.reported_mechanisms) if cand.reported_mechanisms else (cand.mechanism_summary or "")
     edit_mechs = st.text_input(
         tr("edit_mechanisms_label"), value="" if is_unspecified_text(cur_mechs) else cur_mechs,
-        placeholder="e.g. Solvation sheath modulation, Dendrite suppression", key=f"edit_mechs_in_{idx}",
+        placeholder=tr("edit_mechanisms_placeholder"), key=f"edit_mechs_in_{idx}",
     )
     return edit_name, edit_salt, float(edit_conc), edit_unit, edit_smiles, edit_formula, edit_mechs
 

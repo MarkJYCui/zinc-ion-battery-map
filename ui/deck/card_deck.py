@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -9,7 +10,8 @@ import streamlit as st
 
 from discovery.formula_utils import format_chem_formula, format_solubility_conc, get_chemical_formula
 from discovery.search import clean_scientific_text
-from discovery.similarity import is_esol_applicable
+from discovery.similarity import is_esol_applicable, localize_candidate_compatibility_note
+from localization import get_text
 from models import CandidateMolecule
 from ui.deck.candidate_state import (
     PAGE_SIZE,
@@ -57,21 +59,56 @@ class _TopDropdownMeta:
     last_key: str
     top_flag: str
     label_key: str
-    help_text: str
+    help_key: str
 
 
 _TOP_DROPDOWN_META: Dict[TierName, _TopDropdownMeta] = {
     "tier1": _TopDropdownMeta(
         "step2_tier1_additive_dropdown", "pending_tier1_choice", "last_tier1_choice",
         "_tier1_top_changed_this_run", "select_tier1_dropdown_label",
-        "Select a literature additive for formulation planning",
+        "help_select_tier1_top",
     ),
     "tier2": _TopDropdownMeta(
         "tab2_suggested_additives_dropdown", "pending_tier2_choice", "last_suggested_choice",
         "_tier2_top_changed_this_run", "select_tier2_dropdown_label",
-        "Select an AI-suggested similar molecule for formulation planning",
+        "help_select_tier2_top",
     ),
 }
+
+_UPLOAD_CITATION_RE = re.compile(
+    r"^User uploaded additive\.\s*Reported in (\d+) citation\(s\)\.(?:\s*Highly cited chemistry \((\d+)x mentions\)\.)?$",
+    re.IGNORECASE,
+)
+
+
+def _localize_tier1_rationale(cand: CandidateMolecule, cur_lang: str) -> str:
+    """Dynamically localize known session-cached Tier 1 provenance rationales for `cur_lang`."""
+    raw = str(cand.rationale or "").strip()
+    if raw.startswith("Extracted from literature paper:"):
+        title = raw.split(":", 1)[1].strip() or str(cand.source_paper_title or "")
+        return get_text("card_rationale_extracted_paper", lang=cur_lang, title=title)
+    if raw.startswith("Extracted from batch literature PDF:"):
+        fname = raw.split(":", 1)[1].strip()
+        return get_text("card_rationale_extracted_pdf", lang=cur_lang, filename=fname)
+    if raw.startswith("Direct literature finding:"):
+        has_salt = bool(cand.parent_baseline_electrolyte) and not is_unspecified_text(cand.parent_baseline_electrolyte)
+        salt_disp = format_chem_formula(cand.parent_baseline_electrolyte or "") if has_salt else ""
+        if cand.reported_concentration is not None and has_salt:
+            conc_str = f"{cand.reported_concentration:g} {cand.reported_concentration_unit or 'mM'}"
+            return get_text(
+                "card_rationale_direct_finding_conc_salt",
+                lang=cur_lang, name=cand.name, conc=conc_str, salt=salt_disp,
+            )
+        if has_salt:
+            return get_text("card_rationale_direct_finding_salt", lang=cur_lang, name=cand.name, salt=salt_disp)
+        return get_text("card_rationale_direct_finding", lang=cur_lang, name=cand.name)
+    m_up = _UPLOAD_CITATION_RE.match(raw)
+    if m_up:
+        base = get_text("card_rationale_uploaded_citations", lang=cur_lang, count=int(m_up.group(1)))
+        if m_up.group(2):
+            return f"{base} {get_text('card_rationale_highly_cited', lang=cur_lang, count=int(m_up.group(2)))}"
+        return base
+    return raw
 
 
 def _render_pagination_bar(tier: TierName, total_items: int, page_size: int = PAGE_SIZE) -> Tuple[int, int]:
@@ -129,23 +166,30 @@ def _build_tier1_card_parts(cand: CandidateMolecule, is_active: bool, cur_lang: 
         f'<em>{escape_html(tr("card_mechanism_none_or_unspecified"))}</em>'
         if is_unspecified_text(raw_m) else f"<em>{escape_html(clean_scientific_text(raw_m))}</em>"
     )
+    rationale_disp = _localize_tier1_rationale(cand, cur_lang)
     body = (
         f'<div style="font-size: 0.86rem; color: inherit; margin-bottom: 2px;">• <strong>{escape_html(tr("card_reported_conc"))}:</strong> {conc_disp} | <strong>{escape_html(tr("card_baseline_salt"))}:</strong> {salt_disp}</div>'
         f'<div style="font-size: 0.86rem; color: inherit; margin-bottom: 2px;">• <strong>{escape_html(tr("card_delaney_esol"))}:</strong> {esol_disp} | <strong>{escape_html(tr("card_safety_cap"))}:</strong> {safety_disp}</div>'
         f'<div class="candidate-card-clamp" style="font-size: 0.82rem; color: inherit; margin-bottom: 2px;">• <strong>{escape_html(tr("card_mechanisms"))}:</strong> {mechs_disp}</div>'
-        f'<div class="candidate-card-clamp" style="font-size: 0.82rem; color: inherit;">• <strong>{escape_html(tr("card_provenance_label"))}:</strong> {prov_badge} — <em>{escape_html(clean_scientific_text(cand.rationale))}</em></div>'
+        f'<div class="candidate-card-clamp" style="font-size: 0.82rem; color: inherit;">• <strong>{escape_html(tr("card_provenance_label"))}:</strong> {prov_badge} — <em>{escape_html(clean_scientific_text(rationale_disp))}</em></div>'
     )
     return ("#2ecc71" if is_active else "#1f77b4"), f"{prov_badge}{active_badge}", body
 
 
-def _build_tier2_card_parts(cand: CandidateMolecule, is_active: bool, esol_disp: str, safety_disp: str) -> Tuple[str, str, str]:
+def _build_tier2_card_parts(
+    cand: CandidateMolecule, is_active: bool, cur_lang: str, esol_disp: str, safety_disp: str,
+) -> Tuple[str, str, str]:
     badges = (
         f'<span class="badge-tag badge-green">✅ {escape_html(tr("card_active_badge"))}</span>'
         if is_active else f'<span class="badge-tag badge-purple">✨ {escape_html(tr("tier_untested_badge"))}</span>'
     )
     sim = cand.similarity_score if cand.similarity_score is not None else 0.5
-    source_lbl = "PubChem Live Search" if "PubChem" in (cand.similarity_metric or "") else "Curated Scaffolds"
-    compat = cand.electrolyte_compatibility_note or "Compatible across zinc salt systems"
+    source_lbl = (
+        get_text("tier2_source_pubchem", lang=cur_lang)
+        if "PubChem" in (cand.similarity_metric or "")
+        else get_text("tier2_source_curated", lang=cur_lang)
+    )
+    compat = localize_candidate_compatibility_note(cand, lang=cur_lang)
     body = (
         f'<div style="font-size: 0.86rem; color: inherit; margin-bottom: 2px;">• <strong>{escape_html(tr("card_tanimoto_similarity"))}:</strong> <span class="badge-tag badge-purple">{sim:.2f}</span> | <strong>{escape_html(tr("card_provenance_label"))}:</strong> <span class="badge-tag badge-blue">{escape_html(source_lbl)}</span></div>'
         f'<div style="font-size: 0.86rem; color: inherit; margin-bottom: 2px;">• <strong>{escape_html(tr("card_delaney_esol"))}:</strong> {esol_disp} | <strong>{escape_html(tr("card_safety_cap"))}:</strong> {safety_disp}</div>'
@@ -161,7 +205,7 @@ def _build_candidate_card_html(tier: TierName, cand: CandidateMolecule, *, is_ac
     border, badges, body = (
         _build_tier1_card_parts(cand, is_active, cur_lang, esol_disp, safety_disp)
         if tier == "tier1"
-        else _build_tier2_card_parts(cand, is_active, esol_disp, safety_disp)
+        else _build_tier2_card_parts(cand, is_active, cur_lang, esol_disp, safety_disp)
     )
     return (
         f'<div class="paper-analysis-box candidate-card-deck-box" style="border-left: 4px solid {border};">'
@@ -193,7 +237,7 @@ def _render_candidate_card_grid(tier: TierName, candidates: List[CandidateMolecu
                 if st.button(
                     f"🧪 {tr('btn_use_this_additive')}: {cand.name}", key=f"{btn_prefix}_{idx}",
                     type="primary" if not is_active else "secondary", width="stretch",
-                    help=f"Select {cand.name} for formulation planning",
+                    help=tr("help_use_this_additive", name=cand.name),
                 ):
                     sync_tier_selection_state(tier, idx, cand.name, set_selected_additive=(tier == "tier1"))
                     apply_candidate_to_session(
@@ -267,7 +311,7 @@ def _render_tier_dropdown(
         return st.selectbox(
             tr(meta.label_key), range(len(candidates)),
             format_func=lambda i: format_tier_option(tier, candidates[i], cur_lang=params.cur_lang, unspec_conc_label=u_conc, unspec_salt_label=u_salt),
-            index=None, key=meta.widget_key, help=meta.help_text,
+            index=None, key=meta.widget_key, help=tr(meta.help_key),
         )
 
     cols = st.columns([3.1, 0.95, 0.95], vertical_alignment="bottom") if is_t1 else None
@@ -359,7 +403,9 @@ def _render_tier_tab(
             if picked.reported_concentration is None:
                 st.caption(f"💡 {tr('exploratory_anchor_notice', conc=15.0)}")
             else:
-                _, _, is_molar, unit_warn = _resolve_candidate_concentration_mM(picked, fallback_conc_mM=10.0)
+                _, _, is_molar, unit_warn = _resolve_candidate_concentration_mM(
+                    picked, fallback_conc_mM=10.0, lang=params.cur_lang,
+                )
                 if not is_molar and unit_warn:
                     st.warning(unit_warn)
 

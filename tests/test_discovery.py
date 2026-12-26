@@ -2155,12 +2155,19 @@ def test_a4_03_esol_gating_zero_atom_and_applicability_domain():
     assert sc_desc["esol_applicable"] is False
 
     sc_mol = Chem.MolFromSmiles(sc_smi)
+    expected_out_markers = {
+        "en": "Outside ESOL domain",
+        "fr": "hors du domaine d'applicabilité Delaney ESOL",
+        "zh": "超出 Delaney ESOL 适用域",
+    }
     for lang in ("en", "fr", "zh"):
         rat = generate_chemoinformatic_rationale(
             "Sodium citrate", sc_mol, "Citric Acid", 0.33, logs=7.862, lang=lang
         )
         assert "72777" not in rat["full_rationale"]
-        assert "Outside ESOL domain" in rat["physical_hypothesis"]
+        assert expected_out_markers[lang] in rat["physical_hypothesis"]
+        if lang != "en":
+            assert "Outside ESOL domain" not in rat["physical_hypothesis"]
 
 
 def test_a4_06_pubchem_runtime_cache_retry_encoding_and_mw_none(tmp_path):

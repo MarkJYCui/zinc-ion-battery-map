@@ -15,6 +15,8 @@ from rdkit import Chem
 from rdkit.Chem import Descriptors, rdFingerprintGenerator, rdMolDescriptors
 from rdkit.Chem.MolStandardize import rdMolStandardize
 
+from localization import get_text
+
 logger = logging.getLogger("RDKitSimilarityEngine")
 
 # Shared modern RDKit Morgan fingerprint generator (zero deprecation warnings, chirality-aware)
@@ -242,7 +244,7 @@ def _is_neutral_aqueous_zwitterion(mol: Any) -> bool:
     )
 
 
-def _check_multicomponent_esol(mol: Any) -> Optional[str]:
+def _check_multicomponent_esol(mol: Any, lang: str = "en") -> Optional[str]:
     frags = Chem.GetMolFrags(mol, asMols=True)
     if len(frags) <= 1:
         return None
@@ -252,21 +254,21 @@ def _check_multicomponent_esol(mol: Any) -> Optional[str]:
         for f in frags
     )
     if has_ionic_frag:
-        return "Ionic salt (outside ESOL domain)"
+        return get_text("esol_reason_ionic_salt", lang=lang)
     non_water = [f for f in frags if str(Chem.MolToSmiles(f, canonical=True)) != "O"]
     if len(non_water) == 1 and len(non_water) < len(frags):
-        return "Neutral hydrate (outside ESOL domain)"
-    return "Multi-component mixture (outside ESOL domain)"
+        return get_text("esol_reason_neutral_hydrate", lang=lang)
+    return get_text("esol_reason_multicomponent", lang=lang)
 
 
-def _check_composition_and_charge_esol(mol: Any) -> Optional[str]:
+def _check_composition_and_charge_esol(mol: Any, lang: str = "en") -> Optional[str]:
     atoms = list(mol.GetAtoms())
     if not any(int(a.GetAtomicNum()) == 6 for a in atoms):
-        return "Inorganic species (outside ESOL domain)"
+        return get_text("esol_reason_inorganic", lang=lang)
     if any(int(a.GetAtomicNum()) not in _ESOL_ALLOWED_ATOMIC_NUMS for a in atoms):
-        return "Metal / inorganic species (outside ESOL domain)"
+        return get_text("esol_reason_metal_inorganic", lang=lang)
     if int(Chem.GetFormalCharge(mol)) != 0:
-        return "Charged ion (outside ESOL domain)"
+        return get_text("esol_reason_charged_ion", lang=lang)
 
     for atom in atoms:
         fc = int(atom.GetFormalCharge())
@@ -275,21 +277,21 @@ def _check_composition_and_charge_esol(mol: Any) -> Optional[str]:
                 (int(nbr.GetFormalCharge()) * fc) < 0 for nbr in atom.GetNeighbors()
             )
             if not has_bonded_countercharge:
-                return "Zwitterion / ionic species (outside ESOL domain)"
+                return get_text("esol_reason_zwitterion_ionic", lang=lang)
 
     canon_no_iso = str(Chem.MolToSmiles(mol, canonical=True, isomericSmiles=False))
     if canon_no_iso in _ESOL_EXCLUDED_GASES:
-        return "Volatile gas / inorganic carbon species (outside ESOL domain)"
+        return get_text("esol_reason_volatile_gas", lang=lang)
     atom_nums = {int(a.GetAtomicNum()) for a in atoms}
     if atom_nums.issubset({1, 6}) and sum(1 for a in atoms if int(a.GetAtomicNum()) == 6) <= 4:
-        return "Volatile gas / light hydrocarbon (outside ESOL domain)"
+        return get_text("esol_reason_light_hydrocarbon", lang=lang)
 
     if _is_neutral_aqueous_zwitterion(mol):
-        return "Aqueous zwitterion / amphoteric species (outside ESOL domain)"
+        return get_text("esol_reason_aqueous_zwitterion", lang=lang)
     return None
 
 
-def is_esol_applicable(mol: Any, logs: Optional[float] = None) -> Tuple[bool, str]:
+def is_esol_applicable(mol: Any, logs: Optional[float] = None, lang: str = "en") -> Tuple[bool, str]:
     """
     Check whether a molecule falls strictly within Delaney ESOL's scientific applicability domain:
     1. Valid, RDKit-parseable structure with > 0 atoms and > 0 heavy atoms.
@@ -301,53 +303,54 @@ def is_esol_applicable(mol: Any, logs: Optional[float] = None) -> Tuple[bool, st
     6. Small-molecule MW <= 600 Da (Delaney 2004 drug-like organic domain).
     7. Estimated LogS within physical aqueous bounds (-10.0 < LogS <= 1.74, below pure water 55.5 M).
     """
+    resolved_lang = (lang or "en").strip().lower()
     if mol is None:
-        return False, "Valid SMILES required"
+        return False, get_text("esol_reason_valid_smiles", lang=resolved_lang)
     if isinstance(mol, str):
         s = mol.strip()
         if not s:
-            return False, "Valid SMILES required"
+            return False, get_text("esol_reason_valid_smiles", lang=resolved_lang)
         mol = Chem.MolFromSmiles(s, sanitize=True)
         if mol is None:
-            return False, "Valid SMILES required"
+            return False, get_text("esol_reason_valid_smiles", lang=resolved_lang)
 
     try:
         if int(mol.GetNumAtoms()) == 0 or int(mol.GetNumHeavyAtoms()) == 0:
-            return False, "Outside ESOL domain"
+            return False, get_text("esol_reason_outside_domain", lang=resolved_lang)
 
-        multi_err = _check_multicomponent_esol(mol)
+        multi_err = _check_multicomponent_esol(mol, lang=resolved_lang)
         if multi_err is not None:
             return False, multi_err
 
-        comp_err = _check_composition_and_charge_esol(mol)
+        comp_err = _check_composition_and_charge_esol(mol, lang=resolved_lang)
         if comp_err is not None:
             return False, comp_err
 
         mw = float(Descriptors.MolWt(mol))
         if not math.isfinite(mw) or mw > _ESOL_MAX_MW_DA:
-            return False, f"High-MW macromolecule ({mw:.1f} Da > 600 Da, outside ESOL domain)"
+            return False, get_text("esol_reason_high_mw", lang=resolved_lang, mw=mw)
 
         esol_val = logs if logs is not None else calculate_delaney_esol(mol)
         if esol_val is None or not math.isfinite(float(esol_val)):
-            return False, "Outside ESOL domain"
+            return False, get_text("esol_reason_outside_domain", lang=resolved_lang)
         if float(esol_val) <= _ESOL_MIN_LOGS:
-            return False, "Outside ESOL domain (predicted LogS <= -10.0)"
+            return False, get_text("esol_reason_logs_too_low", lang=resolved_lang)
         if float(esol_val) > _ESOL_MAX_LOGS:
-            return False, "Outside ESOL domain (predicted solubility exceeds physical water molarity limit)"
+            return False, get_text("esol_reason_logs_exceeds_water", lang=resolved_lang)
 
         return True, ""
     except (RuntimeError, ValueError, TypeError, OverflowError) as exc:
         logger.debug("ESOL applicability check failed: %s", exc)
-        return False, "Outside ESOL domain"
+        return False, get_text("esol_reason_outside_domain", lang=resolved_lang)
 
 
-def compute_mol_descriptors(mol: Any) -> Dict[str, Any]:
+def compute_mol_descriptors(mol: Any, lang: str = "en") -> Dict[str, Any]:
     """
     Single source of truth for RDKit physicochemical descriptors and domain-gated Delaney ESOL.
     Shared by RDKitSimilarityEngine and additive_importer to guarantee consistent HBD/HBA and ESOL.
     """
     raw_logs = calculate_delaney_esol(mol)
-    esol_ok, esol_reason = is_esol_applicable(mol, raw_logs)
+    esol_ok, esol_reason = is_esol_applicable(mol, raw_logs, lang=lang)
     return {
         "molecular_weight": round(float(Descriptors.MolWt(mol)), 2),
         "logp": round(float(Descriptors.MolLogP(mol)), 2),

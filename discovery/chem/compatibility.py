@@ -1,14 +1,17 @@
 """
 Declarative Multi-Electrolyte Compatibility Matrix & Localized Chemoinformatic Rationale.
-Replaces the 398-LOC procedural compatibility switch and 125-LOC hardcoded EN/FR/ZH prose
-from ``discovery/similarity.py`` with a declarative ``COMPATIBILITY_MATRIX[primary_group][salt]``
-table and ``localization.py``-backed rationale synthesis.
+
+Stores canonical status/effectiveness codes (``status_code`` / ``eff_code``) alongside
+``locales/{en,fr,zh}.json``-backed mechanistic notes and summaries while preserving
+backward-compatible ``COMPATIBILITY_MATRIX`` and ``lang="en"`` defaults.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Sequence, Tuple
+
+from rdkit import Chem
 
 from discovery.chem.descriptors import (
     _ESOL_MAX_LOGS,
@@ -19,7 +22,7 @@ from discovery.chem.descriptors import (
 )
 from discovery.chem.registry import SUPPORTED_SALTS
 from discovery.chem.salt_parser import normalize_baseline_salt
-from localization import get_text
+from localization import SUPPORTED_LANGUAGES, get_text
 from models import ElectrolyteCompatibilityDetail
 
 PRIMARY_GROUP_PRIORITY: Tuple[str, ...] = (
@@ -31,328 +34,114 @@ PRIMARY_GROUP_PRIORITY: Tuple[str, ...] = (
     "ether_polyether",
     "carboxylate",
 )
+_ZNSO4_VALIDATED_GROUPS: FrozenSet[str] = frozenset(PRIMARY_GROUP_PRIORITY)
+_VALID_STATUS_CODES: FrozenSet[str] = frozenset({"validated", "highly_compatible", "compatible", "caution"})
 
-# Declarative compatibility matrix: primary_group -> salt -> (status, expected_effectiveness, notes)
-COMPATIBILITY_MATRIX: Dict[str, Dict[str, Tuple[str, str, str]]] = {
+_SALT_KEY_SLUGS: Dict[str, str] = {
+    "ZnSO4": "znso4",
+    "Zn(OTf)2": "znotf2",
+    "Zn(ClO4)2": "znclo42",
+    "Zn(TFSI)2": "zntfsi2",
+    "ZnCl2": "zncl2",
+    "Zn(CH3COO)2": "znch3coo2",
+}
+
+# Canonical compatibility matrix codes: primary_group -> salt -> (status_code, eff_code)
+COMPATIBILITY_MATRIX_CODES: Dict[str, Dict[str, Tuple[str, str]]] = {
     "polyol": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Reconstructs Zn²⁺ solvation sheath by displacing active water, suppresses byproduct basic zinc sulfate (BZS) passivation, and elevates HER overpotential for uniform (002) deposition.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation; works synergistically with bulky OTf- anions to promote in situ ZnF2-rich SEI while displacing coordinated water.",
-        ),
-        "Zn(ClO4)2": (
-            "Highly Compatible",
-            "High",
-            "Weakly coordinating ClO4- enables rapid Zn²⁺ desolvation kinetics; neutral polyols modulate water activity and suppress HER without impeding the ultrafast charge transfer kinetics of perchlorate.",
-        ),
-        "Zn(TFSI)2": (
-            "Highly Compatible",
-            "High",
-            "In water-in-salt (WiSE) or concentrated Zn(TFSI)2 systems, polyols bind residual free water molecules, expanding the electrochemical stability window (ESW > 2.2 V) and suppressing water splitting.",
-        ),
-        "ZnCl2": (
-            "Compatible",
-            "Moderate",
-            "Concentrated ZnCl2 exhibits rich chlorozinc complex anions ([ZnCl4]2-); polyols intercalate into the complex network to reduce solution viscosity, though high acidity at elevated ZnCl2 concentrations must be monitored.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Acetate buffers electrolyte pH (~5-6); polyols synergistically regulate Zn²⁺ nucleation morphology without perturbing the mild acetate buffer equilibrium.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("highly_compatible", "high"),
+        "Zn(TFSI)2": ("highly_compatible", "high"),
+        "ZnCl2": ("compatible", "moderate"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "amide_urea": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Carbonyl O coordinates Zn²⁺ preferentially over H2O, disrupting water hydrogen bonding, eliminating BZS accumulation, and mitigating hydrogen evolution.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Strongly compatible; amide coordination reconstructs the Zn²⁺ sheath alongside OTf- to promote a stable, compact fluoride/organic hybrid interphase.",
-        ),
-        "Zn(ClO4)2": (
-            "Highly Compatible",
-            "High",
-            "Amide carbonyls moderate the electric field and coordinate Zn²⁺, balancing the ultra-rapid desolvation of weakly coordinating ClO4- to prevent localized runaway dendrites.",
-        ),
-        "Zn(TFSI)2": (
-            "Highly Compatible",
-            "High",
-            "Amides readily participate in deep eutectic solvents (DES) or hybrid solvates with Zn(TFSI)2, significantly suppressing free water activity and widening the cathodic stability window.",
-        ),
-        "ZnCl2": (
-            "Highly Compatible",
-            "High",
-            "Readily forms low-temperature deep eutectic electrolytes (e.g., ZnCl2-urea DES), altering [ZnClx(H2O)y]2-x speciation, lowering freezing point, and inhibiting dendrites.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Co-exists stably with acetate anions, contributing solvation sheath modulation while acetate maintains mild pH buffering.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("highly_compatible", "high"),
+        "Zn(TFSI)2": ("highly_compatible", "high"),
+        "ZnCl2": ("highly_compatible", "high"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "thiocarbonyl": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Adsorbs strongly via soft sulfur on Zn (002) facets, regulating 2D zinc ion diffusion and suppressing parasitic HER and BZS formation.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Synergistic dual-protection mechanism: sulfur interfacial adsorption directs smooth planar plating while OTf- reduction generates a fluorinated SEI.",
-        ),
-        "Zn(ClO4)2": (
-            "Compatible",
-            "Moderate",
-            "Interfacial thiocarbonyl adsorption acts as a kinetic regulator, moderating the rapid deposition flux induced by non-coordinating ClO4- anions.",
-        ),
-        "Zn(TFSI)2": (
-            "Compatible",
-            "Moderate",
-            "Acts effectively as an interfacial adsorption leveler; retains surface-directing capability in fluorinated WiSE formulations.",
-        ),
-        "ZnCl2": (
-            "Caution / Conditional",
-            "Conditional",
-            "High nucleophilic Cl- anion concentrations competitively adsorb on the Zn surface, potentially displacing thiocarbonyl ligands; concentration optimization is required to maintain effective surface coverage.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Operates effectively under acetate's buffered pH; sulfur adsorption guides planar zinc deposition without interfering with acetate coordination.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("compatible", "moderate"),
+        "Zn(TFSI)2": ("compatible", "moderate"),
+        "ZnCl2": ("caution", "conditional"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "quaternary_ammonium": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Classic dynamic electrostatic shielding layer (DESL); selectively adsorbs at electric-field concentrations to eliminate dendrite initiation.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Cationic shielding operates synergistically with OTf- anion decomposition, creating a dual electrostatic and fluorinated interphase barrier against dendrites.",
-        ),
-        "Zn(ClO4)2": (
-            "Highly Compatible",
-            "High",
-            "Counteracts perchlorate's high ionic conductivity and fast kinetics by preventing localized charge clustering and rapid tip growth.",
-        ),
-        "Zn(TFSI)2": (
-            "Caution / Conditional",
-            "Conditional",
-            "Bulky organic quaternary ammonium cations may form low-solubility hydrophobic ion pairs [NR4][TFSI] with bulky TFSI- anions, risking phase separation or precipitation; verify solubility limits before robotic formulation.",
-        ),
-        "ZnCl2": (
-            "Compatible",
-            "Moderate",
-            "Electrostatic shielding is active, but high ionic strength in concentrated ZnCl2 compacts the electric double layer (EDL); additive dosage may need upward adjustment to sustain effective shielding.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Fully compatible with acetate buffer electrolytes; electrostatic shielding functions without altering bulk electrolyte equilibrium.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("highly_compatible", "high"),
+        "Zn(TFSI)2": ("caution", "conditional"),
+        "ZnCl2": ("compatible", "moderate"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "sulfoxide": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "High Gutmann donor number S=O coordinates Zn²⁺ preferentially, replaces inner-sphere water, lowers water activity, suppresses hydrogen evolution, and eliminates basic zinc sulfate precipitation.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Hybrid sulfoxide-triflate solvation suppresses water reactivity while assisting OTf- anion participation in the inner sheath to form a robust ZnF2-rich interphase.",
-        ),
-        "Zn(ClO4)2": (
-            "Highly Compatible",
-            "High",
-            "Strongly coordinates Zn²⁺ in non-coordinating ClO4- electrolytes, providing robust solvation protection and wide electrochemical stability windows without compromising rate capability.",
-        ),
-        "Zn(TFSI)2": (
-            "Highly Compatible",
-            "High",
-            "Highly effective in hybrid water-in-salt / molecular co-solvent electrolytes; depresses electrolyte freezing point, widens the voltage window beyond 2.5 V, and suppresses water reduction.",
-        ),
-        "ZnCl2": (
-            "Compatible",
-            "Moderate",
-            "Modulates [ZnClx(H2O)y]2-x coordination and lowers solution viscosity; however, strong Zn²⁺-sulfoxide coordination alters chlorozincate equilibrium and should be dosed cautiously.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Synergistically modulates solvation with acetate ligands, lowering water activity while maintaining stable pH buffering.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("highly_compatible", "high"),
+        "Zn(TFSI)2": ("highly_compatible", "high"),
+        "ZnCl2": ("compatible", "moderate"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "ether_polyether": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Flexible Lewis-basic ether oxygens chelate Zn²⁺ gently, displacing inner-sphere water, suppressing BZS flakes, and smoothing interfacial desolvation.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Neutral ether/glyme ligands co-solvate Zn²⁺ alongside bulky OTf- anions, lowering water activity and fostering a compact ZnF2-rich protective interphase.",
-        ),
-        "Zn(ClO4)2": (
-            "Highly Compatible",
-            "High",
-            "Weak-to-moderate ether chelation tempers the rapid desolvation kinetics of ClO4-, promoting uniform planar Zn nucleation.",
-        ),
-        "Zn(TFSI)2": (
-            "Highly Compatible",
-            "High",
-            "Glyme and polyether ligands integrate seamlessly into concentrated Zn(TFSI)2 electrolytes, depressing free water activity and expanding the electrochemical stability window.",
-        ),
-        "ZnCl2": (
-            "Compatible",
-            "Moderate",
-            "Ether oxygens help dissociate bulky chlorozincate clusters and lower viscosity; confirm phase miscibility at very high ZnCl2 concentrations.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Non-ionic ether coordination operates cleanly alongside mild acetate pH buffering without perturbing bulk salt solubility.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("highly_compatible", "high"),
+        "Zn(TFSI)2": ("highly_compatible", "high"),
+        "ZnCl2": ("compatible", "moderate"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
     "carboxylate": {
-        "ZnSO4": (
-            "Highly Compatible",
-            "High",
-            "Chelating carboxylate groups coordinate Zn²⁺ strongly, buffer local pH to inhibit basic zinc sulfate (BZS) flakes, and promote dense organic-inorganic SEI formation.",
-        ),
-        "Zn(OTf)2": (
-            "Highly Compatible",
-            "High",
-            "Carboxylate interfacial chelation works synergistically with OTf- anion reduction to form a hybrid organic-ZnF2 protective interphase.",
-        ),
-        "Zn(ClO4)2": (
-            "Compatible",
-            "Moderate",
-            "Strong carboxylate chelation moderates fast ClO4- deposition kinetics and stabilizes local pH near the zinc interface.",
-        ),
-        "Zn(TFSI)2": (
-            "Compatible",
-            "Moderate",
-            "Coordinates Zn²⁺ and buffers interfacial pH in TFSI- systems; verify multivalent carboxylate salt solubility in concentrated WiSE formulations.",
-        ),
-        "ZnCl2": (
-            "Caution / Conditional",
-            "Conditional",
-            "Highly acidic concentrated ZnCl2 electrolytes protonate weak carboxylates and excess Cl- competes for Zn²⁺ coordination; verify pH stability and solubility limits.",
-        ),
-        "Zn(CH3COO)2": (
-            "Highly Compatible",
-            "High",
-            "Shares native carboxylate ligand chemistry with acetate buffer, providing seamless pH stabilization and uniform Zn nucleation.",
-        ),
+        "ZnSO4": ("highly_compatible", "high"),
+        "Zn(OTf)2": ("highly_compatible", "high"),
+        "Zn(ClO4)2": ("compatible", "moderate"),
+        "Zn(TFSI)2": ("compatible", "moderate"),
+        "ZnCl2": ("caution", "conditional"),
+        "Zn(CH3COO)2": ("highly_compatible", "high"),
     },
     "general": {
-        "ZnSO4": (
-            "Compatible",
-            "Moderate",
-            "Standard aqueous baseline; observe whether additive prevents basic zinc sulfate (BZS) passivating flakes and stabilizes plating overpotentials.",
-        ),
-        "Zn(OTf)2": (
-            "Compatible",
-            "Moderate",
-            "Triflate electrolyte; assess interfacial synergy with in situ formed ZnF2-rich protective interphase.",
-        ),
-        "Zn(ClO4)2": (
-            "Compatible",
-            "Moderate",
-            "Perchlorate system with weakly coordinated ClO4-; check compatibility with high desolvation rate and fast mass transport.",
-        ),
-        "Zn(TFSI)2": (
-            "Compatible",
-            "Moderate",
-            "Water-in-salt / concentrated TFSI- regime; evaluate compatibility with expanded electrochemical stability window and solubility in high-concentration salt.",
-        ),
-        "ZnCl2": (
-            "Compatible",
-            "Moderate",
-            "Concentrated chloride complexation; evaluate stability against chlorozinc coordination and acidic solution environments.",
-        ),
-        "Zn(CH3COO)2": (
-            "Compatible",
-            "Moderate",
-            "Acetate buffer system; evaluate additive interaction with weakly acidic pH environment and acetate ligands.",
-        ),
+        "ZnSO4": ("compatible", "moderate"),
+        "Zn(OTf)2": ("compatible", "moderate"),
+        "Zn(ClO4)2": ("compatible", "moderate"),
+        "Zn(TFSI)2": ("compatible", "moderate"),
+        "ZnCl2": ("compatible", "moderate"),
+        "Zn(CH3COO)2": ("compatible", "moderate"),
     },
 }
 
-# Validated baseline note templates: primary_group -> (znso4_note_or_None, other_salt_template)
-_VALIDATED_BASELINE_NOTES: Dict[str, Tuple[Optional[str], str]] = {
-    "polyol": (
-        "Validated for sulfate chemistry; reconstructs Zn²⁺ solvation sheath by displacing active water, "
-        "suppresses byproduct basic zinc sulfate (BZS) passivation, and elevates HER overpotential for uniform (002) deposition.",
-        "Validated baseline in {salt} chemistry; modulates solvation structure and elevates HER overpotential.",
-    ),
-    "amide_urea": (
-        "Validated for sulfate chemistry; carbonyl O coordinates Zn²⁺ preferentially over H2O, "
-        "disrupting water hydrogen bonding, eliminating BZS accumulation, and mitigating hydrogen evolution.",
-        "Validated baseline in {salt} chemistry; strong carbonyl dipole reconstructs Zn²⁺ coordination sphere.",
-    ),
-    "thiocarbonyl": (
-        "Validated for sulfate chemistry; adsorbs strongly via soft sulfur on Zn (002) facets, "
-        "regulating 2D zinc ion diffusion and suppressing parasitic HER and BZS formation.",
-        "Validated baseline in {salt} chemistry; sulfur interfacial adsorption guides planar Zn deposition.",
-    ),
-    "quaternary_ammonium": (
-        "Validated for sulfate chemistry; classic dynamic electrostatic shielding layer (DESL); "
-        "selectively adsorbs at electric-field concentrations to eliminate dendrite initiation.",
-        "Validated baseline in {salt} chemistry; dynamic electrostatic shielding repels dendrite-forming Zn²⁺ accumulation.",
-    ),
-    "sulfoxide": (
-        "Validated for sulfate chemistry; high Gutmann donor number S=O coordinates Zn²⁺ preferentially, "
-        "replaces inner-sphere water, lowers water activity, suppresses hydrogen evolution, and eliminates basic zinc sulfate precipitation.",
-        "Validated baseline in {salt} chemistry; strong donor coordination modulates primary solvation sheath.",
-    ),
-    "ether_polyether": (
-        "Validated for sulfate chemistry; flexible Lewis-basic ether oxygens chelate Zn²⁺ gently, "
-        "reducing active water coordination and smoothing interfacial desolvation without excessive polarization.",
-        "Validated baseline in {salt} chemistry; flexible ether oxygen coordination moderates Zn²⁺ solvation and transport.",
-    ),
-    "carboxylate": (
-        "Validated for sulfate chemistry; chelating carboxylate groups coordinate Zn²⁺ strongly, "
-        "buffer interfacial pH to suppress basic zinc sulfate (BZS) precipitation, and guide compact SEI formation.",
-        "Validated baseline in {salt} chemistry; carboxylate chelation regulates Zn²⁺ flux and buffers interfacial pH.",
-    ),
-    "general": (
-        None,
-        "Validated baseline in {salt} chemistry; confirms experimental efficacy in reported cell format.",
-    ),
+# Backward-compatible English matrix view: primary_group -> salt -> (status, expected_effectiveness, notes)
+COMPATIBILITY_MATRIX: Dict[str, Dict[str, Tuple[str, str, str]]] = {
+    group: {
+        salt: (
+            get_text(f"compat_status_{status_code}", lang="en"),
+            get_text(f"compat_eff_{eff_code}", lang="en"),
+            get_text(f"compat_note_{group}_{_SALT_KEY_SLUGS[salt]}", lang="en"),
+        )
+        for salt, (status_code, eff_code) in salt_map.items()
+    }
+    for group, salt_map in COMPATIBILITY_MATRIX_CODES.items()
 }
 
-_ZNSO4_SUMMARY_SUFFIX: Dict[str, str] = {
-    "polyol": "; theoretically compatible with Zn(OTf)2 due to neutral non-ionic solvation sheath modulation.",
-    "amide_urea": "; theoretically compatible with Zn(OTf)2 and Zn(ClO4)2 due to strong carbonyl coordination.",
-    "thiocarbonyl": "; theoretically compatible with Zn(OTf)2; exercise caution in ZnCl2 due to competitive Cl- adsorption.",
-    "quaternary_ammonium": "; theoretically compatible with Zn(OTf)2; caution with Zn(TFSI)2 due to possible ion-pair precipitation.",
-    "sulfoxide": "; theoretically compatible with Zn(OTf)2, Zn(ClO4)2, and Zn(TFSI)2 via strong donor coordination.",
-    "ether_polyether": "; theoretically compatible with Zn(OTf)2, Zn(ClO4)2, and Zn(TFSI)2 via flexible ether oxygen coordination.",
-    "carboxylate": "; theoretically compatible with Zn(OTf)2 and Zn(CH3COO)2 via chelating pH-buffering coordination; exercise caution in acidic ZnCl2.",
-    "general": "; evaluate electrolyte-specific solvation and interphase behavior.",
-}
 
-_NON_ZNSO4_SUMMARY_NOTES: Dict[str, str] = {
-    "Zn(OTf)2": "Validated for triflate chemistry; verify compatibility before using in other electrolytes; monitor basic zinc sulfate (BZS) suppression in sulfate chemistries.",
-    "Zn(ClO4)2": "Validated for perchlorate chemistry; verify compatibility before using in other electrolytes.",
-    "Zn(TFSI)2": "Validated for TFSI chemistry (water-in-salt); verify compatibility before using in other electrolytes.",
-    "ZnCl2": "Validated for zinc chloride chemistry; verify compatibility before using in other electrolytes.",
-    "Zn(CH3COO)2": "Validated for acetate chemistry; verify compatibility before using in other electrolytes.",
-}
+def _build_known_generated_compat_summaries() -> FrozenSet[str]:
+    summary_keys = (
+        [f"compat_summary_znso4_{grp}" for grp in COMPATIBILITY_MATRIX_CODES]
+        + [f"compat_summary_salt_{slug}" for salt, slug in _SALT_KEY_SLUGS.items() if salt != "ZnSO4"]
+        + ["compat_summary_unspecified", "compat_default_fallback", "compat_unassessed_no_structure"]
+    )
+    known = {"Baseline unassessed", "Unassessed (chemical structure not provided)", "Compatible across zinc salt systems"}
+    for lang in SUPPORTED_LANGUAGES:
+        for key in summary_keys:
+            known.add(get_text(key, lang=lang))
+    return frozenset(known)
+
+
+_KNOWN_GENERATED_COMPAT_SUMMARIES: FrozenSet[str] = _build_known_generated_compat_summaries()
 
 
 def select_primary_group(groups: Sequence[str]) -> str:
@@ -363,52 +152,93 @@ def select_primary_group(groups: Sequence[str]) -> str:
     return "general"
 
 
+def resolve_compatibility_status_code(detail: ElectrolyteCompatibilityDetail) -> str:
+    """Return canonical status_code ('validated'|'highly_compatible'|'compatible'|'caution')."""
+    raw_code = (detail.status_code or "").strip().lower()
+    if raw_code in _VALID_STATUS_CODES:
+        return raw_code
+    status_str = (detail.status or "").strip()
+    if any(status_str == get_text("compat_status_validated", lang=lg) for lg in SUPPORTED_LANGUAGES):
+        return "validated"
+    if any(status_str == get_text("compat_status_highly_compatible", lang=lg) for lg in SUPPORTED_LANGUAGES):
+        return "highly_compatible"
+    if "Caution" in status_str or any(
+        status_str == get_text("compat_status_caution", lang=lg) for lg in SUPPORTED_LANGUAGES
+    ):
+        return "caution"
+    return "compatible"
+
+
 def assess_electrolyte_compatibility(
     mol: Any,
     baseline_electrolyte: Optional[str] = None,
+    lang: str = "en",
 ) -> Tuple[str, Dict[str, ElectrolyteCompatibilityDetail]]:
     """
     Evaluate compatibility and expected electrochemical effectiveness across all
-    6 major aqueous ZIB electrolyte chemistries via ``COMPATIBILITY_MATRIX``.
+    6 major aqueous ZIB electrolyte chemistries via ``COMPATIBILITY_MATRIX_CODES``
+    and localized ``locales/*.json`` entries.
 
     Returns:
         ``(electrolyte_compatibility_note, electrolyte_compatibility_breakdown)``
     """
+    resolved_lang = (lang or "en").strip().lower()
     primary = select_primary_group(detect_functional_groups(mol))
     baseline_salt = normalize_baseline_salt(baseline_electrolyte)
-    salt_profiles = COMPATIBILITY_MATRIX[primary]
-    znso4_val_note, other_val_template = _VALIDATED_BASELINE_NOTES[primary]
+    salt_codes = COMPATIBILITY_MATRIX_CODES[primary]
 
     breakdown: Dict[str, ElectrolyteCompatibilityDetail] = {}
     for salt in SUPPORTED_SALTS:
         if salt == baseline_salt:
-            notes = znso4_val_note if (salt == "ZnSO4" and znso4_val_note is not None) else other_val_template.format(salt=salt)
-            breakdown[salt] = ElectrolyteCompatibilityDetail(
-                salt=salt,
-                status="Validated",
-                expected_effectiveness="High",
-                notes=notes,
-            )
+            status_code, eff_code = "validated", "high"
+            if salt == "ZnSO4" and primary in _ZNSO4_VALIDATED_GROUPS:
+                notes = get_text(f"compat_val_znso4_{primary}", lang=resolved_lang)
+            else:
+                notes = get_text(f"compat_val_other_{primary}", lang=resolved_lang, salt=salt)
         else:
-            status, eff, notes = salt_profiles[salt]
-            breakdown[salt] = ElectrolyteCompatibilityDetail(
-                salt=salt,
-                status=status,
-                expected_effectiveness=eff,
-                notes=notes,
-            )
+            status_code, eff_code = salt_codes[salt]
+            notes = get_text(f"compat_note_{primary}_{_SALT_KEY_SLUGS[salt]}", lang=resolved_lang)
+
+        breakdown[salt] = ElectrolyteCompatibilityDetail(
+            salt=salt,
+            status=get_text(f"compat_status_{status_code}", lang=resolved_lang),
+            expected_effectiveness=get_text(f"compat_eff_{eff_code}", lang=resolved_lang),
+            notes=notes,
+            status_code=status_code,
+            eff_code=eff_code,
+        )
 
     if baseline_salt == "ZnSO4":
-        note = (
-            "Validated for sulfate chemistry; verify compatibility before using in other electrolytes"
-            + _ZNSO4_SUMMARY_SUFFIX[primary]
-        )
-    elif baseline_salt is not None and baseline_salt in _NON_ZNSO4_SUMMARY_NOTES:
-        note = _NON_ZNSO4_SUMMARY_NOTES[baseline_salt]
+        note = get_text(f"compat_summary_znso4_{primary}", lang=resolved_lang)
+    elif baseline_salt is not None and baseline_salt in _SALT_KEY_SLUGS:
+        note = get_text(f"compat_summary_salt_{_SALT_KEY_SLUGS[baseline_salt]}", lang=resolved_lang)
     else:
-        note = "Parent electrolyte not specified; verify baseline salt compatibility (e.g., 2 M ZnSO4) prior to SDL execution."
+        note = get_text("compat_summary_unspecified", lang=resolved_lang)
 
     return note, breakdown
+
+
+def localize_candidate_compatibility_note(cand: Any, *, lang: str = "en") -> str:
+    """Dynamically localize a session-cached candidate's compatibility summary for `lang`."""
+    resolved_lang = (lang or "en").strip().lower()
+    raw_note = str(getattr(cand, "electrolyte_compatibility_note", None) or "").strip()
+    raw_smiles = str(getattr(cand, "smiles", None) or "").strip()
+    baseline = getattr(cand, "parent_baseline_electrolyte", None)
+
+    mol = Chem.MolFromSmiles(raw_smiles) if raw_smiles else None
+    if mol is not None and int(mol.GetNumAtoms()) == 0:
+        mol = None
+
+    if raw_note and raw_note not in _KNOWN_GENERATED_COMPAT_SUMMARIES and resolved_lang == "en":
+        return raw_note
+    if mol is not None:
+        note, _ = assess_electrolyte_compatibility(mol, baseline_electrolyte=baseline, lang=resolved_lang)
+        return note
+    if raw_note == "Unassessed (chemical structure not provided)":
+        return get_text("compat_unassessed_no_structure", lang=resolved_lang)
+    if raw_note and raw_note not in _KNOWN_GENERATED_COMPAT_SUMMARIES:
+        return raw_note
+    return get_text("compat_default_fallback", lang=resolved_lang)
 
 
 def generate_chemoinformatic_rationale(
@@ -431,10 +261,10 @@ def generate_chemoinformatic_rationale(
     primary = select_primary_group(groups)
 
     esol_ok = False
-    esol_reason = "Outside ESOL domain"
+    esol_reason = get_text("esol_reason_outside_domain", lang=resolved_lang)
     valid_logs: Optional[float] = None
     if cand_mol is not None:
-        esol_ok, esol_reason = is_esol_applicable(cand_mol, logs)
+        esol_ok, esol_reason = is_esol_applicable(cand_mol, logs, lang=resolved_lang)
         if esol_ok:
             valid_logs = logs if logs is not None else calculate_delaney_esol(cand_mol)
             if valid_logs is None:
@@ -496,8 +326,11 @@ def generate_chemoinformatic_rationale(
 
 __all__ = [
     "COMPATIBILITY_MATRIX",
+    "COMPATIBILITY_MATRIX_CODES",
     "PRIMARY_GROUP_PRIORITY",
     "assess_electrolyte_compatibility",
     "generate_chemoinformatic_rationale",
+    "localize_candidate_compatibility_note",
+    "resolve_compatibility_status_code",
     "select_primary_group",
 ]

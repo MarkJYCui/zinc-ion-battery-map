@@ -7,9 +7,12 @@ from __future__ import annotations
 
 from discovery.chem.compatibility import (
     COMPATIBILITY_MATRIX,
+    COMPATIBILITY_MATRIX_CODES,
     PRIMARY_GROUP_PRIORITY,
     assess_electrolyte_compatibility,
     generate_chemoinformatic_rationale,
+    localize_candidate_compatibility_note,
+    resolve_compatibility_status_code,
     select_primary_group,
 )
 from discovery.chem.concentration import (
@@ -66,6 +69,7 @@ from discovery.chem.similarity_engine import RDKitSimilarityEngine
 __all__ = [
     "CHEMICAL_ALIAS_MAP",
     "COMPATIBILITY_MATRIX",
+    "COMPATIBILITY_MATRIX_CODES",
     "CURATED_FORMULAS",
     "CURATED_ZIB_ADDITIVES",
     "DEFAULT_POOL",
@@ -94,6 +98,7 @@ __all__ = [
     "is_chemical_formula",
     "is_esol_applicable",
     "is_non_small_molecule",
+    "localize_candidate_compatibility_note",
     "mol_to_conventional_formula",
     "normalize_baseline_salt",
     "normalize_condition_key",
@@ -105,6 +110,7 @@ __all__ = [
     "parse_salt_with_molarity",
     "resolve_chemical_name_to_smiles",
     "resolve_chemical_structure",
+    "resolve_compatibility_status_code",
     "select_primary_group",
     "standardize_organic_core",
 ]

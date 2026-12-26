@@ -298,7 +298,14 @@ def test_ref05_localized_rationale_keys_and_find_similar_candidates_lang():
         r_out = compatibility.generate_chemoinformatic_rationale(
             "Sodium citrate", sodium_citrate, "Citric Acid", 0.42, logs=5.0, lang=lang
         )
-        assert "Outside ESOL domain" in r_out["physical_hypothesis"]
+        expected_out_marker = {
+            "en": "Outside ESOL domain",
+            "fr": "hors du domaine d'applicabilité Delaney ESOL",
+            "zh": "超出 Delaney ESOL 适用域",
+        }[lang]
+        assert expected_out_marker in r_out["physical_hypothesis"]
+        if lang != "en":
+            assert "Outside ESOL domain" not in r_out["physical_hypothesis"]
         assert "**Citric Acid**" in r_out["parent_anchor"]
         assert "<strong>" not in r_out["parent_anchor"]
 

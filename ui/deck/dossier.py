@@ -17,7 +17,9 @@ from discovery.similarity import (
     detect_functional_groups,
     generate_chemoinformatic_rationale,
     is_esol_applicable,
+    resolve_compatibility_status_code,
 )
+from localization import get_text
 from models import CandidateMolecule
 from ui.deck.candidate_state import (
     TierName,
@@ -45,33 +47,34 @@ class _DossierChemData:
     theor_sat_mm: Optional[float] = None
     hard_ceiling_mm: Optional[float] = None
     esol_ok: bool = False
-    esol_reason: str = "Valid SMILES required"
+    esol_reason: str = ""
 
 
 _BOTTOM_SELECTOR_META: Dict[TierName, Tuple[str, str, str, str, str, str]] = {
     "tier1": (
         "step2_tier1_bottom_dropdown", "pending_tier1_bottom_choice", "last_bottom_tier1_choice",
         "_tier1_top_changed_this_run", "select_tier1_dropdown_label",
-        "Select a literature-tested additive to formulate and analyze",
+        "help_select_tier1_bottom",
     ),
     "tier2": (
         "step2_tier2_bottom_dropdown", "pending_tier2_bottom_choice", "last_bottom_tier2_choice",
         "_tier2_top_changed_this_run", "select_tier2_dropdown_label",
-        "Select an AI-suggested novel analogue to formulate and analyze",
+        "help_select_tier2_bottom",
     ),
 }
 
 
 def _compute_dossier_chem_data(
-    cand_name: str, cand_smiles: str, cand_obj: Optional[CandidateMolecule],
+    cand_name: str, cand_smiles: str, cand_obj: Optional[CandidateMolecule], cur_lang: str = "en",
 ) -> _DossierChemData:
     cand_formula = get_chemical_formula(cand_smiles, cand_name) if cand_smiles else ""
+    default_reason = get_text("esol_reason_valid_smiles", lang=cur_lang)
     if not cand_smiles:
-        return _DossierChemData(cand_formula=cand_formula)
+        return _DossierChemData(cand_formula=cand_formula, esol_reason=default_reason)
     mol_obj = Chem.MolFromSmiles(cand_smiles)
     if mol_obj is None:
         st.warning(tr("invalid_smiles_warning"))
-        return _DossierChemData(cand_formula=cand_formula)
+        return _DossierChemData(cand_formula=cand_formula, esol_reason=default_reason)
 
     from ui.components import get_similarity_engine, render_rdkit_mol_image
 
@@ -86,7 +89,7 @@ def _compute_dossier_chem_data(
     else:
         raw_esol = calculate_delaney_esol(mol_obj)
 
-    esol_ok, esol_reason = is_esol_applicable(mol_obj, raw_esol)
+    esol_ok, esol_reason = is_esol_applicable(mol_obj, raw_esol, lang=cur_lang)
     theor_sat_mm, hard_ceiling_mm = compute_esol_saturation_bounds(raw_esol, esol_applicable=esol_ok)
     esol_val = float(raw_esol) if (theor_sat_mm is not None and raw_esol is not None) else None
     return _DossierChemData(
@@ -99,8 +102,12 @@ def _render_structure_descriptors(
 ) -> None:
     st.markdown(f'<div class="section-title">{escape_html(tr("sec_structure_descriptors"))}</div>', unsafe_allow_html=True)
     if chem.img is not None:
-        caption = f"{cand_name} — Chemical Formula: {format_chem_formula(chem.cand_formula)}" if chem.cand_formula else cand_name
-        st.image(chem.img, caption=caption, alt=f"2D molecular structure of {cand_name}", width="stretch")
+        caption = (
+            tr("dossier_chem_formula_caption", name=cand_name, formula=format_chem_formula(chem.cand_formula))
+            if chem.cand_formula
+            else cand_name
+        )
+        st.image(chem.img, caption=caption, alt=tr("alt_mol_structure_2d", name=cand_name), width="stretch")
     elif not cand_smiles:
         st.info(f"🧪 **{cand_name}** — {tr('no_structure_provided_notice')}")
 
@@ -177,7 +184,7 @@ def _render_ai_rationale_card(
             )
             parent_name = best_t1.name
         else:
-            parent_name = "Literature Scaffold"
+            parent_name = tr("fallback_literature_scaffold")
 
     sim_score = (getattr(cand_obj, "similarity_score", None) if cand_obj else None) or 0.85
     rat = generate_chemoinformatic_rationale(
@@ -203,10 +210,10 @@ def _render_ai_rationale_card(
 
 
 def _render_compatibility_panel(
-    cand_name: str, mol_obj: Any, parent_electrolyte_input: str, key_prefix: str,
+    cand_name: str, mol_obj: Any, parent_electrolyte_input: str, cur_lang: str, key_prefix: str,
 ) -> None:
     st.markdown(f'<div class="section-title">{escape_html(tr("multi_electrolyte_comp"))}</div>', unsafe_allow_html=True)
-    _, comp_dict = assess_electrolyte_compatibility(mol_obj, baseline_electrolyte=parent_electrolyte_input)
+    _, comp_dict = assess_electrolyte_compatibility(mol_obj, baseline_electrolyte=parent_electrolyte_input, lang=cur_lang)
     st.caption(tr("compat_table_tip"))
 
     c_salt, c_stat, c_eff, c_mech = tr("salt_system_col"), tr("compat_status_col"), tr("exp_eff_col"), tr("mech_rationale_col")
@@ -220,10 +227,10 @@ def _render_compatibility_panel(
             c_salt: st.column_config.TextColumn(c_salt, width="small"),
             c_stat: st.column_config.TextColumn(c_stat, width="medium"),
             c_eff: st.column_config.TextColumn(c_eff, width="small"),
-            c_mech: st.column_config.TextColumn(c_mech, width="large", help="Double-click to expand cell"),
+            c_mech: st.column_config.TextColumn(c_mech, width="large", help=tr("compat_mech_cell_help")),
         },
         hide_index=True, width="stretch",
-        alt=f"Multi-electrolyte compatibility assessment for {cand_name}",
+        alt=tr("alt_compat_table", name=cand_name),
         key=f"df_compat_{key_prefix}",
     )
 
@@ -235,7 +242,12 @@ def _render_compatibility_panel(
         return
     with rationale_exp:
         for salt, d in comp_dict.items():
-            badge = "badge-teal" if d.status in ("Validated", "Highly Compatible") else ("badge-amber" if "Caution" in d.status else "badge-blue")
+            s_code = resolve_compatibility_status_code(d)
+            badge = (
+                "badge-teal"
+                if s_code in ("validated", "highly_compatible")
+                else ("badge-amber" if s_code == "caution" else "badge-blue")
+            )
             st.markdown(
                 f'<div style="margin-bottom: 8px; padding: 10px 14px; border-radius: 7px; border: 1px solid rgba(128, 128, 128, 0.2); background: rgba(128, 128, 128, 0.06); color: inherit;">'
                 f'<div style="display: flex; align-items: center; margin-bottom: 5px;">'
@@ -268,7 +280,7 @@ def _render_bottom_tier_selector(
     candidates = get_tier_candidates(tier)
     if not candidates:
         return
-    widget_key, pending_key, last_key, top_flag, lbl_key, help_text = _BOTTOM_SELECTOR_META[tier]
+    widget_key, pending_key, last_key, top_flag, lbl_key, help_key = _BOTTOM_SELECTOR_META[tier]
     is_t1 = tier == "tier1"
     cur_idx = resolve_tier_dropdown_index(tier, candidates, fallback_name=cand_name)
     seed_tier_dropdown_state(widget_key, pending_key, cur_idx, len(candidates))
@@ -278,7 +290,7 @@ def _render_bottom_tier_selector(
     bot_choice = st.selectbox(
         f"{'🎯' if is_t1 else '✨'} {tr(lbl_key)}", options=range(len(candidates)),
         format_func=lambda i: format_tier_option(tier, candidates[i], cur_lang=cur_lang, unspec_conc_label=u_conc, unspec_salt_label=u_salt),
-        index=None, key=widget_key, help=help_text,
+        index=None, key=widget_key, help=tr(help_key),
     )
     prev_bot = st.session_state.get(last_key, cur_idx)
     if st.session_state.pop(top_flag, False):
@@ -304,7 +316,7 @@ def _render_esol_guardrail_section(
     st.markdown(
         f'<div class="section-title" style="display: flex; align-items: center; gap: 8px; margin-top: 10px;">'
         f'<span>{escape_html(tr("sec_solubility_protection"))}</span>'
-        f'<span title="{_build_esol_tooltip_html(chem.hard_ceiling_mm)}" style="cursor: help; font-size: 0.85rem; font-weight: normal; color: #1f77b4;" aria-label="Delaney ESOL explanation">(?)</span></div>',
+        f'<span title="{_build_esol_tooltip_html(chem.hard_ceiling_mm)}" style="cursor: help; font-size: 0.85rem; font-weight: normal; color: #1f77b4;" aria-label="{escape_html(tr("aria_delaney_esol_explanation"))}">(?)</span></div>',
         unsafe_allow_html=True,
     )
     if not is_tier2 and key_prefix == "tier1":
@@ -342,7 +354,7 @@ def _render_candidate_chemical_dossier(
     if not cand_name and not cand_smiles:
         st.info(tr("custom_mode_step1_empty_notice"))
         return
-    chem = _compute_dossier_chem_data(cand_name, cand_smiles, cand_obj)
+    chem = _compute_dossier_chem_data(cand_name, cand_smiles, cand_obj, cur_lang=cur_lang)
     col_mol1, col_mol2 = st.columns([1.25, 1.75])
     with col_mol1:
         with st.container(height=880, border=False):
@@ -351,7 +363,7 @@ def _render_candidate_chemical_dossier(
                 _render_ai_rationale_card(cand_name, cand_smiles, cand_obj, chem, cur_lang)
     with col_mol2:
         with st.container(height=880, border=False):
-            _render_compatibility_panel(cand_name, chem.mol_obj, parent_electrolyte_input, key_prefix)
+            _render_compatibility_panel(cand_name, chem.mol_obj, parent_electrolyte_input, cur_lang, key_prefix)
     _render_esol_guardrail_section(
         chem, cand_name=cand_name, is_tier2=is_tier2,
         parent_electrolyte_input=parent_electrolyte_input, cur_lang=cur_lang, key_prefix=key_prefix,

@@ -338,6 +338,7 @@ class RDKitSimilarityEngine:
         compat_note, compat_breakdown = assess_electrolyte_compatibility(
             mol=mol,
             baseline_electrolyte=baseline_electrolyte,
+            lang=lang,
         )
         parent_scaffold_name = parent_name or "Literature Reference Scaffold"
         chemo_rationale = generate_chemoinformatic_rationale(

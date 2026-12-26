@@ -23,6 +23,14 @@ class ElectrolyteCompatibilityDetail(BaseModel):
     notes: str = Field(
         description="Scientific rationale and mechanistic guidance for this chemistry"
     )
+    status_code: Optional[str] = Field(
+        default=None,
+        description="Canonical language-neutral compatibility status code ('validated', 'highly_compatible', 'compatible', 'caution')",
+    )
+    eff_code: Optional[str] = Field(
+        default=None,
+        description="Canonical language-neutral expected effectiveness code ('high', 'moderate', 'conditional')",
+    )
 
 
 class PaperMetadata(BaseModel):
