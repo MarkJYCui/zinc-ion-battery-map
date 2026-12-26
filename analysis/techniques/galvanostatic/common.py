@@ -7,6 +7,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from analysis.processing.rest_detector import compute_adaptive_current_threshold
 from models import NormalizedElectrochemicalData
 
 DEFAULT_ELECTRODE_AREA_CM2: float = 1.13097
@@ -16,11 +17,19 @@ def compute_current_threshold(
     i_arr: np.ndarray[Any, Any],
     default_ma: float = 0.005,
     rel_fraction: float = 0.05,
+    active_rel_fraction: float = 0.005,
 ) -> float:
-    """Compute adaptive non-zero current threshold `min(default_ma, rel_fraction * max(|I|))`."""
-    fin_i = i_arr[np.isfinite(i_arr)]
-    max_abs_i = float(np.max(np.abs(fin_i))) if len(fin_i) > 0 else 0.0
-    return min(default_ma, rel_fraction * max_abs_i) if max_abs_i > 0.0 else default_ma
+    """
+    Compute adaptive non-zero current threshold (mA).
+    Scales as `min(max(default_ma, active_rel_fraction * p95_active_I), rel_fraction * p95_active_I)`
+    so high-current ADC leakage during rest is ignored while micro-cell currents are preserved.
+    """
+    return compute_adaptive_current_threshold(
+        i_arr,
+        default_ma=default_ma,
+        rel_fraction=rel_fraction,
+        active_rel_fraction=active_rel_fraction,
+    )
 
 
 def segment_polarity_half_cycles(
@@ -29,6 +38,8 @@ def segment_polarity_half_cycles(
 ) -> List[Tuple[int, int, int]]:
     """
     Segment a current trace into contiguous non-zero polarity half-cycles.
+    Coalesces isolated 1-sample `I=0`/NaN dropouts sandwiched between identical polarities
+    so single-sample cycler glitches do not fragment a half-cycle.
     Returns list of `(polarity, start_idx, end_idx_exclusive)` where polarity is `+1` or `-1`.
     """
     n = len(i_arr)
@@ -40,6 +51,12 @@ def segment_polarity_half_cycles(
         1,
         np.where(np.isfinite(i_arr) & (i_arr < -i_thresh), -1, 0),
     )
+    if n >= 3:
+        single_gap = (polarity[1:-1] == 0) & (polarity[:-2] != 0) & (polarity[:-2] == polarity[2:])
+        if np.any(single_gap):
+            polarity = polarity.copy()
+            polarity[1:-1] = np.where(single_gap, polarity[:-2], polarity[1:-1])
+
     transitions = np.where(polarity[:-1] != polarity[1:])[0]
     bounds = [0] + (transitions + 1).tolist() + [n]
 

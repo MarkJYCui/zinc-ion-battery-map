@@ -3456,12 +3456,13 @@ def test_a5_03_symmetric_failure_locking_cycle1_midplateau_passivation_and_cli_m
     res_win = SymmetricCellAnalyzer().analyze(win_data)
     assert res_win.total_lifespan_hours == pytest.approx(20.0, abs=0.05)
 
-    # 7. noise_threshold_factor is wired (10 mV noise caught at factor=1.5, ignored at factor=4.0)
+    # 7. noise_threshold_factor is wired (3.5 mV noise caught at factor=1.5 [2.1 mV], ignored at factor=4.0 [5.6 mV];
+    #    whereas 11 mV noise on a 35 mV cell is caught even at default factor=3.0 after FIX-04 D3-01)
     noise_base = create_synthetic_symmetric_cell_data(duration_hours=20.0, short_at_hour=None)
     t_n = np.array(noise_base.time_s, dtype=float)
     v_n = np.array(noise_base.voltage_v, dtype=float)
     rng_n = np.random.default_rng(7)
-    v_n[t_n >= 10.0 * 3600.0] += rng_n.normal(0.0, 0.011, size=int(np.sum(t_n >= 10.0 * 3600.0)))
+    v_n[t_n >= 10.0 * 3600.0] += rng_n.normal(0.0, 0.0035, size=int(np.sum(t_n >= 10.0 * 3600.0)))
     noise_data = noise_base.model_copy(update={"voltage_v": v_n.tolist()})
     assert SymmetricCellAnalyzer(noise_threshold_factor=1.5).analyze(noise_data).soft_short_detected is True
     assert SymmetricCellAnalyzer(noise_threshold_factor=4.0).analyze(noise_data).soft_short_detected is False
@@ -3944,6 +3945,387 @@ def test_cq3_06_watch_dir_derives_per_file_output_paths_without_overwrite(tmp_pa
     payload_b = json.loads(json_b.read_text(encoding="utf-8"))
     assert payload_a["sample_id"] == "cell_a" and rep_a.sample_id == "cell_a"
     assert payload_b["sample_id"] == "cell_b" and rep_b.sample_id == "cell_b"
+
+
+# ==============================================================================
+# 13. FIX-04 Regression Tests (D3-01, D3-02, D3-03: Symmetric Physics & Rest Isolation)
+# ==============================================================================
+
+
+def _make_symm_trace(
+    duration_hours: float = 30.0,
+    *,
+    point_interval_s: float = 60.0,
+    current_ma: float = 1.13097,
+    area_cm2: float = 1.13097,
+    plateau_v: float = 0.035,
+) -> NormalizedElectrochemicalData:
+    """Helper for FIX-04 symmetric waveform probes with configurable current density and plateau voltage."""
+    total_s = int(round(duration_hours * 3600.0))
+    times = np.arange(0.0, total_s, point_interval_s, dtype=float)
+    phase = (times % 7200.0) < 3600.0
+    sign = np.where(phase, 1.0, -1.0)
+    current = sign * float(current_ma)
+    voltage = sign * float(plateau_v)
+    cap_mah = np.cumsum(np.abs(current) * point_interval_s / 3600.0)
+    return NormalizedElectrochemicalData(
+        time_s=times.tolist(),
+        display_time=(times / 3600.0).tolist(),
+        time_unit="h",
+        voltage_v=voltage.tolist(),
+        current_ma=current.tolist(),
+        current_density_ma_cm2=(current / area_cm2).tolist(),
+        capacity_mah=cap_mah.tolist(),
+        areal_capacity_mah_cm2=(cap_mah / area_cm2).tolist(),
+        metadata={"area_cm2": area_cm2},
+    )
+
+
+def test_fix04_d3_01_low_eta_soft_short_popoviciu_fix():
+    """D3-01: Low-overpotential cells (eta <= 35 mV) must catch bounded soft-short oscillations."""
+    # 1. Alternating 6 mV / 35 mV soft short (raw std = 14.5 mV <= old 15.0 mV Popoviciu blind spot)
+    base = _make_symm_trace(duration_hours=20.0, plateau_v=0.035)
+    t_arr = np.asarray(base.time_s, dtype=float)
+    v_arr = np.asarray(base.voltage_v, dtype=float)
+    sign = np.where((t_arr % 7200.0) < 3600.0, 1.0, -1.0)
+    soft_mask = t_arr >= 8.0 * 3600.0
+    idx_post = np.arange(int(np.sum(soft_mask)))
+    osc_mag = np.where((idx_post % 2) == 0, 0.006, 0.035)
+    v_arr[soft_mask] = sign[soft_mask] * osc_mag
+
+    res = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_arr.tolist()}))
+    assert res.failure_mode == "soft_short"
+    assert res.soft_short_detected is True
+    assert res.short_circuit_detected is False
+    assert res.failure_cycle == 5
+    assert res.failure_time_hours == pytest.approx(8.0, abs=0.2)
+    assert res.active_cycling_metrics is not None
+    assert res.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=1.0)
+
+    # 2. Slower 4-sample bursty oscillation on a 20 mV cell (6 / 20 mV bursts)
+    low_base = _make_symm_trace(duration_hours=20.0, plateau_v=0.020)
+    t_l = np.asarray(low_base.time_s, dtype=float)
+    v_l = np.asarray(low_base.voltage_v, dtype=float)
+    sign_l = np.where((t_l % 7200.0) < 3600.0, 1.0, -1.0)
+    mask_l = t_l >= 10.0 * 3600.0
+    idx_l = np.arange(int(np.sum(mask_l)))
+    burst_mag = np.where(((idx_l // 4) % 2) == 0, 0.006, 0.020)
+    v_l[mask_l] = sign_l[mask_l] * burst_mag
+
+    res_low = SymmetricCellAnalyzer().analyze(low_base.model_copy(update={"voltage_v": v_l.tolist()}))
+    assert res_low.failure_mode == "soft_short"
+    assert res_low.soft_short_detected is True
+    assert res_low.failure_cycle == 6
+
+
+def test_fix04_d3_01_resistive_partial_short_constant_j_and_rate_step_guard():
+    """D3-01: Detect sustained >= 60% constant-|j| overpotential collapse (100 -> 12 mV), not rate steps."""
+    # 1. Probe 1: 100 mV -> 12 mV (-88% resistive/partial ohmic short) at constant 5 mA
+    base = _make_symm_trace(duration_hours=60.0, current_ma=5.0, plateau_v=0.100)
+    t_arr = np.asarray(base.time_s, dtype=float)
+    v_arr = np.asarray(base.voltage_v, dtype=float)
+    sign = np.where((t_arr % 7200.0) < 3600.0, 1.0, -1.0)
+    collapse_mask = t_arr >= 30.0 * 3600.0
+    v_arr[collapse_mask] = sign[collapse_mask] * 0.012
+
+    res = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_arr.tolist()}))
+    assert res.failure_mode == "dendritic_short"
+    assert res.short_circuit_detected is True
+    assert res.soft_short_detected is False
+    assert res.failure_cycle == 16
+    assert res.failure_time_hours == pytest.approx(30.0, abs=0.2)
+    assert res.active_cycling_metrics is not None
+    assert res.active_cycling_metrics.active_cycles == 15
+    assert res.active_cycling_metrics.active_lifespan_hours == pytest.approx(30.0, abs=0.2)
+    assert res.active_cycling_metrics.mean_overpotential_mv == pytest.approx(100.0, abs=1.0)
+    assert res.total_test_summary is not None
+    assert "Resistive/Partial Short" in (res.total_test_summary.diagnostic_message or "")
+
+    # 2. Cross-cycle boundary collapse (Cycle 10 plating + Cycle 11 stripping) locks at Cycle 10
+    v_cross = np.asarray(base.voltage_v, dtype=float)
+    v_cross[t_arr >= 19.0 * 3600.0] = sign[t_arr >= 19.0 * 3600.0] * 0.012
+    res_cross = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_cross.tolist()}))
+    assert res_cross.failure_mode == "dendritic_short"
+    assert res_cross.failure_cycle == 10
+    assert res_cross.failure_time_hours == pytest.approx(19.0, abs=0.2)
+
+    # 3. Rate-capability step down (5 mA @ 100 mV -> 0.5 mA @ 12 mV) must NOT trigger resistive short
+    i_rate = np.asarray(base.current_ma, dtype=float)
+    v_rate = np.asarray(base.voltage_v, dtype=float)
+    step_mask = t_arr >= 30.0 * 3600.0
+    i_rate[step_mask] = sign[step_mask] * 0.5
+    v_rate[step_mask] = sign[step_mask] * 0.012
+    rate_data = base.model_copy(
+        update={
+            "current_ma": i_rate.tolist(),
+            "current_density_ma_cm2": (i_rate / 1.13097).tolist(),
+            "voltage_v": v_rate.tolist(),
+        }
+    )
+    res_rate = SymmetricCellAnalyzer().analyze(rate_data)
+    assert res_rate.failure_mode == "none"
+    assert res_rate.short_circuit_detected is False
+
+
+def test_fix04_d3_01_passivation_ramp_and_post_passivation_noise_isolation():
+    """D3-01: Monotonic passivation ramps (0.04 -> 0.48 V) classify as polarization_cut_off, never soft_short."""
+    # 1. Probe 3: Linear monotonic ramp 0.04 V -> 0.48 V over 40 h (20 cycles) at constant |j|
+    base = _make_symm_trace(duration_hours=40.0, plateau_v=0.040)
+    t_arr = np.asarray(base.time_s, dtype=float)
+    sign = np.where((t_arr % 7200.0) < 3600.0, 1.0, -1.0)
+    ramp_v = sign * (0.040 + 0.440 * (t_arr / max(float(t_arr[-1]), 1.0)))
+
+    res = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": ramp_v.tolist()}))
+    assert res.failure_mode == "polarization_cut_off"
+    assert res.soft_short_detected is False
+    assert res.short_circuit_detected is False
+    assert res.failure_cycle is not None and res.failure_cycle > 1
+    assert res.total_test_summary is not None
+    assert "Polarization Cutoff Exceeded" in (res.total_test_summary.diagnostic_message or "")
+
+    # 2. Fast 5-cycle exponential ramp 0.04 V -> 0.48 V also classifies as polarization_cut_off
+    fast_base = _make_symm_trace(duration_hours=10.0, plateau_v=0.040)
+    t_f = np.asarray(fast_base.time_s, dtype=float)
+    sign_f = np.where((t_f % 7200.0) < 3600.0, 1.0, -1.0)
+    exp_v = sign_f * (0.040 * (12.0 ** (t_f / max(float(t_f[-1]), 1.0))))
+    res_exp = SymmetricCellAnalyzer().analyze(fast_base.model_copy(update={"voltage_v": exp_v.tolist()}))
+    assert res_exp.failure_mode == "polarization_cut_off"
+    assert res_exp.soft_short_detected is False
+
+    # 3. Stable high-overpotential cell (400 mV constant from Cycle 1) must remain healthy
+    stable_hi = _make_symm_trace(duration_hours=20.0, plateau_v=0.400)
+    res_hi = SymmetricCellAnalyzer().analyze(stable_hi)
+    assert res_hi.failure_mode == "none"
+
+    # 4. Severe voltage noise AFTER passivation locks must NOT mutate soft_short_detected=True
+    pass_noise = _make_symm_trace(duration_hours=24.0, plateau_v=0.035)
+    t_pn = np.asarray(pass_noise.time_s, dtype=float)
+    v_pn = np.asarray(pass_noise.voltage_v, dtype=float)
+    sign_pn = np.where((t_pn % 7200.0) < 3600.0, 1.0, -1.0)
+    rng = np.random.default_rng(101)
+    v_pn[t_pn >= 10.0 * 3600.0] = sign_pn[t_pn >= 10.0 * 3600.0] * 1.25
+    late_noise_mask = t_pn >= 14.0 * 3600.0
+    v_pn[late_noise_mask] += rng.normal(0.0, 0.12, size=int(np.sum(late_noise_mask)))
+
+    res_pn = SymmetricCellAnalyzer().analyze(pass_noise.model_copy(update={"voltage_v": v_pn.tolist()}))
+    assert res_pn.failure_mode == "polarization_cut_off"
+    assert res_pn.soft_short_detected is False
+    assert res_pn.short_circuit_detected is False
+
+
+def test_fix04_d3_01_early_cycle_soft_short_does_not_poison_baseline():
+    """D3-01: Cycle 1-3 violent soft shorts (10-100 mV) trigger immediately instead of poisoning baseline."""
+    # 1. Probe 4a: Alternating 10 / 100 mV from Cycle 1 through Cycle 15
+    base = _make_symm_trace(duration_hours=30.0, plateau_v=0.035)
+    t_arr = np.asarray(base.time_s, dtype=float)
+    sign = np.where((t_arr % 7200.0) < 3600.0, 1.0, -1.0)
+    idx = np.arange(len(t_arr))
+    v_alt = sign * np.where((idx % 2) == 0, 0.010, 0.100)
+
+    res_alt = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_alt.tolist()}))
+    assert res_alt.failure_mode == "soft_short"
+    assert res_alt.soft_short_detected is True
+    assert res_alt.failure_cycle == 1
+    assert res_alt.active_cycling_metrics is not None
+    assert res_alt.active_cycling_metrics.active_cycles == 0
+    assert res_alt.active_cycling_metrics.mean_overpotential_mv is None
+
+    # 2. Probe 4b: Continuous random U(10, 100 mV) noise from Cycle 1 through Cycle 15
+    rng = np.random.default_rng(77)
+    v_rand = sign * rng.uniform(0.010, 0.100, size=len(t_arr))
+    res_rand = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_rand.tolist()}))
+    assert res_rand.failure_mode == "soft_short"
+    assert res_rand.soft_short_detected is True
+    assert res_rand.failure_cycle == 1
+
+
+def test_fix04_d3_02_switching_spike_dc_offset_low_rate_and_dropout_audit():
+    """D3-02: Guard against 1-pt spikes, DC offset, ultra-low |j|, I=0 dropouts, and NaN cycle drift."""
+    # 1. Probe 6: Single-sample 1.05 V switching spike on Cycle 1 sample 0 must NOT kill healthy cell
+    base = _make_symm_trace(duration_hours=30.0, plateau_v=0.035)
+    v_spike = list(base.voltage_v)
+    v_spike[0] = 1.05
+    v_spike[320] = -1.10
+    res_spike = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_spike}))
+    assert res_spike.failure_mode == "none"
+    assert res_spike.total_cycles == 15
+    assert res_spike.active_cycling_metrics is not None
+    assert res_spike.active_cycling_metrics.active_lifespan_hours == pytest.approx(29.98, abs=0.1)
+
+    # Genuine final-sample cycler abort on last sample of test IS still detected
+    v_abort = list(base.voltage_v)
+    v_abort[-1] = -1.05
+    res_abort = SymmetricCellAnalyzer().analyze(base.model_copy(update={"voltage_v": v_abort}))
+    assert res_abort.failure_mode == "polarization_cut_off"
+
+    # 2. Probe 7: Healthy cell with +35 mV DC bias (+70 mV / +2 mV, true eta = 34 mV)
+    dc_base = _make_symm_trace(duration_hours=20.0, plateau_v=0.034)
+    v_dc = (np.asarray(dc_base.voltage_v, dtype=float) + 0.036).tolist()  # +70 mV / +2 mV
+    res_dc = SymmetricCellAnalyzer().analyze(dc_base.model_copy(update={"voltage_v": v_dc}))
+    assert res_dc.failure_mode == "none"
+    assert res_dc.short_circuit_detected is False
+    assert res_dc.mean_overpotential_mv == pytest.approx(34.0, abs=0.5)
+
+    # Same DC-offset cell genuinely shorting to 0 mV at hour 12 IS caught at Cycle 7
+    t_dc = np.asarray(dc_base.time_s, dtype=float)
+    v_dc_short = np.asarray(v_dc, dtype=float)
+    v_dc_short[t_dc >= 12.0 * 3600.0] = 0.0
+    res_dc_short = SymmetricCellAnalyzer().analyze(
+        dc_base.model_copy(update={"voltage_v": v_dc_short.tolist()})
+    )
+    assert res_dc_short.failure_mode == "dendritic_short"
+    assert res_dc_short.failure_cycle == 7
+
+    # 3. Probe 12: Ultra-low current density (0.1 mA/cm², natural eta = 4 mV) must NOT false-short
+    low_j = _make_symm_trace(duration_hours=20.0, current_ma=0.113097, area_cm2=1.13097, plateau_v=0.004)
+    res_low_j = SymmetricCellAnalyzer().analyze(low_j)
+    assert res_low_j.failure_mode == "none"
+    assert res_low_j.short_circuit_detected is False
+    assert res_low_j.mean_overpotential_mv == pytest.approx(4.0, abs=0.2)
+
+    # Real dead short (0.4 mV) at 0.1 mA/cm² IS still caught
+    t_lj = np.asarray(low_j.time_s, dtype=float)
+    v_lj_short = np.asarray(low_j.voltage_v, dtype=float)
+    v_lj_short[t_lj >= 10.0 * 3600.0] = 0.0004
+    res_lj_short = SymmetricCellAnalyzer().analyze(
+        low_j.model_copy(update={"voltage_v": v_lj_short.tolist()})
+    )
+    assert res_lj_short.failure_mode == "dendritic_short"
+    assert res_lj_short.failure_cycle == 6
+
+    # 4. Probe 8c: 1-pt I=0 dropout (and 2-pt pause) inside a +1 segment with a hard short in first sub-segment
+    drop_base = _make_symm_trace(duration_hours=20.0, plateau_v=0.035)
+    # Cycle 4 stripping is indices 360..420 (6.0..7.0 h); inject hard short in 365..385 and I=0 at 390
+    i_1pt = list(drop_base.current_ma)
+    v_1pt = list(drop_base.voltage_v)
+    for k in range(365, 388):
+        v_1pt[k] = 0.0005
+    i_1pt[390] = 0.0
+    res_1pt = SymmetricCellAnalyzer().analyze(
+        drop_base.model_copy(update={"current_ma": i_1pt, "voltage_v": v_1pt})
+    )
+    assert res_1pt.failure_mode == "dendritic_short"
+    assert res_1pt.short_circuit_detected is True
+    assert res_1pt.failure_cycle == 4
+
+    # 2-pt I=0 pause splits +1 into two consecutive +1 segments; skipped sub-segment still audited
+    i_2pt = list(i_1pt)
+    i_2pt[391] = 0.0
+    res_2pt = SymmetricCellAnalyzer().analyze(
+        drop_base.model_copy(update={"current_ma": i_2pt, "voltage_v": v_1pt})
+    )
+    assert res_2pt.failure_mode == "dendritic_short"
+    assert res_2pt.short_circuit_detected is True
+    assert res_2pt.failure_cycle == 4
+
+    # 5. All-NaN cycle keeps cycle_idx synchronized (Cycle 3 NaN -> Cycle 4 stays #4, Cycle 5 short stays #5)
+    nan_cyc = _make_symm_trace(duration_hours=12.0, plateau_v=0.035)
+    v_nc = list(nan_cyc.voltage_v)
+    # Cycle 3 is indices 240..360; Cycle 5 is indices 480..600
+    for k in range(240, 360):
+        v_nc[k] = float("nan")
+    for k in range(480, 720):
+        v_nc[k] = 0.0005
+    res_nc = SymmetricCellAnalyzer().analyze(nan_cyc.model_copy(update={"voltage_v": v_nc}))
+    assert [m.cycle_number for m in res_nc.cycle_metrics] == [1, 2, 4, 5, 6]
+    assert res_nc.failure_mode == "dendritic_short"
+    assert res_nc.failure_cycle == 5
+
+
+def test_fix04_d3_03_adaptive_rest_leakage_relay_spike_and_trailing_rest_bounds():
+    """D3-03: Adaptive rest threshold trims 10 uA OCV leakage, ignores 1-pt relay spike, excludes trailing rest."""
+    dt = 60.0
+
+    # 1. Probe 8a: 10 h OCV rest with 10 uA (0.01 mA) ADC leakage on a 5.0 mA test + 10 h cycling
+    n_rest = 600
+    n_cyc = 600
+    t_8a = np.arange(n_rest + n_cyc, dtype=float) * dt
+    t_cyc = np.arange(n_cyc, dtype=float) * dt
+    phase_c = (t_cyc % 7200.0) < 3600.0
+    sign_c = np.where(phase_c, 1.0, -1.0)
+    i_8a = np.concatenate([np.full(n_rest, 0.01), sign_c * 5.0])
+    v_8a = np.concatenate([np.full(n_rest, 0.001), sign_c * 0.035])
+    raw_8a = CyclerRawData(time_s=t_8a.tolist(), voltage_v=v_8a.tolist(), current_ma=i_8a.tolist())
+
+    trimmed_8a, trimmed_s_8a = RestDetector.trim_initial_rest(raw_8a)
+    assert trimmed_s_8a == pytest.approx(36000.0, abs=1.0)
+    assert len(trimmed_8a.time_s) == n_cyc
+
+    norm_8a = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.13097)).process(raw_8a, auto_trim_rest=True)
+    res_8a = SymmetricCellAnalyzer().analyze(norm_8a)
+    assert res_8a.failure_mode == "none"
+    assert res_8a.short_circuit_detected is False
+    assert res_8a.active_cycling_metrics is not None
+    assert res_8a.active_cycling_metrics.active_lifespan_hours == pytest.approx(9.98, abs=0.1)
+    assert res_8a.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=0.5)
+
+    # Even without trimming (auto_trim_rest=False), adaptive threshold isolates active cycling bounds
+    norm_8a_raw = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.13097)).process(raw_8a, auto_trim_rest=False)
+    res_8a_raw = SymmetricCellAnalyzer().analyze(norm_8a_raw)
+    assert res_8a_raw.failure_mode == "none"
+    assert res_8a_raw.active_cycling_metrics is not None
+    assert res_8a_raw.active_cycling_metrics.active_lifespan_hours == pytest.approx(9.98, abs=0.1)
+    assert res_8a_raw.total_test_summary is not None
+    assert res_8a_raw.total_test_summary.nominal_duration_hours == pytest.approx(19.98, abs=0.1)
+
+    # 2. Probe 8b: 10 h leading OCV rest with 1-pt 0.02 mA relay spike at k=1 + 10 h cycling + 20 h trailing OCV rest
+    n_trail = 1200
+    t_8b = np.arange(n_rest + n_cyc + n_trail, dtype=float) * dt
+    i_lead = np.zeros(n_rest, dtype=float)
+    i_lead[1] = 0.02  # 1-sample relay spike
+    i_8b = np.concatenate([i_lead, sign_c * 1.0, np.zeros(n_trail, dtype=float)])
+    v_8b = np.concatenate([np.zeros(n_rest, dtype=float), sign_c * 0.035, np.zeros(n_trail, dtype=float)])
+    raw_8b = CyclerRawData(time_s=t_8b.tolist(), voltage_v=v_8b.tolist(), current_ma=i_8b.tolist())
+
+    trimmed_8b, trimmed_s_8b = RestDetector.trim_initial_rest(raw_8b)
+    assert trimmed_s_8b == pytest.approx(36000.0, abs=1.0)
+    assert len(trimmed_8b.time_s) == n_cyc + n_trail
+
+    norm_8b = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.13097)).process(raw_8b, auto_trim_rest=True)
+    res_8b = SymmetricCellAnalyzer().analyze(norm_8b)
+    assert res_8b.failure_mode == "none"
+    assert res_8b.active_cycling_metrics is not None
+    assert res_8b.active_cycling_metrics.active_lifespan_hours == pytest.approx(9.98, abs=0.1)
+    assert res_8b.active_cycling_metrics.data_points == n_cyc
+    assert res_8b.total_test_summary is not None
+    assert res_8b.total_test_summary.nominal_duration_hours == pytest.approx(29.98, abs=0.1)
+
+    # 3. Micro-cell scaling & non-finite current safety in RestDetector
+    assert RestDetector.detect_rest_steps([0.0, float("nan"), 0.02, -0.02]) == [True, True, False, False]
+
+
+def test_fix04_bundled_samples_regression_preserved():
+    """FIX-04 preserves real-world diagnostics on bundled benchmark_zn_symmetric_cell and test_fail_cycler CSVs."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    rep_bench = run_analysis(
+        repo_root / "samples" / "benchmark_zn_symmetric_cell.csv",
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+    )
+    assert rep_bench.symmetric_cell is not None
+    assert rep_bench.symmetric_cell.failure_mode == "none"
+    assert rep_bench.symmetric_cell.short_circuit_detected is False
+    assert rep_bench.symmetric_cell.soft_short_detected is False
+    assert rep_bench.symmetric_cell.active_cycling_metrics is not None
+    assert rep_bench.symmetric_cell.active_cycling_metrics.active_lifespan_hours == pytest.approx(5.98, abs=0.05)
+    assert rep_bench.symmetric_cell.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=1.0)
+
+    rep_fail = run_analysis(
+        repo_root / "samples" / "test_fail_cycler.csv",
+        technique_str="galvanostatic_symmetric",
+        no_html=True,
+    )
+    assert rep_fail.symmetric_cell is not None
+    assert rep_fail.symmetric_cell.failure_mode == "dendritic_short"
+    assert rep_fail.symmetric_cell.short_circuit_detected is True
+    assert rep_fail.symmetric_cell.soft_short_detected is False
+    assert rep_fail.symmetric_cell.failure_cycle == 31
+    assert rep_fail.symmetric_cell.failure_time_hours == pytest.approx(60.0, abs=0.2)
+    assert rep_fail.symmetric_cell.active_cycling_metrics is not None
+    assert rep_fail.symmetric_cell.active_cycling_metrics.active_lifespan_hours == pytest.approx(60.0, abs=0.2)
+    assert rep_fail.symmetric_cell.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=1.0)
+
 
 
 
