@@ -551,8 +551,10 @@ def test_full_cell_analyzer():
     fc_res = FullCellAnalyzer().analyze(data)
     assert fc_res.total_cycles == 3
     assert fc_res.capacity_retention_percent <= 100.0
-    assert fc_res.energy_efficiency_percent is not None
-    assert fc_res.average_energy_efficiency_percent is not None
+    # Unidirectional dataset (no discharge current) -> EE and CE are uncomputable (None, not fake 0.0)
+    assert fc_res.energy_efficiency_percent is None
+    assert fc_res.average_energy_efficiency_percent is None
+    assert fc_res.average_coulombic_efficiency_percent is None
 
 
 def test_full_cell_energy_efficiency_trapezoidal_integration():
@@ -4325,6 +4327,524 @@ def test_fix04_bundled_samples_regression_preserved():
     assert rep_fail.symmetric_cell.active_cycling_metrics is not None
     assert rep_fail.symmetric_cell.active_cycling_metrics.active_lifespan_hours == pytest.approx(60.0, abs=0.2)
     assert rep_fail.symmetric_cell.active_cycling_metrics.mean_overpotential_mv == pytest.approx(35.0, abs=1.0)
+
+
+# ==============================================================================
+# 14. FIX-05 Regression Tests (D3-04, D3-05, D3-06: Asymmetric & Full-Cell Physics)
+# ==============================================================================
+
+
+def _build_asymmetric_trace(
+    cycles_spec: list[tuple[float, float, float, float, float, bool]],
+    *,
+    area_cm2: float = 1.0,
+    current_ma: float = 1.0,
+    n_pts_plate: int = 20,
+) -> CyclerRawData:
+    """
+    Build synthetic Zn||Cu CyclerRawData from per-cycle tuples:
+    `(plate_h, strip_h, plate_dip_v, plate_v, strip_v, ramp_to_cutoff)`.
+    """
+    t_list: list[float] = []
+    v_list: list[float] = []
+    i_list: list[float] = []
+    t_cur = 0.0
+    for plate_h, strip_h, dip_v, plate_v, strip_v, ramp_cutoff in cycles_spec:
+        tp = np.linspace(t_cur, t_cur + plate_h * 3600.0, n_pts_plate, endpoint=False)
+        vp = np.full(n_pts_plate, plate_v, dtype=float)
+        vp[:3] = dip_v
+        t_list.extend(tp.tolist())
+        v_list.extend(vp.tolist())
+        i_list.extend([-current_ma] * n_pts_plate)
+        t_cur += plate_h * 3600.0
+
+        n_pts_strip = max(4, int(round(n_pts_plate * (strip_h / max(plate_h, 1e-6)))))
+        ts = np.linspace(t_cur, t_cur + strip_h * 3600.0, n_pts_strip, endpoint=False)
+        vs = np.full(n_pts_strip, strip_v, dtype=float)
+        if ramp_cutoff and n_pts_strip >= 4:
+            ramp_n = max(2, n_pts_strip // 5)
+            vs[-ramp_n:] = np.linspace(strip_v, 0.50, ramp_n)
+        t_list.extend(ts.tolist())
+        v_list.extend(vs.tolist())
+        i_list.extend([current_ma] * n_pts_strip)
+        t_cur += strip_h * 3600.0
+
+    return CyclerRawData(
+        time_s=t_list,
+        voltage_v=v_list,
+        current_ma=i_list,
+        metadata={"area_cm2": area_cm2},
+    )
+
+
+def test_fix05_d3_04_asymmetric_dead_short_and_mid_short_bo_closure():
+    """D3-04: 2 mV dead-shorted Zn||Cu cell & mid-test polarization collapse score 0.0 and are non-viable."""
+    from models import FormulatedCellResult
+    from orchestration.observation_builder import extract_report_observation_fields
+    from orchestration.scoring import (
+        compute_cell_performance_score,
+        compute_observation_score,
+        extract_pareto_vector,
+    )
+
+    # 1. Probe 9a: 2 mV dead-shorted Zn||Cu cell (equal time-limited 1h plate / 1h strip -> fake 100% CE)
+    raw_short = _build_asymmetric_trace([(1.0, 1.0, -0.002, -0.002, 0.002, False)] * 5)
+    norm_short = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_short, auto_trim_rest=False
+    )
+    asym_short = AsymmetricCellAnalyzer().analyze(norm_short)
+    assert asym_short.short_circuit_detected is True
+    assert asym_short.failure_mode == "dendritic_short"
+    assert asym_short.failure_cycle == 1
+    assert asym_short.mean_nucleation_overpotential_mv is None
+    assert asym_short.average_ce_percent == 0.0
+    assert asym_short.final_ce_percent == 0.0
+    assert any("short-circuit" in w.lower() for w in asym_short.warnings)
+
+    rep_short = ElectrochemicalAnalysisReport(
+        sample_id="ZN_CU_DEAD_SHORT",
+        file_source="dead_short.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.0),
+        processed_data=norm_short,
+        asymmetric_cell=asym_short,
+    )
+    fields_short = extract_report_observation_fields(rep_short)
+    assert fields_short.is_viable is False
+    assert fields_short.status == "shorted"
+    assert fields_short.failure_mode == "dendritic_short"
+    assert fields_short.overpotential_masked is True
+    assert fields_short.objectives["mean_nucleation_overpotential_mv"] is None
+    assert compute_cell_performance_score(rep_short) == 0.0
+    assert compute_observation_score(
+        "Zn||Cu", fields_short.objectives, fields_short.is_viable, fields_short.status
+    ) == 0.0
+
+    cell_short = FormulatedCellResult(
+        sample_id="ZN_CU_DEAD_SHORT",
+        vial_id="V1",
+        iteration_round=1,
+        additive_conc_mM=10.0,
+        salt_conc_M=2.0,
+        analysis_report=rep_short,
+        performance_score=0.0,
+    )
+    assert extract_pareto_vector(cell_short) == (False, None)
+
+    # 2. Mid-cycling resistive polarization collapse (Cycles 1-3 healthy -60 mV/+500 mV, Cycle 4 collapses to 8 mV flat)
+    raw_mid = _build_asymmetric_trace([
+        (1.0, 0.98, -0.090, -0.060, 0.045, True),
+        (1.0, 0.98, -0.085, -0.060, 0.045, True),
+        (1.0, 0.98, -0.085, -0.060, 0.045, True),
+        (1.0, 1.00, -0.008, -0.008, 0.008, False),
+    ])
+    norm_mid = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_mid, auto_trim_rest=False
+    )
+    asym_mid = AsymmetricCellAnalyzer().analyze(norm_mid)
+    assert asym_mid.short_circuit_detected is True
+    assert asym_mid.failure_mode == "dendritic_short"
+    assert asym_mid.failure_cycle == 4
+    assert asym_mid.average_ce_percent == pytest.approx(98.0, abs=1.5)
+    assert asym_mid.mean_nucleation_overpotential_mv == pytest.approx(26.7, abs=2.0)
+
+    rep_mid = ElectrochemicalAnalysisReport(
+        sample_id="ZN_CU_MID_SHORT",
+        file_source="mid_short.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_ASYMMETRIC,
+        geometry=ElectrodeGeometry(area_cm2=1.0),
+        processed_data=norm_mid,
+        asymmetric_cell=asym_mid,
+    )
+    assert compute_cell_performance_score(rep_mid) == 0.0
+    assert extract_report_observation_fields(rep_mid).is_viable is False
+
+
+def test_fix05_d3_04_corrupt_capacity_fallback_honored_asymmetric_and_full_cell():
+    """D3-04: Normalizer numerical_trapezoidal fallback is honored by both Asymmetric and Full-Cell analyzers."""
+    # 1. Probe 9d: 547x corrupt manufacturer capacity on a 3-cycle Zn||Cu dataset (true cum_cap ~ 3.0 mAh/cm²)
+    raw_asym = _build_asymmetric_trace([
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+    ])
+    n_pts = len(raw_asym.time_s)
+    corrupt_q = np.linspace(0.0, 3200.0, n_pts).tolist()  # ~547x true ~5.9 mAh total throughput
+    raw_corrupt = raw_asym.model_copy(
+        update={
+            "capacity_charge_mah": corrupt_q,
+            "capacity_discharge_mah": corrupt_q,
+        }
+    )
+    norm_corrupt = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_corrupt, auto_trim_rest=False
+    )
+    assert norm_corrupt.metadata["capacity_mode"] == "numerical_trapezoidal"
+    assert norm_corrupt.capacity_charge_mah is None
+    assert norm_corrupt.capacity_discharge_mah is None
+
+    res_asym = AsymmetricCellAnalyzer().analyze(norm_corrupt)
+    assert res_asym.total_cycles == 3
+    assert res_asym.cumulative_capacity_mah_cm2 == pytest.approx(2.85, abs=0.25)
+    assert res_asym.cumulative_capacity_mah_cm2 < 10.0
+    assert any("trapezoidal" in w.lower() for w in res_asym.warnings)
+
+    # 2. Defense-in-depth: even if corrupt raw columns remain attached with capacity_mode="numerical_trapezoidal",
+    #    both AsymmetricCellAnalyzer and FullCellAnalyzer ignore them.
+    attached_corrupt = norm_corrupt.model_copy(
+        update={
+            "capacity_charge_mah": corrupt_q,
+            "capacity_discharge_mah": corrupt_q,
+        }
+    )
+    res_asym_direct = AsymmetricCellAnalyzer().analyze(attached_corrupt)
+    assert res_asym_direct.cumulative_capacity_mah_cm2 == pytest.approx(2.85, abs=0.25)
+
+    # Full-cell with 500x corrupt raw capacity (2 cycles: 1.0 mAh chg, 0.98 mAh disch @ active_mass=5 mg -> 196 mAh/g)
+    t_fc: list[float] = []
+    v_fc: list[float] = []
+    i_fc: list[float] = []
+    c_fc: list[int] = []
+    t_cur = 0.0
+    for cyc in (1, 2):
+        tc = np.linspace(t_cur, t_cur + 3600.0, 20, endpoint=False)
+        t_fc.extend(tc.tolist())
+        v_fc.extend(np.linspace(1.0, 1.8, 20).tolist())
+        i_fc.extend([1.0] * 20)
+        c_fc.extend([cyc] * 20)
+        t_cur += 3600.0
+
+        td = np.linspace(t_cur, t_cur + 0.98 * 3600.0, 20, endpoint=False)
+        t_fc.extend(td.tolist())
+        v_fc.extend(np.linspace(1.8, 0.8, 20).tolist())
+        i_fc.extend([-1.0] * 20)
+        c_fc.extend([cyc] * 20)
+        t_cur += 0.98 * 3600.0
+
+    corrupt_fc_q = np.linspace(0.0, 2000.0, len(t_fc)).tolist()
+    raw_fc_corrupt = CyclerRawData(
+        time_s=t_fc,
+        voltage_v=v_fc,
+        current_ma=i_fc,
+        cycle_number=c_fc,
+        capacity_charge_mah=corrupt_fc_q,
+        capacity_discharge_mah=corrupt_fc_q,
+    )
+    norm_fc = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=5.0)).process(
+        raw_fc_corrupt, auto_trim_rest=False
+    )
+    assert norm_fc.metadata["capacity_mode"] == "numerical_trapezoidal"
+    fc_direct = FullCellAnalyzer().analyze(
+        norm_fc.model_copy(
+            update={
+                "capacity_charge_mah": corrupt_fc_q,
+                "capacity_discharge_mah": corrupt_fc_q,
+            }
+        )
+    )
+    assert fc_direct.initial_discharge_capacity_mah_g == pytest.approx(186.2, abs=15.0)
+    assert fc_direct.initial_discharge_capacity_mah_g < 250.0
+    assert any("trapezoidal" in w.lower() for w in fc_direct.warnings)
+
+
+def test_fix05_d3_04_asymmetric_truncated_final_strip_vs_genuine_low_ce():
+    """D3-04: Truncated 15% final strip is excluded with warning; genuine 15% cutoff failure is preserved."""
+    # 1. Probe 9c: 4 complete cycles (~98% CE hitting 0.5 V cutoff), Cycle 5 stops at 15% on +0.04 V plateau
+    raw_trunc = _build_asymmetric_trace([
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.15, -0.080, -0.040, 0.040, False),  # stopped mid-strip before cutoff!
+    ])
+    norm_trunc = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_trunc, auto_trim_rest=False
+    )
+    res_trunc = AsymmetricCellAnalyzer().analyze(norm_trunc)
+    assert res_trunc.total_cycles == 4
+    assert res_trunc.final_ce_percent == pytest.approx(98.0, abs=1.5)
+    assert res_trunc.average_ce_percent == pytest.approx(98.0, abs=1.5)
+    assert any("truncated" in w.lower() for w in res_trunc.warnings)
+
+    # 2. Genuine Cycle-5 low-CE failure that DOES reach the +0.50 V stripping cutoff is NOT excluded
+    raw_low_ce = _build_asymmetric_trace([
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.98, -0.080, -0.040, 0.040, True),
+        (1.0, 0.15, -0.080, -0.040, 0.040, True),  # reached +0.50 V cutoff at 15%!
+    ])
+    norm_low = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0)).process(
+        raw_low_ce, auto_trim_rest=False
+    )
+    res_low = AsymmetricCellAnalyzer().analyze(norm_low)
+    assert res_low.total_cycles == 5
+    assert res_low.final_ce_percent < 25.0
+
+
+def test_fix05_d3_04_compute_step_capacity_delta_step_reset_and_micro_current():
+    """D3-04: compute_step_capacity_delta preserves step-reset Q[0]=I*dt and micro-cell currents (<5 uA)."""
+    # 1. Probe 11: 10-point step-reset column (Q[0] = I*dt = 0.1 mAh -> Q[-1] = 1.0 mAh)
+    times = [360.0 * k for k in range(10)]
+    current = [-1.0] * 10
+    step_reset_q = [0.1 * (k + 1) for k in range(10)]
+    q_val, method = MathEngine.compute_step_capacity_delta(times, current, raw_capacity=step_reset_q)
+    assert method == "delta"
+    assert q_val == pytest.approx(1.0, abs=1e-5)
+
+    # Cumulative column (starting at 5.0 mAh) still subtracts Q[0]
+    cum_q = [5.0 + 0.1 * k for k in range(10)]
+    q_cum, method_cum = MathEngine.compute_step_capacity_delta(times, current, raw_capacity=cum_q)
+    assert method_cum == "delta"
+    assert q_cum == pytest.approx(0.9, abs=1e-5)
+
+    # 2. Micro-cell current < 5 uA (2 uA = 0.002 mA) must NOT be zeroed out
+    t_micro = [0.0, 1800.0, 3600.0]
+    i_micro = [-0.002, -0.002, -0.002]
+    q_micro_z, meth_micro_z = MathEngine.compute_step_capacity_delta(
+        t_micro, i_micro, raw_capacity=[0.0, 0.0, 0.0]
+    )
+    assert meth_micro_z == "trapezoidal_integral"
+    assert q_micro_z == pytest.approx(0.002, abs=1e-6)
+
+    q_micro_d, meth_micro_d = MathEngine.compute_step_capacity_delta(
+        t_micro, i_micro, raw_capacity=[0.0, 0.001, 0.002]
+    )
+    assert meth_micro_d == "delta"
+    assert q_micro_d == pytest.approx(0.002, abs=1e-6)
+
+    # True zero-current rest still returns zero_current
+    q_rest, meth_rest = MathEngine.compute_step_capacity_delta(
+        t_micro, [0.0, 0.0, 0.0], raw_capacity=[0.0, 0.0, 0.0]
+    )
+    assert meth_rest == "zero_current"
+    assert q_rest == 0.0
+
+
+def test_fix05_d3_05_full_cell_dead_cycles_none_ee_summary_ce_and_normalize_ce():
+    """D3-05: Dead trailing Q=0 cycles, None missing EE (no 50% penalty), unit-matched summary CE, normalize_ce_series."""
+    from analysis.techniques.galvanostatic.common import normalize_ce_series
+    from orchestration.observation_builder import extract_report_observation_fields
+    from orchestration.scoring import compute_cell_performance_score, compute_observation_score
+
+    # 1. Probe 10a: Trailing dead Q=0 cycles (Cycles 6-10 dead) -> final_q=0.0, retention=0.0%, non-viable
+    raw_dead = CyclerRawData(
+        time_s=[float(k * 3600) for k in range(10)],
+        voltage_v=[1.2] * 10,
+        current_ma=[0.0] * 10,
+        cycle_number=list(range(1, 11)),
+        capacity_discharge_mah=[0.40, 0.392, 0.380, 0.368, 0.360, 0.0, 0.0, 0.0, 0.0, 0.0],
+        capacity_charge_mah=[0.404, 0.396, 0.384, 0.372, 0.364, 0.0, 0.0, 0.0, 0.0, 0.0],
+        metadata={"is_cycle_summary": True, "capacity_is_specific": False},
+    )
+    norm_dead = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=4.0)).process(
+        raw_dead, auto_trim_rest=False
+    )
+    fc_dead = FullCellAnalyzer().analyze(norm_dead)
+    assert fc_dead.capacity_unit == "mAh/g"
+    assert fc_dead.initial_discharge_capacity_mah_g == pytest.approx(100.0, abs=0.1)
+    assert fc_dead.final_discharge_capacity_mah_g == 0.0
+    assert fc_dead.capacity_retention_percent == 0.0
+    assert fc_dead.eol_80_cycle == 6
+    assert fc_dead.sudden_death_cycle == 6
+    assert fc_dead.failure_mode == "sudden_death"
+    # Summary CE with active_mass_mg=4.0 MUST stay unit-matched (~99%, NOT 24,844%)!
+    assert fc_dead.average_coulombic_efficiency_percent == pytest.approx(99.0, abs=0.2)
+    assert fc_dead.anomalous_ce_detected is False
+    # Missing EE in summary mode returns None (not 0.0)
+    assert fc_dead.energy_efficiency_percent is None
+    assert fc_dead.average_energy_efficiency_percent is None
+
+    rep_dead = ElectrochemicalAnalysisReport(
+        sample_id="FC_DEAD_TRAILING",
+        file_source="dead_fc.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL,
+        geometry=ElectrodeGeometry(area_cm2=1.0, active_mass_mg=4.0),
+        processed_data=norm_dead,
+        full_cell=fc_dead,
+    )
+    fields_dead = extract_report_observation_fields(rep_dead)
+    assert fields_dead.is_viable is False
+    assert fields_dead.status == "failed"
+    assert fields_dead.failure_mode == "sudden_death"
+    assert compute_cell_performance_score(rep_dead) == 0.0
+
+    # 2. Probe 10b: Healthy summary-mode full cell with retention=96.0% & no EE -> score=96.0 (NO 50% penalty!)
+    raw_sum = CyclerRawData(
+        time_s=[0.0, 3600.0, 7200.0],
+        voltage_v=[1.3, 1.3, 1.3],
+        current_ma=[0.0, 0.0, 0.0],
+        cycle_number=[1, 2, 3],
+        capacity_discharge_mah=[0.500, 0.490, 0.480],
+        capacity_charge_mah=[0.505, 0.495, 0.485],
+        metadata={"is_cycle_summary": True, "capacity_is_specific": False},
+    )
+    norm_sum = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=4.0)).process(
+        raw_sum, auto_trim_rest=False
+    )
+    fc_sum = FullCellAnalyzer().analyze(norm_sum)
+    assert fc_sum.capacity_retention_percent == pytest.approx(96.0, abs=0.1)
+    assert fc_sum.average_coulombic_efficiency_percent == pytest.approx(99.0, abs=0.2)
+    assert fc_sum.energy_efficiency_percent is None
+    assert fc_sum.average_energy_efficiency_percent is None
+
+    rep_sum = ElectrochemicalAnalysisReport(
+        sample_id="FC_SUMMARY_NO_EE",
+        file_source="sum_fc.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL,
+        geometry=ElectrodeGeometry(area_cm2=1.0, active_mass_mg=4.0),
+        processed_data=norm_sum,
+        full_cell=fc_sum,
+    )
+    fields_sum = extract_report_observation_fields(rep_sum)
+    assert fields_sum.is_viable is True
+    assert fields_sum.objectives["average_energy_efficiency_percent"] is None
+    assert any("missing energy efficiency" in w.lower() for w in fields_sum.qa_warnings)
+    assert compute_cell_performance_score(rep_sum) == pytest.approx(96.0, abs=0.1)
+    assert compute_observation_score(
+        "Full Cell", fields_sum.objectives, fields_sum.is_viable, fields_sum.status
+    ) == pytest.approx(96.0, abs=0.1)
+
+    # 3. Probe 10c: normalize_ce_series preserves failed percentage cycles <= 1.05% without 100x inflation
+    ces_pct, anom_pct = normalize_ce_series([99.5, 99.2, 50.0, 0.8, 1.02])
+    assert ces_pct == [99.5, 99.2, 50.0, 0.8, 1.02]
+    assert anom_pct == []
+
+    # Fractional series still scales cleanly
+    ces_frac, anom_frac = normalize_ce_series([0.995, 0.992, 0.008])
+    assert ces_frac == [99.5, 99.2, 0.8]
+    assert anom_frac == []
+
+
+def test_fix05_d3_06_full_cell_retention_clamp_partial_discharge_eol_and_overcharge_short():
+    """D3-06: Retention clamped <=100% in scorer, partial trailing discharge excluded, overcharge micro-short caught."""
+    from orchestration.observation_builder import extract_report_observation_fields
+    from orchestration.scoring import (
+        _score_full_cell,
+        compute_cell_performance_score,
+        compute_observation_score,
+    )
+
+    # 1. Probe 10d: Cycle-1 activation artifact (10 -> 200 mAh/g = 2000% retention) clamped <= 100% in score
+    assert _score_full_cell(2000.0, None) == 100.0
+    assert _score_full_cell(2000.0, 80.0) == 90.0
+
+    raw_act = CyclerRawData(
+        time_s=[0.0, 3600.0, 7200.0],
+        voltage_v=[1.3, 1.3, 1.3],
+        current_ma=[0.0, 0.0, 0.0],
+        cycle_number=[1, 2, 3],
+        capacity_discharge_mah=[10.0, 195.0, 200.0],
+        metadata={"is_cycle_summary": True, "capacity_is_specific": True},
+    )
+    norm_act = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=2.0)).process(
+        raw_act, auto_trim_rest=False
+    )
+    fc_act = FullCellAnalyzer().analyze(norm_act)
+    assert fc_act.capacity_retention_percent == pytest.approx(2000.0, abs=0.1)  # Raw display preserved
+    rep_act = ElectrochemicalAnalysisReport(
+        sample_id="FC_ACT_2000",
+        file_source="act_fc.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL,
+        geometry=ElectrodeGeometry(area_cm2=1.0, active_mass_mg=2.0),
+        processed_data=norm_act,
+        full_cell=fc_act,
+    )
+    assert compute_cell_performance_score(rep_act) == 100.0
+    assert compute_observation_score("Full Cell", {"capacity_retention_percent": 2000.0}, True, "viable") == 100.0
+
+    # 2. Probe 13a: Truncated 15% final discharge step (Cycle 6 stops at 1.65 V instead of 0.80 V cutoff)
+    def _make_fc_cycles(specs: list[tuple[float, float, float, float]]) -> NormalizedElectrochemicalData:
+        # Each spec: (chg_h, disch_h, chg_v_end, disch_v_end)
+        t_l: list[float] = []
+        v_l: list[float] = []
+        i_l: list[float] = []
+        c_l: list[int] = []
+        t_cur = 0.0
+        for cyc, (chg_h, disch_h, chg_v_end, disch_v_end) in enumerate(specs, start=1):
+            n_c = max(6, int(round(20 * chg_h)))
+            tc = np.linspace(t_cur, t_cur + chg_h * 3600.0, n_c, endpoint=False)
+            t_l.extend(tc.tolist())
+            v_l.extend(np.linspace(1.0, chg_v_end, n_c).tolist())
+            i_l.extend([1.0] * n_c)
+            c_l.extend([cyc] * n_c)
+            t_cur += chg_h * 3600.0
+
+            n_d = max(4, int(round(20 * disch_h)))
+            td = np.linspace(t_cur, t_cur + disch_h * 3600.0, n_d, endpoint=False)
+            t_l.extend(td.tolist())
+            v_l.extend(np.linspace(chg_v_end, disch_v_end, n_d).tolist())
+            i_l.extend([-1.0] * n_d)
+            c_l.extend([cyc] * n_d)
+            t_cur += disch_h * 3600.0
+
+        raw = CyclerRawData(time_s=t_l, voltage_v=v_l, current_ma=i_l, cycle_number=c_l)
+        return ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=5.0)).process(
+            raw, auto_trim_rest=False
+        )
+
+    norm_trunc_fc = _make_fc_cycles([
+        (1.0, 0.98, 1.8, 0.8),
+        (1.0, 0.98, 1.8, 0.8),
+        (1.0, 0.97, 1.8, 0.8),
+        (1.0, 0.97, 1.8, 0.8),
+        (1.0, 0.96, 1.8, 0.8),
+        (1.0, 0.15, 1.8, 1.65),  # stopped 15% into Cycle 6 discharge (never hit 0.8 V cutoff)
+    ])
+    fc_trunc = FullCellAnalyzer().analyze(norm_trunc_fc)
+    assert fc_trunc.total_cycles == 5
+    assert fc_trunc.capacity_retention_percent > 95.0
+    assert any("truncated" in w.lower() for w in fc_trunc.warnings)
+
+    # 3. Probe 13b: 5x infinite-charge micro-short on Cycle 5 (CE ~ 20%, voltage stuck at 1.30 V, retention = 100%)
+    norm_micro_short = _make_fc_cycles([
+        (1.0, 0.99, 1.8, 0.8),
+        (1.0, 0.99, 1.8, 0.8),
+        (1.0, 0.99, 1.8, 0.8),
+        (1.0, 0.99, 1.8, 0.8),
+        (5.0, 0.99, 1.3, 0.8),  # 5x charge duration -> CE ~ 19.8% micro-short!
+    ])
+    fc_ms = FullCellAnalyzer().analyze(norm_micro_short)
+    assert fc_ms.total_cycles == 5
+    assert fc_ms.overcharge_short_detected is True
+    assert fc_ms.failure_mode == "overcharge_short"
+    assert fc_ms.coulombic_efficiencies[-1] is not None and fc_ms.coulombic_efficiencies[-1] < 25.0
+    assert any("micro-short" in w.lower() or "low ce" in w.lower() for w in fc_ms.warnings)
+
+    rep_ms = ElectrochemicalAnalysisReport(
+        sample_id="FC_MICRO_SHORT",
+        file_source="micro_short_fc.csv",
+        technique=ElectrochemicalTechnique.GALVANOSTATIC_FULL_CELL,
+        geometry=ElectrodeGeometry(area_cm2=1.0, active_mass_mg=5.0),
+        processed_data=norm_micro_short,
+        full_cell=fc_ms,
+    )
+    fields_ms = extract_report_observation_fields(rep_ms)
+    assert fields_ms.is_viable is False
+    assert fields_ms.status == "shorted"
+    assert fields_ms.failure_mode == "overcharge_short"
+    assert compute_cell_performance_score(rep_ms) == 0.0
+    assert compute_observation_score(
+        "Full Cell", fields_ms.objectives, fields_ms.is_viable, fields_ms.status
+    ) == 0.0
+
+    # 4. Rate-capability step-down + recovery does NOT false-trigger sudden_death_cycle, while EoL-80% tracks fade
+    raw_rate = CyclerRawData(
+        time_s=[float(k * 3600) for k in range(5)],
+        voltage_v=[1.3] * 5,
+        current_ma=[0.0] * 5,
+        cycle_number=[1, 2, 3, 4, 5],
+        capacity_discharge_mah=[200.0, 195.0, 90.0, 88.0, 192.0],
+        metadata={"is_cycle_summary": True, "capacity_is_specific": True},
+    )
+    norm_rate = ElectrochemicalNormalizer(ElectrodeGeometry(area_cm2=1.0, active_mass_mg=2.0)).process(
+        raw_rate, auto_trim_rest=False
+    )
+    fc_rate = FullCellAnalyzer().analyze(norm_rate)
+    assert fc_rate.sudden_death_cycle is None
+    assert fc_rate.failure_mode == "none"
+    assert fc_rate.eol_80_cycle == 3
+
 
 
 

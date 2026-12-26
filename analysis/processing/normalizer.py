@@ -248,6 +248,7 @@ class ElectrochemicalNormalizer:
         if trimmed_data.frequency_hz is not None:
             merged_meta["frequency_hz"] = trimmed_data.frequency_hz
 
+        keep_raw_cap = cap_res.capacity_mode != "numerical_trapezoidal"
         return NormalizedElectrochemicalData(
             time_s=trimmed_data.time_s,
             display_time=display_time,
@@ -261,8 +262,8 @@ class ElectrochemicalNormalizer:
             dq_dv=cap_res.dq_dv_values,
             step_index=trimmed_data.step_index,
             cycle_number=trimmed_data.cycle_number,
-            capacity_charge_mah=trimmed_data.capacity_charge_mah,
-            capacity_discharge_mah=trimmed_data.capacity_discharge_mah,
+            capacity_charge_mah=trimmed_data.capacity_charge_mah if keep_raw_cap else None,
+            capacity_discharge_mah=trimmed_data.capacity_discharge_mah if keep_raw_cap else None,
             coulombic_efficiency=self._resolve_ce_series(trimmed_data),
             rest_trimmed_seconds=trimmed_seconds,
             metadata=merged_meta,

@@ -131,13 +131,25 @@ def _extract_asymmetric_fields(
         "cumulative_capacity_mah_cm2": cum_cap,
         "total_cycles": float(asym.total_cycles),
     }
+    fail_cyc = _safe_finite_float(getattr(asym, "failure_cycle", None))
+    if fail_cyc is not None:
+        extra_metrics["failure_cycle"] = fail_cyc
 
     is_viable = True
     status: ObservationStatus = "viable"
     failure_mode = "none"
+    overpotential_masked = False
     qa_warnings: List[str] = []
 
-    if asym.anomalous_ce_detected or (avg_ce is not None and avg_ce > 105.0):
+    asym_fm = str(getattr(asym, "failure_mode", "none") or "none").strip().lower()
+    if getattr(asym, "short_circuit_detected", False) or asym_fm in {"dendritic_short", "short_circuit"}:
+        is_viable = False
+        status = "shorted"
+        failure_mode = asym_fm if asym_fm != "none" else "dendritic_short"
+        overpotential_masked = nuc_op is None
+        if overpotential_masked:
+            qa_warnings.append("Short-circuit detected: nucleation overpotential masked (None)")
+    elif asym.anomalous_ce_detected or (avg_ce is not None and avg_ce > 105.0):
         is_viable = False
         status = "failed"
         failure_mode = "anomalous_ce"
@@ -154,7 +166,7 @@ def _extract_asymmetric_fields(
 
     if avg_ce is None:
         qa_warnings.append("Missing Average CE (None)")
-    if nuc_op is None:
+    if nuc_op is None and not overpotential_masked:
         qa_warnings.append("Nucleation overpotential undetected (None)")
     for w in asym.warnings or []:
         if w and str(w) not in qa_warnings:
@@ -170,7 +182,7 @@ def _extract_asymmetric_fields(
         is_viable=is_viable,
         is_censored=False,
         censor_bound_hours=None,
-        overpotential_masked=False,
+        overpotential_masked=overpotential_masked,
         qa_warnings=qa_warnings,
     )
 
@@ -199,13 +211,30 @@ def _extract_full_cell_fields(
         "final_discharge_capacity_mah_g": final_cap,
         "total_cycles": float(fc.total_cycles),
     }
+    eol_80 = _safe_finite_float(getattr(fc, "eol_80_cycle", None))
+    if eol_80 is not None:
+        extra_metrics["eol_80_cycle"] = eol_80
+    sd_cyc = _safe_finite_float(getattr(fc, "sudden_death_cycle", None))
+    if sd_cyc is not None:
+        extra_metrics["sudden_death_cycle"] = sd_cyc
 
     is_viable = True
     status: ObservationStatus = "viable"
     failure_mode = "none"
     qa_warnings: List[str] = []
 
-    if fc.total_cycles < min_viable_cycles:
+    fc_fm = str(getattr(fc, "failure_mode", "none") or "none").strip().lower()
+    if getattr(fc, "overcharge_short_detected", False) or fc_fm in {"overcharge_short", "dendritic_short", "short_circuit"}:
+        is_viable = False
+        status = "shorted"
+        failure_mode = fc_fm if fc_fm != "none" else "overcharge_short"
+        qa_warnings.append("Overcharge / internal micro-short detected (CE < 50%)")
+    elif avg_ce is not None and avg_ce > 105.0:
+        is_viable = False
+        status = "failed"
+        failure_mode = "anomalous_ce"
+        qa_warnings.append("Sustained anomalous CE (>105%)")
+    elif fc.total_cycles < min_viable_cycles:
         is_viable = False
         status = "failed"
         failure_mode = "insufficient_cycles"
@@ -214,6 +243,13 @@ def _extract_full_cell_fields(
         is_viable = False
         status = "failed"
         failure_mode = "missing_metrics"
+    elif (init_cap is not None and init_cap > 0.0 and final_cap is not None and final_cap <= 0.0) or fc_fm == "sudden_death":
+        is_viable = False
+        status = "failed"
+        failure_mode = "sudden_death"
+        qa_warnings.append("Dead trailing cycle / sudden-death capacity collapse")
+    elif fc_fm != "none":
+        failure_mode = fc_fm
 
     if fc.anomalous_ce_detected:
         qa_warnings.append("Anomalous CE detected")

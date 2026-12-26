@@ -115,9 +115,14 @@ def normalize_ce_series(
 ) -> Tuple[List[Optional[float]], List[int]]:
     """
     Normalize a raw CE sequence to percentage units (0..100+%), scaling fractional inputs
-    (e.g. `0.992 -> 99.2`), preserving `None` for missing/non-finite entries, and returning
+    (e.g. `0.992 -> 99.2`) strictly when the series median indicates fractional representation,
+    preserving low percentage failure cycles (e.g. `0.8%`, `1.02%`) without 100x inflation,
+    preserving `None` for missing/non-finite entries, and returning
     `(normalized_ces, anomalous_cycle_numbers_gt_100)`.
+
+    Note: `fractional_point_threshold` is retained for backward call-signature compatibility.
     """
+    _ = fractional_point_threshold
     finite_raw: List[float] = []
     for c in raw_ces:
         if c is None:
@@ -145,7 +150,7 @@ def normalize_ce_series(
         if not math.isfinite(c_val):
             normalized.append(None)
             continue
-        if is_fractional or (0.0 < c_val <= fractional_point_threshold):
+        if is_fractional:
             c_val *= 100.0
         c_rounded = round(max(0.0, c_val), 2)
         if c_rounded > 100.0:

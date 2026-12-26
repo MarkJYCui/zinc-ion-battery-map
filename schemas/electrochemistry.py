@@ -178,9 +178,12 @@ class AsymmetricHalfCellAnalysis(BaseModel):
     average_ce_percent: float
     final_ce_percent: float
     cumulative_capacity_mah_cm2: float
-    mean_nucleation_overpotential_mv: float
+    mean_nucleation_overpotential_mv: Optional[float] = None
     cycle_metrics: List[AsymmetricHalfCellCycleMetric] = Field(default_factory=list)
     anomalous_ce_detected: bool = False
+    short_circuit_detected: bool = False
+    failure_mode: str = "none"
+    failure_cycle: Optional[int] = Field(default=None, ge=0)
     warnings: List[str] = Field(default_factory=list)
 
 
@@ -199,6 +202,10 @@ class FullCellAnalysis(BaseModel):
     coulombic_efficiencies: List[Optional[float]] = Field(default_factory=list)
     energy_efficiencies: List[Optional[float]] = Field(default_factory=list)
     anomalous_ce_detected: bool = False
+    failure_mode: str = "none"
+    eol_80_cycle: Optional[int] = Field(default=None, ge=0)
+    sudden_death_cycle: Optional[int] = Field(default=None, ge=0)
+    overcharge_short_detected: bool = False
     warnings: List[str] = Field(default_factory=list)
 
 

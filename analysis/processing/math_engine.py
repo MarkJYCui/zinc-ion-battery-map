@@ -113,8 +113,11 @@ class MathEngine:
         Compute true capacity delta ΔQ for a step or half-cycle using first-principles.
 
         1. If `raw_capacity` is provided, finite, and monotonic non-decreasing (`diffs >= -1e-5`),
-           return `(Q_end - Q_start, 'delta')`.
-        2. Otherwise fall back to numerical trapezoidal integration `∫ |I| dt / 3600` (`'trapezoidal_integral'`).
+           return `(ΔQ, 'delta')`. On step-reset columns where `Q` resets to 0 before the step
+           and logs `Q[0] ≈ I * dt > 0` after the first interval, preserve that first interval's
+           capacity (`ΔQ = Q_end`) instead of dropping it via `Q_end - Q_start`.
+        2. Otherwise fall back to numerical trapezoidal integration `∫ |I| dt / 3600` (`'trapezoidal_integral'`),
+           using an adaptive current threshold so micro-cells (`< 5 µA`) are not zeroed out.
 
         Note: `expected_polarity` is retained for backward call-signature compatibility.
         """
@@ -122,14 +125,46 @@ class MathEngine:
         if len(time_s) < 2 or len(current_ma) < 2:
             return 0.0, "insufficient_data"
 
+        t_arr = np.asarray(time_s, dtype=float)
+        i_arr = np.asarray(current_ma, dtype=float)
+        fin_i = np.abs(i_arr[np.isfinite(i_arr)])
+        mean_abs_i = float(np.mean(fin_i)) if len(fin_i) > 0 else 0.0
+        if len(fin_i) >= 2:
+            sustained_i = float(np.max(np.minimum(fin_i[:-1], fin_i[1:])))
+        elif len(fin_i) == 1:
+            sustained_i = float(fin_i[0])
+        else:
+            sustained_i = 0.0
+        # Adaptive activity floor: ~5 uA on mA-scale cells, scaling down to 5% of sustained |I|
+        # (with a 1 nA hardware floor) so micro-cells (< 5 uA) are preserved while rest stays zero.
+        if sustained_i > 1e-6:
+            active_thresh_ma = max(1e-6, min(0.005, 0.05 * sustained_i))
+        else:
+            active_thresh_ma = 0.005
+        active_current = mean_abs_i > active_thresh_ma
+
         if raw_capacity is not None and len(raw_capacity) == len(time_s):
             q_arr = np.asarray(raw_capacity, dtype=float)
             if np.all(np.isfinite(q_arr)):
-                is_monotonic = bool(np.all(np.diff(q_arr) >= -1e-5))
-                delta_q = float(q_arr[-1] - q_arr[0])
-                active_current = bool(np.mean(np.abs(np.asarray(current_ma, dtype=float))) > 0.005)
-                if is_monotonic and delta_q > 1e-6:
-                    return round(delta_q, 6), "delta"
+                diffs = np.diff(q_arr)
+                is_monotonic = bool(np.all(diffs >= -1e-5))
+                base_delta = float(q_arr[-1] - q_arr[0])
+                if is_monotonic and base_delta > 1e-9:
+                    pos_diffs = diffs[diffs > 1e-12]
+                    step_ref = (
+                        max(float(np.median(pos_diffs)), float(pos_diffs[0]))
+                        if len(pos_diffs) > 0
+                        else base_delta
+                    )
+                    first_t_zero = math.isfinite(float(t_arr[0])) and float(t_arr[0]) <= 0.0
+                    is_step_reset_first = (
+                        q_arr[0] > 0.0
+                        and q_arr[0] <= 1.5 * step_ref
+                        and (len(q_arr) >= 3 or first_t_zero)
+                    )
+                    delta_q = float(q_arr[-1]) if is_step_reset_first else base_delta
+                    ndigits = 6 if delta_q >= 1e-3 else 9
+                    return round(delta_q, ndigits), "delta"
                 if not active_current:
                     return 0.0, "zero_current"
 

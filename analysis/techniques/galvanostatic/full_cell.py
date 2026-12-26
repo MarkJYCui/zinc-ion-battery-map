@@ -114,6 +114,8 @@ def _compute_polarity_capacity(
     i_arr: np.ndarray[Any, Any],
     n_points: int,
     basis: _CapacityBasis,
+    *,
+    ignore_raw_capacity: bool = False,
 ) -> float:
     total_q = 0.0
     for run in runs:
@@ -121,6 +123,14 @@ def _compute_polarity_capacity(
             continue
         t_seg = t_arr[run].tolist()
         i_seg = i_arr[run].tolist()
+        if ignore_raw_capacity:
+            val_t, _ = MathEngine.compute_step_capacity_delta(
+                time_s=t_seg,
+                current_ma=i_seg,
+                raw_capacity=None,
+            )
+            total_q += val_t * basis.trapz_scale
+            continue
         raw_seg = (
             [raw_col[int(k)] for k in run]
             if raw_col is not None and len(raw_col) == n_points
@@ -177,21 +187,55 @@ class FullCellAnalyzer:
             q_discharges = [0.0] * len(cycle_nums)
 
         raw_ces: Optional[List[Any]] = None
+        ce_already_percent = False
         if data.coulombic_efficiency:
             raw_ces = list(data.coulombic_efficiency)
         elif "summary_coulombic_efficiency" in data.metadata:
             raw_ces = list(data.metadata["summary_coulombic_efficiency"])
         elif data.capacity_charge_mah and len(data.capacity_charge_mah) == len(q_discharges):
-            raw_ces = [
-                ((qd / float(qc)) * 100.0) if (qc is not None and math.isfinite(float(qc)) and float(qc) > 0.0) else None
-                for qd, qc in zip(q_discharges, data.capacity_charge_mah)
-            ]
+            # Divide strictly unit-matched discharge & charge columns (never mAh/g / mAh).
+            qd_basis: Optional[Sequence[Any]] = None
+            if (
+                data.capacity_discharge_mah
+                and len(data.capacity_discharge_mah) == len(data.capacity_charge_mah)
+            ):
+                qd_basis = data.capacity_discharge_mah
+            elif (
+                capacity_is_specific
+                and data.specific_capacity_mah_g
+                and len(data.specific_capacity_mah_g) == len(data.capacity_charge_mah)
+            ):
+                qd_basis = data.specific_capacity_mah_g
+            elif (
+                not capacity_is_specific
+                and data.capacity_mah
+                and len(data.capacity_mah) == len(data.capacity_charge_mah)
+            ):
+                qd_basis = data.capacity_mah
+
+            if qd_basis is not None:
+                ce_already_percent = True
+                raw_ces = []
+                for qd_raw, qc_raw in zip(qd_basis, data.capacity_charge_mah):
+                    if qd_raw is None or qc_raw is None:
+                        raw_ces.append(None)
+                        continue
+                    qd_f = float(qd_raw)
+                    qc_f = float(qc_raw)
+                    if math.isfinite(qd_f) and math.isfinite(qc_f) and qc_f > 0.0:
+                        raw_ces.append(max(0.0, (qd_f / qc_f) * 100.0))
+                    else:
+                        raw_ces.append(None)
 
         warnings: List[str] = []
         anomalous_ce_detected = False
         ces: List[Optional[float]] = []
         if raw_ces is not None:
-            ces, anomalous_cycles = normalize_ce_series(raw_ces, cycle_numbers=cycle_nums)
+            ces, anomalous_cycles = normalize_ce_series(
+                raw_ces,
+                cycle_numbers=cycle_nums,
+                fractional_median_threshold=0.0 if ce_already_percent else 1.5,
+            )
             if anomalous_cycles:
                 anomalous_ce_detected = True
                 warnings.append(format_anomalous_ce_warning(anomalous_cycles))
@@ -217,6 +261,8 @@ class FullCellAnalyzer:
         i_thresh: float,
         is_bidirectional: bool,
         basis: _CapacityBasis,
+        *,
+        ignore_raw_capacity: bool = False,
     ) -> Dict[str, Any]:
         n_points = len(v_arr)
         disch_idx = np.where(mask & np.isfinite(i_arr) & (i_arr < -i_thresh))[0]
@@ -229,7 +275,13 @@ class FullCellAnalyzer:
         q_disch = 0.0
         if has_disch:
             q_disch = _compute_polarity_capacity(
-                disch_runs, data.capacity_discharge_mah, t_arr, i_arr, n_points, basis
+                disch_runs,
+                data.capacity_discharge_mah,
+                t_arr,
+                i_arr,
+                n_points,
+                basis,
+                ignore_raw_capacity=ignore_raw_capacity,
             )
         elif not is_bidirectional and basis.cap_source is not None and len(basis.cap_source) == n_points:
             cyc_cap = [
@@ -241,14 +293,24 @@ class FullCellAnalyzer:
                 q_disch = (max(cyc_cap) - min(cyc_cap)) if max(cyc_cap) > min(cyc_cap) else cyc_cap[0]
 
         q_chg = (
-            _compute_polarity_capacity(chg_runs, data.capacity_charge_mah, t_arr, i_arr, n_points, basis)
+            _compute_polarity_capacity(
+                chg_runs,
+                data.capacity_charge_mah,
+                t_arr,
+                i_arr,
+                n_points,
+                basis,
+                ignore_raw_capacity=ignore_raw_capacity,
+            )
             if has_chg
             else 0.0
         )
 
         ce: Optional[float] = None
-        if q_chg > 0.0 and q_disch > 0.0:
+        if is_bidirectional and q_chg > 0.0 and q_disch > 0.0:
             ce = round(max(0.0, (q_disch / q_chg) * 100.0), 2)
+        elif is_bidirectional and q_chg > 0.0 and has_disch and q_disch == 0.0:
+            ce = 0.0
         elif data.coulombic_efficiency is not None and len(data.coulombic_efficiency) == n_points:
             raw_cyc_ces = [
                 data.coulombic_efficiency[idx]
@@ -262,7 +324,6 @@ class FullCellAnalyzer:
                 norm_cyc_ces, _ = normalize_ce_series(
                     raw_cyc_ces,
                     fractional_median_threshold=1.05,
-                    fractional_point_threshold=1.05,
                 )
                 valid_c = [c for c in norm_cyc_ces if c is not None]
                 if valid_c:
@@ -277,12 +338,34 @@ class FullCellAnalyzer:
             r for r in _split_contiguous_runs(np.where(mask & np.isfinite(i_arr) & (i_arr < -ee_thresh))[0])
             if len(r) >= 2
         ]
-        ee: Optional[float] = 0.0
+        ee: Optional[float] = None
         if ee_chg_runs and ee_disch_runs:
             e_chg = _integrate_energy_segments(v_arr, i_arr, t_arr, ee_chg_runs)
             e_disch = _integrate_energy_segments(v_arr, i_arr, t_arr, ee_disch_runs)
             if e_chg > 0.0:
                 ee = round(max(0.0, (e_disch / e_chg) * 100.0), 2)
+
+        disch_dur_s = float(sum(max(0.0, float(t_arr[r[-1]] - t_arr[r[0]])) for r in disch_runs))
+        chg_dur_s = float(sum(max(0.0, float(t_arr[r[-1]] - t_arr[r[0]])) for r in chg_runs))
+        disch_end_idx = int(disch_runs[-1][-1]) if disch_runs else -1
+        chg_end_idx = int(chg_runs[-1][-1]) if chg_runs else -1
+
+        disch_start_v: Optional[float] = None
+        disch_end_v: Optional[float] = None
+        disch_v_span = 0.0
+        if disch_runs:
+            first_v = v_arr[disch_runs[0]]
+            first_fin = first_v[np.isfinite(first_v)]
+            last_v = v_arr[disch_runs[-1]]
+            last_fin = last_v[np.isfinite(last_v)]
+            if len(first_fin) > 0:
+                head_n = max(1, len(first_fin) // 10)
+                disch_start_v = float(np.median(first_fin[:head_n]))
+            if len(last_fin) > 0:
+                tail_n = max(1, len(last_fin) // 10)
+                disch_end_v = float(np.min(last_fin[-tail_n:]))
+            if disch_start_v is not None and disch_end_v is not None:
+                disch_v_span = max(0.0, disch_start_v - disch_end_v)
 
         return {
             "cyc": cyc,
@@ -292,6 +375,13 @@ class FullCellAnalyzer:
             "ee": ee,
             "has_chg": has_chg,
             "has_disch": has_disch,
+            "disch_dur_s": disch_dur_s,
+            "chg_dur_s": chg_dur_s,
+            "disch_end_idx": disch_end_idx,
+            "chg_end_idx": chg_end_idx,
+            "disch_start_v": disch_start_v,
+            "disch_end_v": disch_end_v,
+            "disch_v_span": disch_v_span,
         }
 
     def _analyze_timeseries_mode(
@@ -306,6 +396,7 @@ class FullCellAnalyzer:
         i_arr = np.asarray(data.current_ma, dtype=float)
         t_arr = np.asarray(data.time_s, dtype=float)
         i_thresh = compute_current_threshold(i_arr)
+        ignore_raw_cap = str(data.metadata.get("capacity_mode") or "") == "numerical_trapezoidal"
 
         if data.cycle_number is not None and len(data.cycle_number) == len(v_arr):
             c_arr = np.asarray(data.cycle_number, dtype=int)
@@ -325,14 +416,30 @@ class FullCellAnalyzer:
 
         cycle_records = [
             self._evaluate_timeseries_cycle(
-                cyc, c_arr == cyc, data, v_arr, i_arr, t_arr, i_thresh, is_bidirectional, basis
+                cyc,
+                c_arr == cyc,
+                data,
+                v_arr,
+                i_arr,
+                t_arr,
+                i_thresh,
+                is_bidirectional,
+                basis,
+                ignore_raw_capacity=ignore_raw_cap,
             )
             for cyc in cycles
         ]
 
         warnings: List[str] = []
+        cap_sanity_warn = data.metadata.get("capacity_sanity_warning")
+        if cap_sanity_warn:
+            warnings.append(str(cap_sanity_warn))
+
         if is_bidirectional and len(cycle_records) >= 2:
-            complete_prior = [r for r in cycle_records[:-1] if r["has_chg"] and r["has_disch"]]
+            complete_prior = [
+                r for r in cycle_records[:-1] if r["has_chg"] and r["has_disch"] and r["q_disch"] > 0.0
+            ]
+            prev_rec = cycle_records[-2]
             last_rec = cycle_records[-1]
             if complete_prior and not (last_rec["has_chg"] and last_rec["has_disch"]):
                 cycle_records = cycle_records[:-1]
@@ -340,6 +447,48 @@ class FullCellAnalyzer:
                     f"Excluded incomplete trailing half-cycle (Cycle {last_rec['cyc']}) "
                     f"from capacity retention and CE summaries."
                 )
+            elif (
+                complete_prior
+                and prev_rec["has_chg"]
+                and prev_rec["has_disch"]
+                and prev_rec["q_disch"] > 0.0
+                and last_rec["has_chg"]
+                and last_rec["has_disch"]
+                and last_rec["q_disch"] > 0.0
+                and last_rec["disch_end_idx"] > last_rec["chg_end_idx"]
+            ):
+                recent_prior = complete_prior[-5:]
+                med_q_disch = float(np.median([r["q_disch"] for r in recent_prior]))
+                med_disch_dur = float(np.median([r["disch_dur_s"] for r in recent_prior]))
+                med_q_chg = float(np.median([r["q_chg"] for r in recent_prior]))
+                med_v_span = float(np.median([r["disch_v_span"] for r in recent_prior]))
+                prior_end_vs = [r["disch_end_v"] for r in recent_prior if r["disch_end_v"] is not None]
+                med_end_v: Optional[float] = float(np.median(prior_end_vs)) if prior_end_vs else None
+
+                chg_is_normal = med_q_chg <= 0.0 or last_rec["q_chg"] >= 0.50 * med_q_chg
+                prior_has_cutoff = med_v_span >= 0.05 and med_end_v is not None
+                is_partial_disch = False
+                if chg_is_normal and prior_has_cutoff and med_end_v is not None and last_rec["disch_end_v"] is not None:
+                    missed_cutoff = float(last_rec["disch_end_v"]) > med_end_v + max(0.08, 0.15 * med_v_span)
+                    short_disch = (
+                        (med_q_disch > 0.0 and last_rec["q_disch"] < 0.80 * med_q_disch)
+                        or (med_disch_dur > 0.0 and last_rec["disch_dur_s"] < 0.80 * med_disch_dur)
+                    )
+                    is_partial_disch = missed_cutoff and short_disch
+                elif chg_is_normal and not prior_has_cutoff:
+                    is_partial_disch = (
+                        med_q_disch > 0.0
+                        and last_rec["q_disch"] < 0.50 * med_q_disch
+                        and (med_disch_dur <= 0.0 or last_rec["disch_dur_s"] < 0.50 * med_disch_dur)
+                        and (last_rec["q_chg"] <= 0.0 or last_rec["q_disch"] < 0.50 * last_rec["q_chg"])
+                    )
+
+                if is_partial_disch:
+                    cycle_records = cycle_records[:-1]
+                    warnings.append(
+                        f"Excluded truncated/incomplete final discharge step (Cycle {last_rec['cyc']}) "
+                        f"from capacity retention and CE summaries."
+                    )
 
         cycle_nums = [int(r["cyc"]) for r in cycle_records]
         q_discharges = [float(r["q_disch"]) for r in cycle_records]
@@ -393,27 +542,90 @@ class FullCellAnalyzer:
                 warnings=[],
             )
 
-        valid_qs = [q for q in series.q_discharges if q > 0.0]
-        init_q = valid_qs[0] if valid_qs else (series.q_discharges[0] if series.q_discharges else 0.0)
-        final_q = valid_qs[-1] if valid_qs else (series.q_discharges[-1] if series.q_discharges else 0.0)
+        init_idx: Optional[int] = next(
+            (idx for idx, q in enumerate(series.q_discharges) if q > 0.0),
+            None,
+        )
+        init_q = (
+            series.q_discharges[init_idx]
+            if init_idx is not None
+            else (series.q_discharges[0] if series.q_discharges else 0.0)
+        )
+        # Never skip trailing dead Q=0 cycles via valid_qs[-1]
+        final_q = series.q_discharges[-1] if series.q_discharges else 0.0
         retention = (final_q / init_q * 100.0) if init_q > 0.0 else 0.0
 
         valid_ces = [c for c in series.ces if c is not None and math.isfinite(c)]
         avg_ce: Optional[float] = round(float(np.mean(valid_ces)), 2) if valid_ces else None
 
-        valid_ees = [
-            e for e in series.energy_efficiencies if e is not None and math.isfinite(e) and e > 0.0
+        finite_ees = [
+            e for e in series.energy_efficiencies if e is not None and math.isfinite(e)
         ]
-        avg_ee = round(float(np.mean(valid_ees)), 2) if valid_ees else 0.0
-        final_ee = (
-            valid_ees[-1]
-            if valid_ees
-            else (
-                series.energy_efficiencies[-1]
-                if series.energy_efficiencies and series.energy_efficiencies[-1] is not None
-                else 0.0
+        avg_ee: Optional[float] = round(float(np.mean(finite_ees)), 2) if finite_ees else None
+        final_ee: Optional[float] = finite_ees[-1] if finite_ees else None
+
+        warnings = list(series.warnings)
+        anomalous_ce_detected = series.anomalous_ce_detected
+        eol_80_cycle: Optional[int] = None
+        sudden_death_cycle: Optional[int] = None
+        overcharge_short_detected = False
+
+        if init_idx is not None and init_q > 0.0:
+            for idx in range(init_idx + 1, len(series.q_discharges)):
+                if series.q_discharges[idx] < 0.80 * init_q:
+                    eol_80_cycle = series.cycle_nums[idx]
+                    break
+
+            for idx in range(init_idx + 1, len(series.q_discharges)):
+                prev_q = series.q_discharges[idx - 1]
+                curr_q = series.q_discharges[idx]
+                if prev_q >= 0.30 * init_q and curr_q <= 0.50 * prev_q:
+                    # Require non-recovery so rate-capability step-downs do not false-trigger
+                    if max(series.q_discharges[idx:]) < 0.70 * prev_q:
+                        sudden_death_cycle = series.cycle_nums[idx]
+                        warnings.append(
+                            f"Sudden-death capacity collapse detected at Cycle {sudden_death_cycle} "
+                            f"({prev_q:.2f} -> {curr_q:.2f} {series.capacity_unit})."
+                        )
+                        break
+
+            if final_q <= 0.0 and sudden_death_cycle is None:
+                warnings.append(
+                    f"Dead trailing cycle detected (final discharge capacity = 0.0 {series.capacity_unit}, "
+                    f"retention = 0.0%)."
+                )
+
+        low_ce_entries = [
+            (cyc, float(ce))
+            for cyc, ce in zip(series.cycle_nums, series.ces)
+            if ce is not None and math.isfinite(float(ce)) and float(ce) < 50.0
+        ]
+        if low_ce_entries:
+            overcharge_short_detected = True
+            min_low_ce = min(ce for _, ce in low_ce_entries)
+            first_low_cyc = low_ce_entries[0][0]
+            warnings.append(
+                f"Severe low CE (<50%) / overcharge micro-short detected on {len(low_ce_entries)} cycle(s) "
+                f"(min {min_low_ce:.2f}%, first at Cycle {first_low_cyc}): check internal micro-short or "
+                f"severe parasitic side reaction."
             )
-        )
+
+        if avg_ce is not None and avg_ce > 105.0:
+            anomalous_ce_detected = True
+            if not any("anomalous ce" in w.lower() for w in warnings):
+                warnings.append(
+                    f"Sustained anomalous average CE ({avg_ce:.2f}% > 105%): check unit scaling or parasitic shuttle."
+                )
+
+        failure_mode = "none"
+        if overcharge_short_detected:
+            failure_mode = "overcharge_short"
+        elif avg_ce is not None and avg_ce > 105.0:
+            failure_mode = "anomalous_ce"
+        elif (init_q > 0.0 and final_q <= 0.0) or (
+            sudden_death_cycle is not None and init_q > 0.0 and final_q <= 0.10 * init_q
+        ):
+            failure_mode = "sudden_death"
 
         return FullCellAnalysis(
             initial_discharge_capacity_mah_g=init_q,
@@ -428,8 +640,12 @@ class FullCellAnalyzer:
             discharge_capacities_mah_g=series.q_discharges,
             coulombic_efficiencies=series.ces,
             energy_efficiencies=series.energy_efficiencies,
-            anomalous_ce_detected=series.anomalous_ce_detected,
-            warnings=series.warnings,
+            anomalous_ce_detected=anomalous_ce_detected,
+            failure_mode=failure_mode,
+            eol_80_cycle=eol_80_cycle,
+            sudden_death_cycle=sudden_death_cycle,
+            overcharge_short_detected=overcharge_short_detected,
+            warnings=warnings,
         )
 
 

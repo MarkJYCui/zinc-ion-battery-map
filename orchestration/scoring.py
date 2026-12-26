@@ -300,11 +300,11 @@ def _score_zn_cu(ce_percent: float, nuc_mv: float) -> float:
 
 
 def _score_full_cell(retention_percent: float, ee_percent: Optional[float]) -> float:
-    ret_pos = max(0.0, retention_percent)
+    ret_clamped = min(max(0.0, retention_percent), 100.0)
     if ee_percent is not None:
         ee_clamped = min(max(ee_percent, 0.0), 100.0)
-        return round(ret_pos * (0.5 + 0.5 * ee_clamped / 100.0), 3)
-    return round(ret_pos, 3)
+        return round(ret_clamped * (0.5 + 0.5 * ee_clamped / 100.0), 3)
+    return round(ret_clamped, 3)
 
 
 def _score_eis(rct_val: float, rs_val: Optional[float]) -> float:
@@ -359,6 +359,9 @@ def compute_observation_score(
         ret = _lookup_metric(objectives, extra_metrics, "capacity_retention_percent")
         if ret is None:
             return None
+        avg_ce = _lookup_metric(objectives, extra_metrics, "average_coulombic_efficiency_percent")
+        if avg_ce is not None and avg_ce > 105.0:
+            return 0.0
         ee = _lookup_metric(
             objectives,
             extra_metrics,
@@ -437,14 +440,30 @@ def compute_cell_performance_score(
         asym = report.asymmetric_cell
         ce = _safe_finite_float(asym.average_ce_percent)
         nuc = _safe_finite_float(asym.mean_nucleation_overpotential_mv)
-        if asym.total_cycles < 1 or ce is None or nuc is None or ce > 105.0:
+        asym_fm = str(getattr(asym, "failure_mode", "none") or "none").strip().lower()
+        if (
+            asym.total_cycles < 1
+            or getattr(asym, "short_circuit_detected", False)
+            or asym_fm != "none"
+            or ce is None
+            or nuc is None
+            or ce > 105.0
+        ):
             return 0.0
         return _score_zn_cu(ce, nuc)
 
     if report.full_cell is not None:
         fc = report.full_cell
         ret = _safe_finite_float(fc.capacity_retention_percent)
-        if fc.total_cycles < 1 or ret is None:
+        avg_ce = _safe_finite_float(fc.average_coulombic_efficiency_percent)
+        fc_fm = str(getattr(fc, "failure_mode", "none") or "none").strip().lower()
+        if (
+            fc.total_cycles < 1
+            or ret is None
+            or getattr(fc, "overcharge_short_detected", False)
+            or (avg_ce is not None and avg_ce > 105.0)
+            or fc_fm in {"overcharge_short", "anomalous_ce", "dendritic_short", "short_circuit", "sudden_death"}
+        ):
             return 0.0
         ee = resolve_full_cell_ee(fc)
         return _score_full_cell(ret, ee)
