@@ -61,6 +61,7 @@ class FormulationConfig:
     deck_slot: int = 1
     aspiration_rate_ul_s: Optional[float] = None
     dispense_rate_ul_s: Optional[float] = None
+    lang: str = "en"
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ class BOConfig:
     min_dist_norm: float = 0.03
     kernel_factory: Optional[Callable[[int], Any]] = None
     min_pipette_uL: float = 5.0
+    lang: str = "en"
 
 
 @dataclass(frozen=True)
@@ -153,3 +155,4 @@ class CampaignConfig:
     oracle: Optional[SyntheticElectrolyteOracle] = None
     oracle_protocol_max_hours: float = 180.0
     progress_callback: Optional[ProgressCallback] = None
+    lang: str = "en"

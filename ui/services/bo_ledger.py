@@ -23,7 +23,7 @@ import pandas as pd
 
 from analysis.analyzer_cli import run_analysis
 from analysis.visualization.common import hours_to_time_unit
-from localization import get_text
+from localization import SUPPORTED_LANGUAGES, TRANSLATIONS, get_text
 from map_orchestrator import (
     MAPOrchestrator,
     _build_locked_constraints,
@@ -46,7 +46,10 @@ from models import (
     WetLabCampaignSnapshot,
 )
 from optimization.bo_engine import BayesianOptimizationEngine, get_default_objectives
-from optimization.concentration_anchor import CANONICAL_ELECTROLYTE_PROFILES
+from optimization.concentration_anchor import (
+    CANONICAL_ELECTROLYTE_PROFILES,
+    ConcentrationAnchorEngine,
+)
 from optimization.dispenser import RoboticDispenserEngine
 from orchestration.configs import DEFAULT_DOE_SAMPLES
 from orchestration.observation_builder import (
@@ -112,6 +115,30 @@ BO_PROFILE_COLUMN_SPECS: Dict[str, List[Tuple[str, str, str, Tuple[str, ...]]]] 
 }
 _BO_PROFILE_COLUMN_SPECS = BO_PROFILE_COLUMN_SPECS
 
+BO_PROFILE_COLUMN_LOCALE_KEYS: Dict[str, str] = {
+    "active_lifespan_hours": "bo_col_active_lifespan_hours",
+    "mean_overpotential_mv": "bo_col_mean_overpotential_mv",
+    "average_ce_percent": "bo_col_average_ce_percent",
+    "mean_nucleation_overpotential_mv": "bo_col_mean_nucleation_overpotential_mv",
+    "capacity_retention_percent": "bo_col_capacity_retention_percent",
+    "average_energy_efficiency_percent": "bo_col_average_energy_efficiency_percent",
+    "asr_rct_ohm_cm2": "bo_col_asr_rct_ohm_cm2",
+    "asr_rs_ohm_cm2": "bo_col_asr_rs_ohm_cm2",
+    "electrochemical_stability_window_v": "bo_col_electrochemical_stability_window_v",
+    "corrosion_current_jcorr_ma_cm2": "bo_col_corrosion_current_jcorr_ma_cm2",
+}
+
+_BO_LEDGER_STATUS_LOCALE_KEYS: Dict[str, str] = {
+    "pending_cycling": "bo_status_pending_cycling",
+    "viable": "bo_status_viable",
+    "shorted": "bo_status_shorted",
+    "soft_short": "bo_status_soft_short",
+    "passivated": "bo_status_passivated",
+    "right_censored": "bo_status_right_censored",
+    "censored": "bo_status_right_censored",
+    "failed": "bo_status_failed",
+}
+
 _LAB_RESULT_METRIC_ALIASES: Dict[str, Tuple[str, ...]] = {
     "active_lifespan_hours": ("active_lifespan_hours", "active_lifespan_h", "lifespan_h", "lifespan_hours", "lifespan"),
     "mean_overpotential_mv": ("mean_overpotential_mv", "overpotential_mv", "overpotential", "eta_mv"),
@@ -137,6 +164,15 @@ _LENGTHSCALE_SHORT_NAMES: Dict[str, str] = {
     "mean_nucleation_overpotential_mv": "Nuc η",
     "capacity_retention_percent": "Retention",
     "average_energy_efficiency_percent": "EE",
+}
+
+_LENGTHSCALE_SHORT_NAME_KEYS: Dict[str, str] = {
+    "active_lifespan_hours": "bo_ls_short_lifespan",
+    "mean_overpotential_mv": "bo_ls_short_overpot",
+    "average_ce_percent": "bo_ls_short_ce",
+    "mean_nucleation_overpotential_mv": "bo_ls_short_nuc_eta",
+    "capacity_retention_percent": "bo_ls_short_retention",
+    "average_energy_efficiency_percent": "bo_ls_short_ee",
 }
 
 _UI_STATUS_ALIASES: Dict[str, str] = {
@@ -203,21 +239,58 @@ def _format_failure_mode_localized(mode: Optional[str], lang: str = "en") -> str
     return clean
 
 
-def _format_lengthscales(ls_map: Optional[Mapping[str, Sequence[float]]]) -> str:
+def get_bo_profile_column_label(
+    col_key: str,
+    *,
+    lang: str = "en",
+    default_label: Optional[str] = None,
+) -> str:
+    """Resolve localized UI column label for a canonical BO profile metric key."""
+    loc_key = BO_PROFILE_COLUMN_LOCALE_KEYS.get(col_key)
+    if loc_key:
+        translated = get_text(loc_key, lang=lang)
+        if translated != loc_key:
+            return translated
+    if default_label:
+        return default_label
+    return col_key.replace("_", " ").title()
+
+
+def format_bo_status_label(status: Optional[str], *, lang: str = "en") -> str:
+    """Format a canonical BO ledger status code for UI display in `lang`."""
+    raw = str(status or "pending_cycling").strip().lower()
+    loc_key = _BO_LEDGER_STATUS_LOCALE_KEYS.get(raw)
+    if loc_key:
+        translated = get_text(loc_key, lang=lang)
+        if translated != loc_key:
+            return translated
+    return raw.replace("_", " ").title()
+
+
+def _format_lengthscales(
+    ls_map: Optional[Mapping[str, Sequence[float]]],
+    *,
+    lang: str = "en",
+) -> str:
     """Format GP ARD lengthscale dictionary concisely for status logs & KPI cards."""
+    cold_lbl = get_text("bo_cold_start_sobol_short", lang=lang)
     if not ls_map:
-        return "Cold-start (Sobol)"
+        return cold_lbl
     parts: List[str] = []
     for obj_key, vals in ls_map.items():
         if not vals:
             continue
-        lbl = _LENGTHSCALE_SHORT_NAMES.get(obj_key, obj_key.replace("_", " ").title())
+        loc_key = _LENGTHSCALE_SHORT_NAME_KEYS.get(obj_key)
+        if loc_key:
+            lbl = get_text(loc_key, lang=lang)
+        else:
+            lbl = _LENGTHSCALE_SHORT_NAMES.get(obj_key, obj_key.replace("_", " ").title())
         vec_str = ", ".join(
             f"{float(v):.2f}" for v in vals if v is not None and math.isfinite(float(v))
         )
         if vec_str:
             parts.append(f"{lbl} [{vec_str}]")
-    return " | ".join(parts) if parts else "Cold-start (Sobol)"
+    return " | ".join(parts) if parts else cold_lbl
 
 
 def _hours_to_display_time_unit(hours: float, time_unit: Optional[str]) -> float:
@@ -228,6 +301,33 @@ def _hours_to_display_time_unit(hours: float, time_unit: Optional[str]) -> float
 def _resolve_symm_active_metric(symm: Any, field_name: str, fallback_attr: str) -> Any:
     """Resolve symmetric active-cycling metric via canonical `orchestration.scoring` helper."""
     return resolve_active_symmetric_metric(symm, field_name, fallback_attr)
+
+
+def refresh_plan_prose_for_lang(
+    plan: Optional[DoEPlan],
+    anchor: Optional[ConcentrationAnchor],
+    lang: str,
+) -> None:
+    """Refresh anchor rationale prose in place on language switch without mutating formulations."""
+    if plan is None or anchor is None:
+        return
+    try:
+        refreshed = ConcentrationAnchorEngine().calculate_anchor(
+            additive_name=anchor.additive_name,
+            published_conc_mM=float(anchor.published_concentration),
+            parent_electrolyte=anchor.parent_electrolyte,
+            target_electrolyte=anchor.target_electrolyte,
+            smiles=anchor.smiles,
+            is_baseline_unspecified=anchor.is_baseline_unspecified,
+            reported_in_file=anchor.reported_in_file,
+            published_unit=anchor.published_unit,
+            unit_conversion_warning=anchor.unit_conversion_warning,
+            lang=lang,
+        )
+        anchor.electrolyte_adjustment_rationale = refreshed.electrolyte_adjustment_rationale
+        plan.electrolyte_adjustment_rationale = refreshed.electrolyte_adjustment_rationale
+    except (ValueError, TypeError) as exc:
+        logger.debug("Skipped in-place anchor rationale relocalization: %s", exc)
 
 
 def build_tab3_plan_signature(
@@ -285,6 +385,7 @@ class DemoCampaignRunConfig:
     enforce_stock_balance: bool
     enforce_min_pipette: bool
     progress_callback: Optional[Callable[[int, int, Dict[str, Any]], None]] = None
+    lang: str = "en"
 
 
 def run_demo_campaign_in_tempdir(config: DemoCampaignRunConfig) -> CampaignResult:
@@ -317,6 +418,7 @@ def run_demo_campaign_in_tempdir(config: DemoCampaignRunConfig) -> CampaignResul
                 enforce_stock_balance=bool(config.enforce_stock_balance),
                 enforce_min_pipette=bool(config.enforce_min_pipette),
                 progress_callback=config.progress_callback,
+                lang=config.lang,
             )
         else:
             result = orchestrator.run_full_campaign(
@@ -336,6 +438,7 @@ def run_demo_campaign_in_tempdir(config: DemoCampaignRunConfig) -> CampaignResul
                 enforce_stock_balance=bool(config.enforce_stock_balance),
                 enforce_min_pipette=bool(config.enforce_min_pipette),
                 progress_callback=config.progress_callback,
+                lang=config.lang,
             )
     result.output_dir = "in-memory (session)"
     return result
@@ -435,10 +538,10 @@ def _ledger_to_editor_dataframe(
     obs_list: Sequence[OptimizationObservation],
     profile: str,
 ) -> pd.DataFrame:
-    """Build a typed DataFrame for Tab 3's editable Wet-Lab Campaign Ledger."""
+    """Build a typed DataFrame using canonical column keys for Tab 3's Wet-Lab Campaign Ledger."""
     specs = BO_PROFILE_COLUMN_SPECS.get(profile, BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
-    col1_key, col1_lbl, _, col1_fb = specs[0]
-    col2_key, col2_lbl, _, col2_fb = specs[1]
+    col1_key, _, _, col1_fb = specs[0]
+    col2_key, _, _, col2_fb = specs[1]
 
     if not obs_list:
         return pd.DataFrame({
@@ -447,8 +550,8 @@ def _ledger_to_editor_dataframe(
             "iteration_round": pd.Series(dtype="int64"),
             "additive_conc_mM": pd.Series(dtype="float64"),
             "salt_conc_M": pd.Series(dtype="float64"),
-            col1_lbl: pd.Series(dtype="float64"),
-            col2_lbl: pd.Series(dtype="float64"),
+            col1_key: pd.Series(dtype="float64"),
+            col2_key: pd.Series(dtype="float64"),
             "status": pd.Series(dtype="string"),
         })
 
@@ -460,16 +563,23 @@ def _ledger_to_editor_dataframe(
             "iteration_round": int(obs.iteration_round),
             "additive_conc_mM": float(obs.additive_conc_mM),
             "salt_conc_M": float(obs.salt_conc_M),
-            col1_lbl: _extract_profile_metric_value(obs, col1_key, col1_fb),
-            col2_lbl: _extract_profile_metric_value(obs, col2_key, col2_fb),
+            col1_key: _extract_profile_metric_value(obs, col1_key, col1_fb),
+            col2_key: _extract_profile_metric_value(obs, col2_key, col2_fb),
             "status": _obs_to_ui_status(obs),
         })
     return pd.DataFrame(rows)
 
 
 def _normalize_ui_status(ui_status: Any) -> str:
-    raw = str(ui_status or "pending_cycling").strip().lower().replace(" ", "_").replace("-", "_")
-    return _UI_STATUS_ALIASES.get(raw, "pending_cycling")
+    raw_stripped = str(ui_status or "pending_cycling").strip().lower()
+    raw_norm = raw_stripped.replace(" ", "_").replace("-", "_")
+    if raw_norm in _UI_STATUS_ALIASES:
+        return _UI_STATUS_ALIASES[raw_norm]
+    for canon, loc_key in _BO_LEDGER_STATUS_LOCALE_KEYS.items():
+        for lang in SUPPORTED_LANGUAGES:
+            if TRANSLATIONS.get(lang, {}).get(loc_key, "").strip().lower() == raw_stripped:
+                return _UI_STATUS_ALIASES.get(canon, "pending_cycling")
+    return "pending_cycling"
 
 
 def _resolve_status_and_masking(
@@ -578,6 +688,40 @@ def _build_observation_from_row_fields(
     return obs, was_masked
 
 
+def _localized_column_aliases(loc_key: Optional[str]) -> Tuple[str, ...]:
+    if not loc_key:
+        return ()
+    return tuple(
+        v
+        for lang in SUPPORTED_LANGUAGES
+        if (v := TRANSLATIONS.get(lang, {}).get(loc_key, "").strip())
+    )
+
+
+def _resolve_editor_metric_value(
+    row: Any,
+    df_cols: set[str],
+    col_key: str,
+    col_lbl: str,
+    fallback_keys: Tuple[str, ...],
+) -> Any:
+    """Resolve an objective metric cell from canonical key with legacy/localized alias fallback."""
+    canon_val = row.get(col_key) if col_key in df_cols else None
+    if _safe_float_or_none(canon_val) is not None:
+        return canon_val
+    aliases = (
+        col_lbl,
+        *_localized_column_aliases(BO_PROFILE_COLUMN_LOCALE_KEYS.get(col_key)),
+        *fallback_keys,
+    )
+    for alias in aliases:
+        if alias in df_cols:
+            alias_val = row.get(alias)
+            if _safe_float_or_none(alias_val) is not None:
+                return alias_val
+    return canon_val
+
+
 def _editor_dataframe_to_ledger(
     df: pd.DataFrame,
     existing_obs: Sequence[OptimizationObservation],
@@ -585,7 +729,9 @@ def _editor_dataframe_to_ledger(
 ) -> Tuple[List[OptimizationObservation], int]:
     """Convert edited Tab 3 `st.data_editor` DataFrame back into slim `OptimizationObservation`s."""
     specs = BO_PROFILE_COLUMN_SPECS.get(profile, BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
-    col1_lbl, col2_lbl = specs[0][1], specs[1][1]
+    col1_key, col1_lbl, _, col1_fb = specs[0]
+    col2_key, col2_lbl, _, col2_fb = specs[1]
+    df_cols = {str(c) for c in df.columns}
 
     by_sid = {o.sample_id.strip().lower(): o for o in existing_obs if o.sample_id}
     by_vid = {o.vial_id.strip().lower(): o for o in existing_obs if o.vial_id}
@@ -614,8 +760,8 @@ def _editor_dataframe_to_ledger(
             iteration_round=rnd,
             additive_conc_mM=add_val,
             salt_conc_M=salt_val,
-            obj1_val=row.get(col1_lbl),
-            obj2_val=row.get(col2_lbl),
+            obj1_val=_resolve_editor_metric_value(row, df_cols, col1_key, col1_lbl, col1_fb),
+            obj2_val=_resolve_editor_metric_value(row, df_cols, col2_key, col2_lbl, col2_fb),
             ui_status=str(row.get("status") or "pending_cycling").strip(),
             profile=profile,
             base_obs=base,
@@ -628,7 +774,8 @@ def _editor_dataframe_to_ledger(
 
 
 def _resolve_lab_results_columns(df_in: pd.DataFrame, profile: str) -> Dict[str, Optional[str]]:
-    """Map normalized header aliases from a CSV/XLSX lab-results table to canonical field names."""
+    """Map normalized header aliases (canonical + EN/FR/ZH) from CSV/XLSX lab tables."""
+    exact_cols: Dict[str, str] = {str(c).strip().lower(): str(c) for c in df_in.columns}
     norm_cols: Dict[str, str] = {
         re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_"): str(c)
         for c in df_in.columns
@@ -636,34 +783,62 @@ def _resolve_lab_results_columns(df_in: pd.DataFrame, profile: str) -> Dict[str,
 
     def _find(candidates: Sequence[str]) -> Optional[str]:
         for cand in candidates:
-            key = re.sub(r"[^a-z0-9]+", "_", cand.strip().lower()).strip("_")
-            if key in norm_cols:
+            low = cand.strip().lower()
+            if low in exact_cols:
+                return exact_cols[low]
+            key = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
+            if key and key in norm_cols:
                 return norm_cols[key]
         return None
 
     specs = BO_PROFILE_COLUMN_SPECS.get(profile, BO_PROFILE_COLUMN_SPECS["Zn||Zn"])
     return {
-        "sid": _find(("sample_id", "sample", "id")),
-        "vid": _find(("vial_id", "vial", "well", "coordinate")),
-        "rnd": _find(("iteration_round", "round", "batch")),
-        "add": _find(("additive_conc_mm", "additive_mm", "additive_conc", "conc_mm", "additive")),
-        "salt": _find(("salt_conc_m", "salt_m", "salt_conc", "salt")),
-        "status": _find(("status", "outcome", "cell_status", "result")),
-        "obj1": _find((specs[0][0], specs[0][1], *_LAB_RESULT_METRIC_ALIASES.get(specs[0][0], ()))),
-        "obj2": _find((specs[1][0], specs[1][1], *_LAB_RESULT_METRIC_ALIASES.get(specs[1][0], ()))),
+        "sid": _find(("sample_id", "sample", "id", *_localized_column_aliases("bo_col_sample_id"))),
+        "vid": _find((
+            "vial_id", "vial", "well", "coordinate",
+            *_localized_column_aliases("bo_col_vial"),
+            *_localized_column_aliases("bo_col_vial_id"),
+        )),
+        "rnd": _find(("iteration_round", "round", "batch", *_localized_column_aliases("bo_col_round"))),
+        "add": _find((
+            "additive_conc_mm", "additive_mm", "additive_conc", "conc_mm", "additive",
+            *_localized_column_aliases("bo_col_additive_mm"),
+        )),
+        "salt": _find((
+            "salt_conc_m", "salt_m", "salt_conc", "salt",
+            *_localized_column_aliases("bo_col_salt_m"),
+        )),
+        "status": _find(("status", "outcome", "cell_status", "result", *_localized_column_aliases("bo_col_status"))),
+        "obj1": _find((
+            specs[0][0],
+            specs[0][1],
+            *_localized_column_aliases(BO_PROFILE_COLUMN_LOCALE_KEYS.get(specs[0][0])),
+            *_LAB_RESULT_METRIC_ALIASES.get(specs[0][0], ()),
+        )),
+        "obj2": _find((
+            specs[1][0],
+            specs[1][1],
+            *_localized_column_aliases(BO_PROFILE_COLUMN_LOCALE_KEYS.get(specs[1][0])),
+            *_LAB_RESULT_METRIC_ALIASES.get(specs[1][0], ()),
+        )),
     }
 
 
-def _read_lab_results_dataframe(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+def _read_lab_results_dataframe(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    lang: str = "en",
+) -> pd.DataFrame:
     ext = Path(filename).suffix.lower()
     if ext == ".csv":
         df_in = pd.read_csv(io.BytesIO(raw_bytes))
     elif ext in {".xlsx", ".xls"}:
         df_in = pd.read_excel(io.BytesIO(raw_bytes))
     else:
-        raise ValueError(f"Unsupported lab-results format '{ext}'. Please upload .csv or .xlsx.")
+        raise ValueError(get_text("bo_import_err_unsupported_ext", lang=lang, ext=ext))
     if df_in.empty:
-        raise ValueError("Uploaded lab-results table contains zero rows.")
+        raise ValueError(get_text("bo_import_err_empty_table", lang=lang))
     return df_in
 
 
@@ -723,9 +898,11 @@ def _import_lab_results_to_ledger(
     filename: str,
     existing_obs: Sequence[OptimizationObservation],
     profile: str,
+    *,
+    lang: str = "en",
 ) -> Tuple[List[OptimizationObservation], int, int]:
     """Parse a CSV/XLSX lab-results table and merge measurements into the BO Campaign Ledger."""
-    df_in = _read_lab_results_dataframe(raw_bytes, filename)
+    df_in = _read_lab_results_dataframe(raw_bytes, filename, lang=lang)
     file_sha = hashlib.sha256(raw_bytes).hexdigest()
     cols = _resolve_lab_results_columns(df_in, profile)
 
@@ -1069,6 +1246,7 @@ def _restore_wetlab_snapshot_to_session(
             total_volume_uL=float(session_state.get("total_vol_ul", 2000.0)),
             session_state=session_state,
             update_custom=True,
+            lang=str(session_state.get("app_language", "en") or "en"),
         )
         round_plans, round_schedules = [merged_plan], [merged_sched]
 
@@ -1136,15 +1314,20 @@ def _parse_cycler_bytes_in_temp(
         Path(tmp_path).unlink(missing_ok=True)
 
 
-def _count_report_data_points(report: ElectrochemicalAnalysisReport) -> Tuple[int, str, str]:
+def _count_report_data_points(
+    report: ElectrochemicalAnalysisReport,
+    *,
+    lang: str = "en",
+) -> Tuple[int, str, str]:
     """Compute `(pts_count, duration_label, duration_value_str)` safely across supported techniques."""
+    dur_lbl = get_text("bo_duration_label", lang=lang)
     d = report.processed_data
     if d is None:
-        return 0, "Duration", "N/A"
+        return 0, dur_lbl, "N/A"
     pts_count = len(d.voltage_v or [])
     fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
     max_dur = max(fin_t) if fin_t else 0.0
-    return pts_count, "Duration", f"{max_dur:.1f} {d.time_unit or 'h'}"
+    return pts_count, dur_lbl, f"{max_dur:.1f} {d.time_unit or 'h'}"
 
 
 def _normalize_sample_token(tok: str) -> str:
@@ -1256,50 +1439,64 @@ def _format_tell_preview_summary(
 
     if report.symmetric_cell is not None:
         p = _fmt_metric(objs.get("active_lifespan_hours"), ".1f", " h")
-        s = "N/A (masked)" if fields.overpotential_masked else _fmt_metric(objs.get("mean_overpotential_mv"), ".1f", " mV")
+        s = (
+            get_text("fig_bo_na_masked", lang=lang)
+            if fields.overpotential_masked
+            else _fmt_metric(objs.get("mean_overpotential_mv"), ".1f", " mV")
+        )
         return p, s, [
-            ("Active Lifespan", p),
-            ("Mean Overpotential (η)", s),
-            ("Failure Mode", _format_failure_mode_localized(fields.failure_mode, lang=lang)),
-            ("Viability", "Viable" if fields.is_viable else "Non-Viable"),
+            (get_text("bo_tell_lbl_active_lifespan", lang=lang), p),
+            (get_text("bo_tell_lbl_mean_overpot", lang=lang), s),
+            (
+                get_text("bo_tell_lbl_failure_mode", lang=lang),
+                _format_failure_mode_localized(fields.failure_mode, lang=lang),
+            ),
+            (
+                get_text("bo_tell_lbl_viability", lang=lang),
+                get_text("bo_tell_viable" if fields.is_viable else "bo_tell_non_viable", lang=lang),
+            ),
         ]
     if report.asymmetric_cell is not None:
         p = _fmt_metric(objs.get("average_ce_percent"), ".2f", " %")
         s = _fmt_metric(objs.get("mean_nucleation_overpotential_mv"), ".1f", " mV")
         return p, s, [
-            ("Average CE", p),
+            (get_text("bo_tell_lbl_avg_ce", lang=lang), p),
             ("−log₁₀(1 − CE/100)", _fmt_metric(extra.get("neg_log10_ce_loss"), ".3f")),
-            ("Nucleation η", s),
-            ("Cycles", str(report.asymmetric_cell.total_cycles)),
+            (get_text("bo_tell_lbl_nuc_eta", lang=lang), s),
+            (get_text("bo_tell_lbl_cycles", lang=lang), str(report.asymmetric_cell.total_cycles)),
         ]
     if report.full_cell is not None:
         p = _fmt_metric(objs.get("capacity_retention_percent"), ".1f", " %")
         ee = objs.get("average_energy_efficiency_percent")
-        return p, _fmt_metric(ee, ".1f", " % EE"), [
-            ("Capacity Retention", p),
-            ("Energy Efficiency", _fmt_metric(ee, ".1f", " %")),
-            ("Average CE", _fmt_metric(extra.get("average_coulombic_efficiency_percent"), ".2f", " %")),
-            ("Cycles", str(report.full_cell.total_cycles)),
+        ee_suffix = get_text("bo_tell_ee_suffix", lang=lang)
+        return p, _fmt_metric(ee, ".1f", ee_suffix), [
+            (get_text("bo_tell_lbl_cap_retention", lang=lang), p),
+            (get_text("bo_tell_lbl_energy_eff", lang=lang), _fmt_metric(ee, ".1f", " %")),
+            (get_text("bo_tell_lbl_avg_ce", lang=lang), _fmt_metric(extra.get("average_coulombic_efficiency_percent"), ".2f", " %")),
+            (get_text("bo_tell_lbl_cycles", lang=lang), str(report.full_cell.total_cycles)),
         ]
     if report.lsv is not None:
         p = _fmt_metric(objs.get("electrochemical_stability_window_v"), ".3f", " V")
         s = _fmt_metric(objs.get("corrosion_current_jcorr_ma_cm2"), ".4f", " mA/cm²")
         return p, s, [
-            ("ESW", p),
-            ("j_corr", s),
-            ("HER Onset", _fmt_metric(extra.get("her_onset_potential_v"), ".3f", " V")),
-            ("E_corr", _fmt_metric(extra.get("corrosion_potential_ecorr_v"), ".3f", " V")),
+            (get_text("bo_tell_lbl_esw", lang=lang), p),
+            (get_text("bo_tell_lbl_jcorr", lang=lang), s),
+            (get_text("bo_tell_lbl_her_onset", lang=lang), _fmt_metric(extra.get("her_onset_potential_v"), ".3f", " V")),
+            (get_text("bo_tell_lbl_ecorr", lang=lang), _fmt_metric(extra.get("corrosion_potential_ecorr_v"), ".3f", " V")),
         ]
     if report.cv is not None:
         p = _fmt_metric(objs.get("peak_separation_delta_ep_mv"), ".1f", " mV")
         s = _fmt_metric(extra.get("current_ratio_ipa_ipc"), ".2f")
         return p, s, [
-            ("Peak Sep (ΔE_p)", p),
+            (get_text("bo_tell_lbl_peak_sep", lang=lang), p),
             ("I_pa / |I_pc|", s),
-            ("Nucleation η", _fmt_metric(objs.get("nucleation_overpotential_mv"), ".1f", " mV")),
-            ("Plating Onset", _fmt_metric(extra.get("plating_onset_potential_v"), ".3f", " V")),
+            (get_text("bo_tell_lbl_nuc_eta", lang=lang), _fmt_metric(objs.get("nucleation_overpotential_mv"), ".1f", " mV")),
+            (get_text("bo_tell_lbl_plating_onset", lang=lang), _fmt_metric(extra.get("plating_onset_potential_v"), ".3f", " V")),
         ]
-    return "N/A", "N/A", [("Technique", fields.technique), ("Data Points", f"{pts_count:,}")]
+    return "N/A", "N/A", [
+        (get_text("bo_tell_lbl_technique", lang=lang), fields.technique),
+        (get_text("bo_tell_lbl_data_points", lang=lang), f"{pts_count:,}"),
+    ]
 
 
 def _extract_tell_preview_from_report(
@@ -1313,17 +1510,19 @@ def _extract_tell_preview_from_report(
         report,
         min_viable_cycles=1,
         censor_threshold_hours=censor_threshold_hours,
+        lang=lang,
     )
     qa_warnings: List[str] = []
-    pts_count, _, _ = _count_report_data_points(report)
+    pts_count, _, _ = _count_report_data_points(report, lang=lang)
     if pts_count == 0:
-        qa_warnings.append("Empty data trace (0 points)")
+        qa_warnings.append(get_text("qa_warn_empty_trace", lang=lang))
     qa_warnings.extend(fields.qa_warnings)
 
     primary_summary, secondary_summary, preview_items = _format_tell_preview_summary(
         report, fields, pts_count, lang=lang
     )
     return {
+        "lang": lang,
         "technique": fields.technique,
         "suggested_profile": fields.suggested_profile,
         "objectives": dict(fields.objectives),
@@ -1473,27 +1672,44 @@ def build_ot2_dispensing_rows(
     plan: DoEPlan,
     schedule: DispensingSchedule,
     vial_meta: Mapping[str, Tuple[str, int]],
+    *,
+    lang: str = "en",
 ) -> List[Dict[str, Any]]:
     """Format OT-2 robotic dispensing vial records for Tab 3's protocol dataframe."""
     vial_records: List[Dict[str, Any]] = []
     sched_round = int(getattr(schedule, "iteration_round", 0))
+    c_sid = get_text("bo_col_sample_id", lang=lang)
+    c_vial = get_text("bo_col_vial", lang=lang)
+    c_round = get_text("bo_col_round", lang=lang)
+    c_rc = get_text("bo_col_row_col", lang=lang)
+    c_add = get_text("bo_col_additive_mm", lang=lang)
+    c_salt = get_text("bo_col_salt_m", lang=lang)
+    c_add_st = get_text("bo_col_add_stock_ul", lang=lang)
+    c_salt_st = get_text("bo_col_salt_stock_ul", lang=lang)
+    c_water = get_text("bo_col_water_diluent_ul", lang=lang)
+    c_rates = get_text("bo_col_asp_disp_rate", lang=lang)
+    c_feas = get_text("bo_col_feasible", lang=lang)
+    c_warns = get_text("bo_col_warnings", lang=lang)
+    feas_yes = get_text("bo_feasible_yes", lang=lang)
+    feas_no = get_text("bo_feasible_no", lang=lang)
+
     for idx, v in enumerate(schedule.vials):
         fp = plan.formulations[idx] if idx < len(plan.formulations) else None
         default_sid = v.sample_id or (fp.sample_id if fp is not None else v.vial_id)
         s_id, r_num = vial_meta.get(v.vial_id, (default_sid, sched_round))
         vial_records.append({
-            "Sample ID": s_id,
-            "Vial": v.vial_id,
-            "Round": f"R{r_num}",
-            "Row/Col": f"{v.row}{v.col}",
-            "Additive (mM)": round(float(v.additive_conc_mM), 3),
-            "Salt (M)": round(float(v.salt_conc_M), 3),
-            "Additive Stock (µL)": round(float(v.additive_stock_uL), 2),
-            "Salt Stock (µL)": round(float(v.salt_stock_uL), 2),
-            "Water Diluent (µL)": round(float(v.water_uL), 2),
-            "Asp / Disp (µL/s)": f"{v.aspiration_rate_ul_s:.0f} / {v.dispense_rate_ul_s:.0f}",
-            "Feasible": "✅ Yes" if getattr(v, "is_feasible", True) else "❌ Infeasible",
-            "Warnings": len(v.warnings),
+            c_sid: s_id,
+            c_vial: v.vial_id,
+            c_round: f"R{r_num}",
+            c_rc: f"{v.row}{v.col}",
+            c_add: round(float(v.additive_conc_mM), 3),
+            c_salt: round(float(v.salt_conc_M), 3),
+            c_add_st: round(float(v.additive_stock_uL), 2),
+            c_salt_st: round(float(v.salt_stock_uL), 2),
+            c_water: round(float(v.water_uL), 2),
+            c_rates: f"{v.aspiration_rate_ul_s:.0f} / {v.dispense_rate_ul_s:.0f}",
+            c_feas: feas_yes if getattr(v, "is_feasible", True) else feas_no,
+            c_warns: len(v.warnings),
         })
     return vial_records
 
@@ -1502,29 +1718,42 @@ def build_bo_candidates_table_rows(
     diag: BODiagnostics,
     schedule: DispensingSchedule,
     col_specs: Sequence[Tuple[str, str, str, Tuple[str, ...]]],
+    *,
+    lang: str = "en",
 ) -> List[Dict[str, Any]]:
     """Format proposed BO round candidates with predicted `μ ± σ` & `P(viable)` for Tab 3."""
     vial_by_sid = {v.sample_id: v.vial_id for v in schedule.vials if v.sample_id}
+    c_sid = get_text("bo_col_sample_id", lang=lang)
+    c_vial = get_text("bo_col_vial", lang=lang)
+    c_add = get_text("bo_col_additive_mm", lang=lang)
+    c_salt = get_text("bo_col_salt_m", lang=lang)
+    c_pviab = get_text("bo_col_p_viable", lang=lang)
+    c_acq = get_text("bo_col_acquisition", lang=lang)
+    c_rat = get_text("bo_col_rationale", lang=lang)
+    cold_lbl = get_text("bo_cold_start_sobol_short", lang=lang)
+
     rows: List[Dict[str, Any]] = []
     for cand in diag.candidates:
         row_d: Dict[str, Any] = {
-            "Sample ID": cand.sample_id,
-            "Vial": vial_by_sid.get(cand.sample_id, "—"),
-            "Additive (mM)": round(float(cand.additive_conc_mM), 3),
-            "Salt (M)": round(float(cand.salt_conc_M), 3),
+            c_sid: cand.sample_id,
+            c_vial: vial_by_sid.get(cand.sample_id, "—"),
+            c_add: round(float(cand.additive_conc_mM), 3),
+            c_salt: round(float(cand.salt_conc_M), 3),
         }
         for ok_key, ok_lbl, _, _ in col_specs:
+            disp_lbl = get_bo_profile_column_label(ok_key, lang=lang, default_label=ok_lbl)
+            pred_col = get_text("bo_col_pred_metric", lang=lang, label=disp_lbl)
             pm = cand.predicted_means.get(ok_key)
             ps = cand.predicted_stds.get(ok_key)
             if pm is not None and ps is not None:
-                row_d[f"Pred {ok_lbl}"] = f"{float(pm):.2f} ± {float(ps):.2f}"
+                row_d[pred_col] = f"{float(pm):.2f} ± {float(ps):.2f}"
             elif pm is not None:
-                row_d[f"Pred {ok_lbl}"] = f"{float(pm):.2f}"
+                row_d[pred_col] = f"{float(pm):.2f}"
             else:
-                row_d[f"Pred {ok_lbl}"] = "Cold-start (Sobol)"
-        row_d["P(viable)"] = f"{float(cand.viability_probability):.1%}"
-        row_d["Acquisition"] = round(float(cand.acquisition_value), 4)
-        row_d["Rationale"] = cand.rationale or cand.acquisition_name
+                row_d[pred_col] = cold_lbl
+        row_d[c_pviab] = f"{float(cand.viability_probability):.1%}"
+        row_d[c_acq] = round(float(cand.acquisition_value), 4)
+        row_d[c_rat] = cand.rationale or cand.acquisition_name
         rows.append(row_d)
     return rows
 
@@ -1534,19 +1763,29 @@ def build_tell_vial_choices(
     active_plan: Optional[DoEPlan],
     active_sched: Optional[DispensingSchedule],
     matched: Optional[Mapping[str, Any]],
+    *,
+    lang: str = "en",
 ) -> Tuple[List[Tuple[str, Optional[Dict[str, Any]]]], str]:
     """Build ordered dropdown choices and default selection for Tab 4's Tell vial matcher."""
     vial_choices: List[Tuple[str, Optional[Dict[str, Any]]]] = []
     seen_keys: set[str] = set()
+    pending_lbl = get_text("bo_tell_status_pending", lang=lang)
+    no_vial_lbl = get_text("bo_tell_no_vial", lang=lang)
+    planned_lbl = get_text("bo_tell_status_planned", lang=lang)
 
     for obs in ledger:
         ck = f"{obs.sample_id}|{obs.vial_id or ''}"
         if ck in seen_keys:
             continue
         seen_keys.add(ck)
-        st_tag = "Pending" if obs.status == "pending_cycling" else obs.status
+        if obs.status == "pending_cycling":
+            st_tag = pending_lbl
+        elif lang == "en":
+            st_tag = obs.status
+        else:
+            st_tag = format_bo_status_label(obs.status, lang=lang)
         lbl = (
-            f"{obs.sample_id} ({obs.vial_id or 'No Vial'} • R{obs.iteration_round} • "
+            f"{obs.sample_id} ({obs.vial_id or no_vial_lbl} • R{obs.iteration_round} • "
             f"{obs.additive_conc_mM:.2f} mM / {obs.salt_conc_M:.2f} M • {st_tag})"
         )
         vial_choices.append((
@@ -1570,7 +1809,7 @@ def build_tell_vial_choices(
             if ck in seen_keys:
                 continue
             seen_keys.add(ck)
-            lbl = f"{sid} ({v.vial_id} • R{r_num} • {v.additive_conc_mM:.2f} mM / {v.salt_conc_M:.2f} M • Planned)"
+            lbl = f"{sid} ({v.vial_id} • R{r_num} • {v.additive_conc_mM:.2f} mM / {v.salt_conc_M:.2f} M • {planned_lbl})"
             vial_choices.append((
                 lbl,
                 {
@@ -1582,7 +1821,7 @@ def build_tell_vial_choices(
                 },
             ))
 
-    adhoc_label = "➕ Ad-hoc / Manual Sample"
+    adhoc_label = get_text("bo_tell_adhoc_manual", lang=lang)
     vial_choices.append((adhoc_label, None))
 
     default_choice_label = adhoc_label
@@ -1604,15 +1843,20 @@ def build_batch_tell_rows(
     *,
     lang: str = "en",
 ) -> List[Dict[str, Any]]:
-    """Build multi-file batch QA review rows for Tab 4's batch Tell `st.data_editor`."""
+    """Build multi-file batch QA review rows (canonical column keys, localized values) for Tab 4."""
     def_add_b = float(active_plan.anchor.shifted_anchor_conc) if (active_plan and active_plan.anchor) else 10.0
     def_salt_b = float(active_plan.target_salt_default_molarity) if active_plan else 2.0
+    ok_lbl = get_text("bo_qa_ok", lang=lang)
 
     rows: List[Dict[str, Any]] = []
     for item in valid_batch:
         b_fname = str(item["filename"])
         b_rep: ElectrochemicalAnalysisReport = item["report"]
-        b_prev = item.get("preview") or _extract_tell_preview_from_report(b_rep, lang=lang)
+        cached_prev = item.get("preview")
+        if isinstance(cached_prev, Mapping) and cached_prev.get("lang") == lang:
+            b_prev = cached_prev
+        else:
+            b_prev = _extract_tell_preview_from_report(b_rep, lang=lang)
         b_match = _match_filename_to_vial(b_fname, ledger, active_plan, active_sched)
         rows.append({
             "Commit": True,
@@ -1626,7 +1870,7 @@ def build_batch_tell_rows(
             "Primary": b_prev["primary_summary"],
             "Secondary": b_prev["secondary_summary"],
             "Right-Censored": bool(b_prev["default_right_censored"]),
-            "QA Flags": "; ".join(b_prev["qa_warnings"]) if b_prev["qa_warnings"] else "OK",
+            "QA Flags": "; ".join(b_prev["qa_warnings"]) if b_prev["qa_warnings"] else ok_lbl,
         })
     return rows
 
@@ -1639,8 +1883,11 @@ def _build_adhoc_wetlab_plan(
     ledger: Sequence[OptimizationObservation],
     target_salt: str,
     session_state: Mapping[str, Any],
+    *,
+    lang: str = "en",
 ) -> DoEPlan:
-    add_name = str(session_state.get("custom_additive_name") or "Custom Additive").strip() or "Custom Additive"
+    fallback_add = get_text("bo_adhoc_custom_additive", lang=lang)
+    add_name = str(session_state.get("custom_additive_name") or fallback_add).strip() or fallback_add
     add_smiles = str(session_state.get("custom_smiles") or "").strip() or None
     add_concs = [float(o.additive_conc_mM) for o in ledger] or [10.0]
     salt_concs = [float(o.salt_conc_M) for o in ledger] or [2.0]
@@ -1669,7 +1916,7 @@ def _build_adhoc_wetlab_plan(
         solubility_limit_mM=None,
         solubility_ceiling_mM=None,
         is_capped_by_solubility=False,
-        electrolyte_adjustment_rationale="Wet-lab experimental formulations recorded via Phase 3 BO Tell ledger.",
+        electrolyte_adjustment_rationale=get_text("bo_adhoc_rationale", lang=lang),
     )
     fb_forms = [
         FormulationPoint(
@@ -1720,12 +1967,15 @@ def _build_adhoc_wetlab_schedule(
     target_salt: str,
     rack_fmt: str,
     total_vol_ul: float,
+    *,
+    lang: str = "en",
 ) -> DispensingSchedule:
     try:
         return RoboticDispenserEngine().generate_schedule(
             plan=merged_plan,
             rack_format=rack_fmt,
             total_volume_uL=total_vol_ul,
+            lang=lang,
         )
     except ValueError as exc:
         logger.warning(
@@ -1735,6 +1985,7 @@ def _build_adhoc_wetlab_schedule(
             len(merged_plan.formulations),
             exc,
         )
+        vial_warn = get_text("bo_adhoc_vial_warn", lang=lang, error=str(exc))
         fb_vials = [
             RoboticVial(
                 vial_id=o.vial_id or f"A{idx + 1}",
@@ -1749,7 +2000,7 @@ def _build_adhoc_wetlab_schedule(
                 salt_stock_uL=0.0,
                 water_uL=total_vol_ul,
                 is_feasible=False,
-                warnings=[f"Placeholder schedule: automatic dispensing calculation failed ({exc})."],
+                warnings=[vial_warn],
             )
             for idx, o in enumerate(ledger)
         ]
@@ -1763,12 +2014,9 @@ def _build_adhoc_wetlab_schedule(
             total_volume_per_vial_uL=total_vol_ul,
             additive_stock_conc_mM=max(100.0, merged_plan.anchor.max_conc * 5.0),
             salt_stock_conc_M=max(4.0, max_salt_rng * 1.5),
-            salt_stock_name=f"{target_salt} Stock",
+            salt_stock_name=get_text("bo_adhoc_salt_stock_name", lang=lang, salt=target_salt),
             vials=fb_vials,
-            warnings=[
-                f"Automatic dispensing schedule generation failed ({exc}); "
-                "placeholder schedule shown without calculated stock volumes."
-            ],
+            warnings=[get_text("bo_adhoc_sched_warn", lang=lang, error=str(exc))],
         )
 
 
@@ -1887,8 +2135,13 @@ def _select_best_custom_cell(cell_results: Sequence[FormulatedCellResult]) -> Op
     return cell_results[0] if cell_results else None
 
 
-def _build_custom_bo_campaign_result(session_state: Mapping[str, Any]) -> Optional[CampaignResult]:
+def _build_custom_bo_campaign_result(
+    session_state: Mapping[str, Any],
+    *,
+    lang: Optional[str] = None,
+) -> Optional[CampaignResult]:
     """Build a complete in-memory `CampaignResult` BO dossier from Custom Mode session state."""
+    eff_lang = str(lang or session_state.get("app_language", "en") or "en")
     ledger = _coerce_ledger_observations(session_state.get("bo_campaign_ledger", []))
     recorded = [o for o in ledger if o.status != "pending_cycling"]
     if not recorded:
@@ -1904,7 +2157,11 @@ def _build_custom_bo_campaign_result(session_state: Mapping[str, Any]) -> Option
     round_plans: List[DoEPlan] = list(session_state.get("bo_round_plans") or [])
     if not round_plans:
         p_single = session_state.get("custom_formulation_plan") or session_state.get("extracted_formulation_plan")
-        round_plans = [p_single] if p_single is not None else [_build_adhoc_wetlab_plan(ledger, target_salt, session_state)]
+        round_plans = (
+            [p_single]
+            if p_single is not None
+            else [_build_adhoc_wetlab_plan(ledger, target_salt, session_state, lang=eff_lang)]
+        )
 
     merged_plan = _merge_round_plans(round_plans)
     assert merged_plan is not None
@@ -1915,7 +2172,7 @@ def _build_custom_bo_campaign_result(session_state: Mapping[str, Any]) -> Option
         round_schedules = (
             [s_single]
             if s_single is not None
-            else [_build_adhoc_wetlab_schedule(merged_plan, ledger, target_salt, rack_fmt, total_vol_ul)]
+            else [_build_adhoc_wetlab_schedule(merged_plan, ledger, target_salt, rack_fmt, total_vol_ul, lang=eff_lang)]
         )
 
     merged_sched = _merge_round_schedules(round_schedules)
@@ -1970,6 +2227,7 @@ def _build_custom_bo_campaign_result(session_state: Mapping[str, Any]) -> Option
 __all__ = [
     "AL_STRATEGY_OPTIONS",
     "BO_LEDGER_STATUS_CHOICES",
+    "BO_PROFILE_COLUMN_LOCALE_KEYS",
     "BO_PROFILE_COLUMN_SPECS",
     "DOE_METHOD_OPTIONS",
     "DemoCampaignRunConfig",
@@ -2019,5 +2277,8 @@ __all__ = [
     "build_ot2_vial_meta",
     "build_tab3_plan_signature",
     "build_tell_vial_choices",
+    "format_bo_status_label",
+    "get_bo_profile_column_label",
+    "refresh_plan_prose_for_lang",
     "run_demo_campaign_in_tempdir",
 ]

@@ -380,6 +380,7 @@ def apply_candidate_to_session(
         target_electrolyte=selected_target_salt, smiles=c_smiles, doe_method=doe_method,
         num_samples=num_doe_samples, seed=seed, rack_format=rack_format, total_volume_uL=total_vol_ul,
         session_state=cast(MutableMapping[str, Any], st.session_state), update_custom=update_custom,
+        lang=cur_lang,
     )
     if unit_warn:
         new_anchor.unit_conversion_warning = unit_warn

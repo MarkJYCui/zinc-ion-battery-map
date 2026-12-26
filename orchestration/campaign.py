@@ -286,6 +286,7 @@ def sync_custom_formulation_pipeline(
     published_unit: str = "mM",
     published_concentration_raw: Optional[float] = None,
     unit_conversion_warning: Optional[str] = None,
+    lang: str = "en",
 ) -> Tuple[ConcentrationAnchor, DoEPlan, DispensingSchedule]:
     """
     Headlessly compute the `ConcentrationAnchor`, `DoEPlan`, and OT-2 `DispensingSchedule`
@@ -312,6 +313,7 @@ def sync_custom_formulation_pipeline(
         published_unit=published_unit,
         published_concentration_raw=published_concentration_raw,
         unit_conversion_warning=unit_conversion_warning,
+        lang=lang,
     )
     plan = DoEEngine().create_plan(
         anchor=anchor,
@@ -325,6 +327,7 @@ def sync_custom_formulation_pipeline(
         min_pipette_uL=float(min_pipette_uL),
         enforce_stock_balance=enforce_stock_balance,
         enforce_min_pipette=enforce_min_pipette,
+        lang=lang,
     )
     schedule = RoboticDispenserEngine().generate_schedule(
         plan=plan,
@@ -333,6 +336,7 @@ def sync_custom_formulation_pipeline(
         additive_stock_conc_mM=additive_stock_conc_mM,
         salt_stock_conc_M=salt_stock_conc_M,
         min_pipette_uL=dispenser_min_pip,
+        lang=lang,
     )
 
     if session_state is not None:

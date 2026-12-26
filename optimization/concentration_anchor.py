@@ -259,6 +259,33 @@ ELECTROLYTE_SCALING_RULES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+_SCALING_RULE_LOCALE_KEYS: Dict[Tuple[str, str], str] = {
+    ("polyol", "Zn(OTf)2"): "anchor_rule_polyol_znotf2",
+    ("polyol", "ZnCl2"): "anchor_rule_polyol_zncl2",
+    ("polyol", "Zn(ClO4)2"): "anchor_rule_polyol_znclo42",
+    ("polyol", "Zn(CH3COO)2"): "anchor_rule_polyol_znch3coo2",
+    ("quaternary_ammonium", "ZnCl2"): "anchor_rule_quaternary_ammonium_zncl2",
+    ("quaternary_ammonium", "Zn(TFSI)2"): "anchor_rule_quaternary_ammonium_zntfsi2",
+    ("quaternary_ammonium", "Zn(OTf)2"): "anchor_rule_quaternary_ammonium_znotf2",
+    ("quaternary_ammonium", "Zn(ClO4)2"): "anchor_rule_quaternary_ammonium_znclo42",
+    ("quaternary_ammonium", "Zn(CH3COO)2"): "anchor_rule_quaternary_ammonium_znch3coo2",
+    ("thiocarbonyl", "ZnCl2"): "anchor_rule_thiocarbonyl_zncl2",
+    ("thiocarbonyl", "Zn(OTf)2"): "anchor_rule_thiocarbonyl_znotf2",
+    ("thiocarbonyl", "Zn(TFSI)2"): "anchor_rule_thiocarbonyl_zntfsi2",
+    ("thiocarbonyl", "Zn(ClO4)2"): "anchor_rule_thiocarbonyl_znclo42",
+    ("thiocarbonyl", "Zn(CH3COO)2"): "anchor_rule_thiocarbonyl_znch3coo2",
+    ("amide_urea", "ZnCl2"): "anchor_rule_amide_urea_zncl2",
+    ("amide_urea", "Zn(TFSI)2"): "anchor_rule_amide_urea_zntfsi2",
+    ("amide_urea", "Zn(OTf)2"): "anchor_rule_amide_urea_znotf2",
+    ("amide_urea", "Zn(ClO4)2"): "anchor_rule_amide_urea_znclo42",
+    ("amide_urea", "Zn(CH3COO)2"): "anchor_rule_amide_urea_znch3coo2",
+    ("sulfoxide", "ZnCl2"): "anchor_rule_sulfoxide_zncl2",
+    ("sulfoxide", "Zn(OTf)2"): "anchor_rule_sulfoxide_znotf2",
+    ("sulfoxide", "Zn(TFSI)2"): "anchor_rule_sulfoxide_zntfsi2",
+    ("sulfoxide", "Zn(ClO4)2"): "anchor_rule_sulfoxide_znclo42",
+    ("sulfoxide", "Zn(CH3COO)2"): "anchor_rule_sulfoxide_znch3coo2",
+}
+
 _PROFILE_DEFAULT_MOLARITIES: Dict[str, float] = {
     salt: float(cfg["default_molarity"]) for salt, cfg in CANONICAL_ELECTROLYTE_PROFILES.items()
 }
@@ -573,6 +600,7 @@ def resolve_formulation_inputs(
     candidate_index: Optional[int] = None,
     esol_logs_override: Optional[float] = None,
     fallback_conc_mM: float = 10.0,
+    lang: str = "en",
 ) -> Dict[str, Any]:
     """
     Single canonical Phase 1 -> Phase 2 MW-aware input & unit resolver shared across
@@ -632,6 +660,7 @@ def resolve_formulation_inputs(
                 smiles=smiles,
                 mw=mw,
                 fallback_conc_mM=fallback_conc_mM,
+                lang=lang,
             )
         else:
             conc_mM = float(published_conc_override)
@@ -648,6 +677,7 @@ def resolve_formulation_inputs(
             mw=mw,
             raw_text=raw_conc_text,
             fallback_conc_mM=fallback_conc_mM,
+            lang=lang,
         )
     else:
         conc_reported = False
@@ -685,10 +715,12 @@ def _round_solubility(val_mM: float) -> float:
 def _compute_esol_bounds(
     mol: Any,
     esol_logs_override: Optional[float],
+    *,
+    lang: str = "en",
 ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
     """Compute Delaney ESOL saturation limit & 80% safety ceiling (with domain-gating note)."""
     if mol is not None:
-        esol_ok, esol_reason = is_esol_applicable(mol, esol_logs_override)
+        esol_ok, esol_reason = is_esol_applicable(mol, esol_logs_override, lang=lang)
         if esol_ok:
             logs = esol_logs_override if esol_logs_override is not None else calculate_delaney_esol(mol)
             if logs is not None and math.isfinite(float(logs)):
@@ -698,8 +730,7 @@ def _compute_esol_bounds(
         return (
             None,
             None,
-            f" Note: Delaney ESOL solubility ceiling is not applicable ({esol_reason}); "
-            f"verify aqueous solubility experimentally.",
+            get_text("anchor_note_esol_na", lang=lang, reason=esol_reason),
         )
 
     if esol_logs_override is not None and _ESOL_MIN_LOGS < float(esol_logs_override) <= _ESOL_MAX_LOGS:
@@ -758,17 +789,26 @@ class ConcentrationAnchorEngine:
         """Return canonical electrolyte profiles dictionary."""
         return self.profiles
 
-    def _get_salt_demand(self, primary_fg: str, salt: str, conc_mM: float) -> Tuple[float, Optional[str]]:
+    def _get_salt_demand(
+        self,
+        primary_fg: str,
+        salt: str,
+        conc_mM: float,
+        *,
+        lang: str = "en",
+    ) -> Tuple[float, Optional[str]]:
         if salt == "ZnSO4":
             return 1.0, None
         if primary_fg in self.scaling_rules and salt in self.scaling_rules[primary_fg]:
             rule = self.scaling_rules[primary_fg][salt]
             if "factor" in rule:
-                return float(rule["factor"]), rule.get("rationale")
+                loc_key = _SCALING_RULE_LOCALE_KEYS.get((primary_fg, salt))
+                rat = get_text(loc_key, lang=lang) if loc_key else rule.get("rationale")
+                return float(rule["factor"]), rat
             if primary_fg == "polyol" and salt == "Zn(TFSI)2":
                 if conc_mM < 100.0:
-                    return float(rule["trace_factor"]), rule.get("rationale_trace")
-                return float(rule["cosolvent_factor"]), rule.get("rationale_cosolvent")
+                    return float(rule["trace_factor"]), get_text("anchor_rule_polyol_zntfsi2_trace", lang=lang)
+                return float(rule["cosolvent_factor"]), get_text("anchor_rule_polyol_zntfsi2_cosolvent", lang=lang)
         return DEMAND_RATIOS.get(salt, 1.0), None
 
     def _resolve_scaling_and_rationale(
@@ -781,24 +821,32 @@ class ConcentrationAnchorEngine:
         target_salt: str,
         target_molarity: float,
         published_conc_mM: float,
+        lang: str = "en",
     ) -> Tuple[float, str]:
         """Compute cross-salt concentration scaling multiplier and mechanistic rationale."""
-        parent_demand, _ = self._get_salt_demand(primary_fg, parent_salt, published_conc_mM)
-        target_demand, r_target = self._get_salt_demand(primary_fg, target_salt, published_conc_mM)
+        parent_demand, _ = self._get_salt_demand(primary_fg, parent_salt, published_conc_mM, lang=lang)
+        target_demand, r_target = self._get_salt_demand(primary_fg, target_salt, published_conc_mM, lang=lang)
         scaling_factor = round(target_demand / parent_demand, 4)
 
         if parent_salt == target_salt:
             if abs(parent_molarity - target_molarity) < 0.1:
                 return (
                     1.0,
-                    f"Target electrolyte matches published parent baseline ({parent_electrolyte}); "
-                    f"anchor maintained at 1.0x baseline.",
+                    get_text(
+                        "anchor_rationale_same_match",
+                        lang=lang,
+                        parent_electrolyte=parent_electrolyte,
+                    ),
                 )
             return (
                 1.0,
-                f"Same-salt molarity shift within {target_salt} ({parent_molarity:g} M -> {target_molarity:g} M): "
-                f"maintaining 1.0x baseline anchor while adapting salt exploration bounds to the target "
-                f"{target_salt} concentration regime.",
+                get_text(
+                    "anchor_rationale_same_salt_shift",
+                    lang=lang,
+                    target_salt=target_salt,
+                    parent_molarity=f"{parent_molarity:g}",
+                    target_molarity=f"{target_molarity:g}",
+                ),
             )
 
         if parent_salt == "ZnSO4":
@@ -806,42 +854,60 @@ class ConcentrationAnchorEngine:
                 return scaling_factor, r_target
             return (
                 scaling_factor,
-                f"General functional group behavior: Transitioning from {parent_salt} to {target_salt}. "
-                "Anchor centered on literature baseline with standard exploration margins.",
+                get_text(
+                    "anchor_rationale_general_from_znso4",
+                    lang=lang,
+                    parent_salt=parent_salt,
+                    target_salt=target_salt,
+                ),
             )
 
         if target_salt == "ZnSO4":
             if parent_salt == "Zn(OTf)2":
                 return (
                     scaling_factor,
-                    f"Cross-salt transition from Zn(OTf)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x "
-                    f"without Zn(OTf)2 co-ion assistance; higher additive concentration required in baseline "
-                    f"ZnSO4 to effectively displace active water from the solvation sheath and suppress BZS passivation.",
+                    get_text("anchor_rationale_to_znso4_from_znotf2", lang=lang, scaling_factor=scaling_factor),
                 )
             if parent_salt == "ZnCl2":
                 return (
                     scaling_factor,
-                    f"Cross-salt transition from ZnCl2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
-                    f"ZnSO4 lacks the intense competitive Cl- adsorption and severe EDL compaction of concentrated "
-                    f"chloride electrolytes, allowing lower additive dosage.",
+                    get_text("anchor_rationale_to_znso4_from_zncl2", lang=lang, scaling_factor=scaling_factor),
                 )
             if parent_salt == "Zn(TFSI)2":
                 return (
                     scaling_factor,
-                    f"Cross-salt transition from Zn(TFSI)2 to baseline ZnSO4: Rescaled by {scaling_factor:.3f}x; "
-                    f"baseline ZnSO4 features abundant free water requiring increased additive solvation participation.",
+                    get_text("anchor_rationale_to_znso4_from_zntfsi2", lang=lang, scaling_factor=scaling_factor),
                 )
             return (
                 scaling_factor,
-                f"Cross-salt transition from {parent_salt} to baseline ZnSO4: Rescaled anchor by {scaling_factor:.3f}x "
-                f"(demand ratio {target_demand:.2f}/{parent_demand:.2f}) to match baseline ZnSO4 solvation demands.",
+                get_text(
+                    "anchor_rationale_to_znso4_other",
+                    lang=lang,
+                    parent_salt=parent_salt,
+                    scaling_factor=scaling_factor,
+                    target_demand=target_demand,
+                    parent_demand=parent_demand,
+                ),
             )
 
+        fg_label = primary_fg
+        if (lang or "en").strip().lower() != "en":
+            fg_key = f"fg_name_{primary_fg}"
+            fg_loc = get_text(fg_key, lang=lang)
+            if fg_loc != fg_key:
+                fg_label = fg_loc
         return (
             scaling_factor,
-            f"Cross-salt transition from {parent_salt} to {target_salt}: Relative electrolyte demand ratio "
-            f"({target_demand:.2f} in {target_salt} vs {parent_demand:.2f} in {parent_salt}) scales the anchor "
-            f"concentration by {scaling_factor:.3f}x for {primary_fg} additives.",
+            get_text(
+                "anchor_rationale_cross_salt",
+                lang=lang,
+                parent_salt=parent_salt,
+                target_salt=target_salt,
+                target_demand=target_demand,
+                parent_demand=parent_demand,
+                scaling_factor=scaling_factor,
+                fg_label=fg_label,
+            ),
         )
 
     def calculate_anchor(
@@ -859,6 +925,8 @@ class ConcentrationAnchorEngine:
         published_unit: str = "mM",
         published_concentration_raw: Optional[float] = None,
         unit_conversion_warning: Optional[str] = None,
+        *,
+        lang: str = "en",
     ) -> ConcentrationAnchor:
         """Calculate electrolyte-adjusted concentration anchor and exploration bounds."""
         published_conc_mM, ratio_min, ratio_max = _validate_anchor_inputs(
@@ -884,10 +952,13 @@ class ConcentrationAnchorEngine:
             target_salt=target_salt,
             target_molarity=target_molarity,
             published_conc_mM=published_conc_mM,
+            lang=lang,
         )
 
         shifted_anchor_conc = round(published_conc_mM * scaling_factor, 4)
-        solubility_limit_mM, solubility_ceiling_mM, esol_note = _compute_esol_bounds(mol, esol_logs_override)
+        solubility_limit_mM, solubility_ceiling_mM, esol_note = _compute_esol_bounds(
+            mol, esol_logs_override, lang=lang
+        )
         if esol_note:
             rationale += esol_note
 
@@ -897,10 +968,7 @@ class ConcentrationAnchorEngine:
             raw_max_conc > solubility_ceiling_mM or shifted_anchor_conc > solubility_ceiling_mM
         ):
             is_capped = True
-            rationale += (
-                f" Exploration upper bound capped at Delaney ESOL 80% saturation solubility ceiling "
-                f"({solubility_ceiling_mM:.2f} mM) to avoid precipitation."
-            )
+            rationale += get_text("anchor_note_esol_capped", lang=lang, ceiling=solubility_ceiling_mM)
             if shifted_anchor_conc > solubility_ceiling_mM:
                 shifted_anchor_conc = solubility_ceiling_mM
             max_conc = min(raw_max_conc, solubility_ceiling_mM)
@@ -914,13 +982,10 @@ class ConcentrationAnchorEngine:
                 min_conc = round(max_conc * 0.5, 6)
 
         if "quaternary_ammonium" in functional_groups and target_salt == "Zn(TFSI)2":
-            rationale += (
-                " [CRITICAL ALERT: Quaternary ammonium cation paired with Zn(TFSI)2 risks "
-                "hydrophobic [NR4][TFSI] ion-pair precipitation.]"
-            )
+            rationale += get_text("anchor_alert_quat_tfsi", lang=lang)
 
         if unit_conversion_warning:
-            rationale += f" [UNIT WARNING: {unit_conversion_warning}]"
+            rationale += get_text("anchor_note_unit_warning", lang=lang, warning=unit_conversion_warning)
 
         pub_val_record = (
             float(published_concentration_raw)
@@ -961,6 +1026,7 @@ class ConcentrationAnchorEngine:
         target_electrolyte: str,
         ratio_min: float,
         ratio_max: float,
+        lang: str = "en",
     ) -> ConcentrationAnchor:
         return self.calculate_anchor(
             additive_name=resolved["additive_name"],
@@ -976,6 +1042,7 @@ class ConcentrationAnchorEngine:
             published_unit=resolved["published_unit"],
             published_concentration_raw=resolved["published_concentration_raw"],
             unit_conversion_warning=resolved["unit_conversion_warning"],
+            lang=lang,
         )
 
     def anchor_from_extracted_additive(
@@ -985,11 +1052,13 @@ class ConcentrationAnchorEngine:
         fallback_conc_mM: float = 10.0,
         ratio_min: float = 0.2,
         ratio_max: float = 3.0,
+        *,
+        lang: str = "en",
     ) -> ConcentrationAnchor:
         """Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractedAdditive."""
-        resolved = resolve_formulation_inputs(additive, fallback_conc_mM=fallback_conc_mM)
+        resolved = resolve_formulation_inputs(additive, fallback_conc_mM=fallback_conc_mM, lang=lang)
         return self._anchor_from_resolved(
-            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max, lang=lang
         )
 
     def anchor_from_candidate_molecule(
@@ -1001,6 +1070,8 @@ class ConcentrationAnchorEngine:
         ratio_min: float = 0.2,
         ratio_max: float = 3.0,
         fallback_conc_mM: float = 10.0,
+        *,
+        lang: str = "en",
     ) -> ConcentrationAnchor:
         """Direct Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor for a CandidateMolecule."""
         effective_fallback = float(parent_conc_mM) if parent_conc_mM is not None else float(fallback_conc_mM)
@@ -1008,9 +1079,10 @@ class ConcentrationAnchorEngine:
             candidate,
             parent_electrolyte_override=parent_electrolyte,
             fallback_conc_mM=effective_fallback,
+            lang=lang,
         )
         return self._anchor_from_resolved(
-            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max, lang=lang
         )
 
     def anchor_from_extraction_result(
@@ -1021,6 +1093,8 @@ class ConcentrationAnchorEngine:
         candidate_index: Optional[int] = None,
         ratio_min: float = 0.2,
         ratio_max: float = 3.0,
+        *,
+        lang: str = "en",
     ) -> ConcentrationAnchor:
         """Complete Phase 1 -> Phase 2 handoff: calculate ConcentrationAnchor from an ExtractionResult."""
         resolved = resolve_formulation_inputs(
@@ -1028,7 +1102,8 @@ class ConcentrationAnchorEngine:
             additive_index=additive_index,
             candidate_index=candidate_index,
             fallback_conc_mM=10.0,
+            lang=lang,
         )
         return self._anchor_from_resolved(
-            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max
+            resolved, target_electrolyte=target_electrolyte, ratio_min=ratio_min, ratio_max=ratio_max, lang=lang
         )

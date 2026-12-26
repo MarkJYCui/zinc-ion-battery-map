@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
 
+from localization import get_text
 from models import (
     DispensingSchedule,
     DoEPlan,
@@ -335,6 +336,7 @@ def evaluate_batch(
     censor_threshold_hours: Optional[float] = None,
     progress_callback: Optional[ProgressCallback] = None,
     total_rounds: int = 1,
+    lang: str = "en",
 ) -> Tuple[List[FormulatedCellResult], List[OptimizationObservation]]:
     """
     Evaluate a planned/dispensed batch through Phase 3 using either real experimental cycler
@@ -477,6 +479,17 @@ def evaluate_batch(
         cell_results.append(cell)
         observations.append(obs)
 
+        status_disp: str = obs.status
+        if (lang or "en").strip().lower() != "en":
+            st_key = (
+                "bo_status_right_censored"
+                if obs.status == "censored"
+                else f"bo_status_{obs.status}"
+            )
+            st_loc = get_text(st_key, lang=lang)
+            if st_loc != st_key:
+                status_disp = st_loc
+
         emit_progress(
             progress_callback,
             iteration_round,
@@ -497,9 +510,15 @@ def evaluate_batch(
                     (iteration_round + 0.35 + 0.60 * ((i + 1) / max(batch_size, 1)))
                     / max(total_rounds, 1),
                 ),
-                "message": (
-                    f"Round {iteration_round}: evaluated {sample_id} ({vial.vial_id}) "
-                    f"[{i + 1}/{batch_size}] — status={obs.status}"
+                "message": get_text(
+                    "orch_msg_eval_cell",
+                    lang=lang,
+                    round_num=iteration_round,
+                    sample_id=sample_id,
+                    vial_id=vial.vial_id,
+                    idx=i + 1,
+                    batch_size=batch_size,
+                    status=status_disp,
                 ),
             },
         )

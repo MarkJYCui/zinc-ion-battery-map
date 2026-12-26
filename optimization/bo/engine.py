@@ -21,6 +21,7 @@ from core.formulation_utils import (
     is_points_feasible_batch,
     sample_feasible_candidates,
 )
+from localization import get_text
 from models import (
     BOCandidateSuggestion,
     BODiagnostics,
@@ -236,11 +237,49 @@ class BayesianOptimizationEngine:
                 c_bounds.append(t_val)
         return u_rows, y_vals, c_flags, c_bounds
 
+    @staticmethod
+    def _localized_objective_label(spec: ObjectiveSpec, lang: str) -> str:
+        if (lang or "en").strip().lower() == "en" or spec.transform != "identity":
+            return spec.label
+        key = f"fig_bo_obj_{spec.name}"
+        translated = get_text(key, lang=lang)
+        return translated if translated != key else spec.label
+
+    @classmethod
+    def _format_candidate_rationale(
+        cls,
+        *,
+        specs: Sequence[ObjectiveSpec],
+        pred_means: Dict[str, float],
+        pred_stds: Dict[str, float],
+        acq_name: str,
+        strategy_mode: str,
+        p_viab_final: float,
+        lang: str,
+    ) -> str:
+        pred_summary = ", ".join(
+            f"{cls._localized_objective_label(spec, lang)}={pred_means[spec.name]:.2f}±{pred_stds[spec.name]:.2f}"
+            for spec in specs
+        )
+        strategy_key = f"bo_strategy_mode_{strategy_mode}"
+        strategy_disp = get_text(strategy_key, lang=lang)
+        if strategy_disp == strategy_key:
+            strategy_disp = strategy_mode
+        return get_text(
+            "bo_rationale_fitted",
+            lang=lang,
+            acq_name=acq_name,
+            strategy=strategy_disp,
+            pred_summary=pred_summary,
+            p_viable=p_viab_final,
+        )
+
     def tell(
         self,
         observations: Sequence[OptimizationObservation],
         *,
         seed: int = 42,
+        lang: str = "en",
     ) -> BayesianOptimizationEngine:
         """
         Ingest observed evaluations and fit:
@@ -277,8 +316,13 @@ class BayesianOptimizationEngine:
                 u_rows, y_vals, c_flags, c_bounds = self._extract_objective_training_data(spec, viable_obs)
                 if len(y_vals) < min_viable_needed:
                     self._last_fit_warnings.append(
-                        f"Objective '{spec.name}' has only {len(y_vals)} viable finite observation(s) "
-                        f"(< {min_viable_needed}); excluded from GP surrogate this round."
+                        get_text(
+                            "bo_warn_objective_excluded",
+                            lang=lang,
+                            name=spec.name,
+                            count=len(y_vals),
+                            needed=min_viable_needed,
+                        )
                     )
                     continue
                 u_mat = self._phys_to_gp_space(np.vstack(u_rows))
@@ -498,6 +542,7 @@ class BayesianOptimizationEngine:
         censored_obs: Sequence[OptimizationObservation],
         feasible_fraction: float,
         t0: float,
+        lang: str = "en",
     ) -> Tuple[List[FormulationPoint], BODiagnostics]:
         chosen_points: List[FormulationPoint] = []
         suggestions: List[BOCandidateSuggestion] = []
@@ -541,9 +586,11 @@ class BayesianOptimizationEngine:
                     acquisition_name="sobol_cold_start",
                     point_type="sobol_cold_start",
                     is_feasible=is_point_feasible(add_r, salt_r, self.constraints, temperature_C=temp_r),
-                    rationale=(
-                        f"Cold-start space-filling Sobol candidate "
-                        f"({len(viable_obs)}/{max(3, self.dim + 1)} viable obs)."
+                    rationale=get_text(
+                        "bo_rationale_cold_start",
+                        lang=lang,
+                        viable=len(viable_obs),
+                        needed=max(3, self.dim + 1),
                     ),
                 )
             )
@@ -746,6 +793,7 @@ class BayesianOptimizationEngine:
         *,
         iteration_round: int = 1,
         start_sample_index: Optional[int] = None,
+        lang: str = "en",
     ) -> Tuple[List[FormulationPoint], BODiagnostics]:
         """
         Propose a physically feasible, non-duplicate batch of `batch_size` formulations
@@ -787,6 +835,7 @@ class BayesianOptimizationEngine:
                 censored_obs=censored_obs,
                 feasible_fraction=feasible_fraction,
                 t0=t0,
+                lang=lang,
             )
 
         specs = self._active_objective_specs
@@ -882,9 +931,14 @@ class BayesianOptimizationEngine:
             )
             pred_means = {specs[j].name: round(float(orig_mu_t[0, j]), 4) for j in range(m)}
             pred_stds = {specs[j].name: round(float(orig_sig_t[0, j]), 4) for j in range(m)}
-            pred_summary = ", ".join(
-                f"{specs[j].label}={pred_means[specs[j].name]:.2f}±{pred_stds[specs[j].name]:.2f}"
-                for j in range(m)
+            rationale_str = self._format_candidate_rationale(
+                specs=specs,
+                pred_means=pred_means,
+                pred_stds=pred_stds,
+                acq_name=acq_name,
+                strategy_mode=strategy_mode,
+                p_viab_final=p_viab_final,
+                lang=lang,
             )
             suggestions.append(
                 BOCandidateSuggestion(
@@ -899,7 +953,7 @@ class BayesianOptimizationEngine:
                     acquisition_name=acq_name,
                     point_type=point_type,
                     is_feasible=is_point_feasible(add_r, salt_r, self.constraints, temperature_C=temp_r),
-                    rationale=f"{acq_name} ({strategy_mode}): {pred_summary}; P(viable)={p_viab_final:.2f}.",
+                    rationale=rationale_str,
                 )
             )
             excluded_list.append(final_z)

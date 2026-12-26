@@ -26,6 +26,7 @@ from core.formulation_utils import (
     sample_feasible_candidates,
     validate_finite_float,
 )
+from localization import get_text
 from models import (
     ConcentrationAnchor,
     DoEParameter,
@@ -259,6 +260,7 @@ class DoEEngine:
         start_sample_index: Optional[int],
         min_dist_norm: float,
         kernel_factory: Optional[Callable[[int], Kernel]],
+        lang: str = "en",
     ) -> Tuple[
         List[FormulationPoint],
         List[OptimizationObservation],
@@ -285,7 +287,7 @@ class DoEEngine:
             objectives=resolved_objectives,
             kernel_factory=kernel_factory,
         )
-        bo_engine.tell(slim_obs, seed=seed)
+        bo_engine.tell(slim_obs, seed=seed, lang=lang)
         formulations, bo_diag = bo_engine.ask(
             batch_size=num_samples,
             strategy=al_strategy,
@@ -293,6 +295,7 @@ class DoEEngine:
             min_dist_norm=min_dist_norm,
             iteration_round=iteration_round,
             start_sample_index=eff_start_idx,
+            lang=lang,
         )
 
         viable_priors = [o for o in slim_obs if o.status != "pending_cycling" and o.is_viable]
@@ -321,16 +324,18 @@ class DoEEngine:
             or (ceiling is not None and float(anchor.max_conc) > float(ceiling) + 1e-9)
         )
         if is_capped_by_solubility and ceiling is not None:
-            warn_msg = (
-                f"Physical guardrail active: Delaney ESOL 80% saturation ceiling ({ceiling:.2f} mM) "
-                f"hard-enforced across Bayesian Optimization search domain."
-            )
+            warn_msg = get_text("doe_warn_esol_guardrail", lang=lang, ceiling=ceiling)
             if warn_msg not in warnings_list:
                 warnings_list.append(warn_msg)
 
         rationale = plan_anchor.electrolyte_adjustment_rationale
         if is_capped_by_solubility and ceiling is not None:
-            rationale += f" [BO round {iteration_round}: Delaney ESOL ceiling {ceiling:.2f} mM enforced]"
+            rationale += get_text(
+                "doe_rationale_bo_esol_tag",
+                lang=lang,
+                round_num=iteration_round,
+                ceiling=ceiling,
+            )
         if is_capped_by_solubility:
             plan_anchor.is_capped_by_solubility = True
 
@@ -370,6 +375,7 @@ class DoEEngine:
         start_sample_index: Optional[int] = None,
         min_dist_norm: float = 0.03,
         kernel_factory: Optional[Callable[[int], Kernel]] = None,
+        lang: str = "en",
     ) -> DoEPlan:
         """
         Generate a complete DoEPlan for autonomous battery formulation (`lhs`, `sobol`, `ccd`, or `bayesian`).
@@ -429,6 +435,7 @@ class DoEEngine:
                 center_points=ccd_center_points,
                 alpha_mode=alpha_mode,
                 constraints=active_constraints,
+                lang=lang,
             )
             extra_meta.update(ccd_meta)
             plan_warnings.extend(ccd_warns)
@@ -450,6 +457,7 @@ class DoEEngine:
                 start_sample_index=start_sample_index,
                 min_dist_norm=min_dist_norm,
                 kernel_factory=kernel_factory,
+                lang=lang,
             )
             extra_meta.update(bo_meta)
             plan_warnings.extend(bo_warns)
@@ -594,6 +602,8 @@ class DoEEngine:
         center_points: int,
         alpha_mode: str,
         constraints: Optional[FormulationConstraints] = None,
+        *,
+        lang: str = "en",
     ) -> Tuple[List[FormulationPoint], Dict[str, Any], List[str]]:
         """Generate an inscribed Central Composite Design (CCI / CCF) matrix strictly within factor bounds."""
         k = len(parameters)
@@ -659,10 +669,7 @@ class DoEEngine:
                     n_projected += 1
 
             if n_projected > 0:
-                ccd_warnings.append(
-                    f"CCD feasibility projection: {n_projected} design point(s) exceeded stock-volume or "
-                    f"pipette-floor constraints and were projected onto the feasible polytope boundary."
-                )
+                ccd_warnings.append(get_text("doe_warn_ccd_projection", lang=lang, count=n_projected))
 
         formulations: List[FormulationPoint] = []
         for i, (coords, p_type) in enumerate(zip(physical_points, point_types)):
@@ -711,6 +718,7 @@ class DoEEngine:
         enforce_min_pipette: Optional[bool] = None,
         min_dist_norm: float = 0.03,
         kernel_factory: Optional[Callable[[int], Kernel]] = None,
+        lang: str = "en",
     ) -> DoEPlan:
         """
         Generate an adaptive multi-dimensional constrained Bayesian Optimization plan
@@ -737,4 +745,5 @@ class DoEEngine:
             start_sample_index=start_sample_index,
             min_dist_norm=min_dist_norm,
             kernel_factory=kernel_factory,
+            lang=lang,
         )

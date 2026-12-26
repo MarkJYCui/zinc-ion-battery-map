@@ -66,6 +66,7 @@ def _resolve_formulation_inputs(
     candidate_index: Optional[int] = None,
     esol_logs_override: Optional[float] = None,
     fallback_conc_mM: float = 15.0,
+    lang: str = "en",
 ) -> Dict[str, Any]:
     """Delegate Phase 1 -> Phase 2 formulation input & unit resolution to `optimization.concentration_anchor`."""
     return resolve_formulation_inputs(
@@ -78,6 +79,7 @@ def _resolve_formulation_inputs(
         candidate_index=candidate_index,
         esol_logs_override=esol_logs_override,
         fallback_conc_mM=fallback_conc_mM,
+        lang=lang,
     )
 
 

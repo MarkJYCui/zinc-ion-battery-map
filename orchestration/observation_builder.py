@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 from typing import Dict, List, Optional
 
+from localization import get_text
 from orchestration.scoring import (
     _safe_finite_float,
     extract_symmetric_failure_state,
@@ -54,6 +55,7 @@ def _extract_symmetric_fields(
     *,
     min_viable_cycles: int,
     censor_threshold_hours: Optional[float],
+    lang: str = "en",
 ) -> ReportObservationFields:
     symm = report.symmetric_cell
     assert symm is not None
@@ -66,20 +68,20 @@ def _extract_symmetric_fields(
     qa_warnings: List[str] = []
     if state.is_instant_failure:
         if state.is_passivated:
-            qa_warnings.append("Cycle-1 instant passivation: overpotential masked (None)")
+            qa_warnings.append(get_text("qa_warn_c1_instant_passivation", lang=lang))
         elif state.short_detected:
-            qa_warnings.append("Cycle-1 instant short: overpotential masked (None)")
+            qa_warnings.append(get_text("qa_warn_c1_instant_short", lang=lang))
         else:
-            qa_warnings.append("Cycle-1 instant failure: overpotential masked (None)")
+            qa_warnings.append(get_text("qa_warn_c1_instant_failure", lang=lang))
     elif state.is_passivated and state.mean_overpotential_mv is None:
-        qa_warnings.append("Passivation detected with missing overpotential (None)")
+        qa_warnings.append(get_text("qa_warn_passivation_missing_op", lang=lang))
     elif state.short_detected and state.mean_overpotential_mv is None:
-        qa_warnings.append("Short detected with masked overpotential (None)")
+        qa_warnings.append(get_text("qa_warn_short_masked_op", lang=lang))
 
     if state.active_lifespan_hours is None:
-        qa_warnings.append("Missing Active Lifespan (None)")
+        qa_warnings.append(get_text("qa_warn_missing_active_lifespan", lang=lang))
     if state.mean_overpotential_mv is None and not state.overpotential_masked:
-        qa_warnings.append("Missing Mean Overpotential (None)")
+        qa_warnings.append(get_text("qa_warn_missing_mean_overpot", lang=lang))
 
     objectives: Dict[str, Optional[float]] = {
         "active_lifespan_hours": state.active_lifespan_hours,
@@ -114,6 +116,7 @@ def _extract_asymmetric_fields(
     tech_str: str,
     *,
     min_viable_cycles: int,
+    lang: str = "en",
 ) -> ReportObservationFields:
     asym = report.asymmetric_cell
     assert asym is not None
@@ -154,26 +157,26 @@ def _extract_asymmetric_fields(
         failure_mode = asym_fm if asym_fm != "none" else "dendritic_short"
         overpotential_masked = nuc_op is None
         if overpotential_masked:
-            qa_warnings.append("Short-circuit detected: nucleation overpotential masked (None)")
+            qa_warnings.append(get_text("qa_warn_asym_short_masked_nuc", lang=lang))
     elif is_asymmetric_anomalous_ce(asym):
         is_viable = False
         status = "failed"
         failure_mode = "anomalous_ce"
-        qa_warnings.append("Anomalous CE (cycle >105% or average >102% / unit mismatch)")
+        qa_warnings.append(get_text("qa_warn_asym_anomalous_ce", lang=lang))
     elif asym.total_cycles < min_viable_cycles:
         is_viable = False
         status = "failed"
         failure_mode = "insufficient_cycles"
-        qa_warnings.append(f"Insufficient cycles (<{min_viable_cycles})")
+        qa_warnings.append(get_text("qa_warn_insufficient_cycles", lang=lang, min_cycles=min_viable_cycles))
     elif avg_ce is None and nuc_op is None:
         is_viable = False
         status = "failed"
         failure_mode = "missing_metrics"
 
     if avg_ce is None:
-        qa_warnings.append("Missing Average CE (None)")
+        qa_warnings.append(get_text("qa_warn_missing_avg_ce", lang=lang))
     if nuc_op is None and not overpotential_masked:
-        qa_warnings.append("Nucleation overpotential undetected (None)")
+        qa_warnings.append(get_text("qa_warn_missing_nuc_overpot", lang=lang))
     for w in asym.warnings or []:
         if w and str(w) not in qa_warnings:
             qa_warnings.append(str(w))
@@ -198,6 +201,7 @@ def _extract_full_cell_fields(
     tech_str: str,
     *,
     min_viable_cycles: int,
+    lang: str = "en",
 ) -> ReportObservationFields:
     fc = report.full_cell
     assert fc is not None
@@ -234,17 +238,17 @@ def _extract_full_cell_fields(
         is_viable = False
         status = "shorted"
         failure_mode = fc_fm if fc_fm != "none" else "overcharge_short"
-        qa_warnings.append("Overcharge / internal micro-short detected (CE < 50%)")
+        qa_warnings.append(get_text("qa_warn_fc_overcharge_short", lang=lang))
     elif avg_ce is not None and avg_ce > 105.0:
         is_viable = False
         status = "failed"
         failure_mode = "anomalous_ce"
-        qa_warnings.append("Sustained anomalous CE (>105%)")
+        qa_warnings.append(get_text("qa_warn_fc_sustained_anomalous_ce", lang=lang))
     elif fc.total_cycles < min_viable_cycles:
         is_viable = False
         status = "failed"
         failure_mode = "insufficient_cycles"
-        qa_warnings.append(f"Insufficient cycles (<{min_viable_cycles})")
+        qa_warnings.append(get_text("qa_warn_insufficient_cycles", lang=lang, min_cycles=min_viable_cycles))
     elif ret is None and ee is None:
         is_viable = False
         status = "failed"
@@ -253,18 +257,18 @@ def _extract_full_cell_fields(
         is_viable = False
         status = "failed"
         failure_mode = "sudden_death"
-        qa_warnings.append("Dead trailing cycle / sudden-death capacity collapse")
+        qa_warnings.append(get_text("qa_warn_fc_sudden_death", lang=lang))
     elif fc_fm != "none":
         failure_mode = fc_fm
 
     if fc.anomalous_ce_detected:
-        qa_warnings.append("Anomalous CE detected")
+        qa_warnings.append(get_text("qa_warn_fc_anomalous_ce_detected", lang=lang))
     if ret is None:
-        qa_warnings.append("Missing Capacity Retention (None)")
+        qa_warnings.append(get_text("qa_warn_missing_cap_retention", lang=lang))
     if ee is None:
-        qa_warnings.append("Missing Energy Efficiency (None)")
+        qa_warnings.append(get_text("qa_warn_missing_energy_eff", lang=lang))
     if avg_ce is None:
-        qa_warnings.append("Missing Average CE (None)")
+        qa_warnings.append(get_text("qa_warn_missing_avg_ce", lang=lang))
     for w in fc.warnings or []:
         if w and str(w) not in qa_warnings:
             qa_warnings.append(str(w))
@@ -287,6 +291,8 @@ def _extract_full_cell_fields(
 def _extract_lsv_fields(
     report: ElectrochemicalAnalysisReport,
     tech_str: str,
+    *,
+    lang: str = "en",
 ) -> ReportObservationFields:
     lsv = report.lsv
     assert lsv is not None
@@ -314,9 +320,9 @@ def _extract_lsv_fields(
     qa_warnings: List[str] = []
 
     if esw is None:
-        qa_warnings.append("Missing ESW (None)")
+        qa_warnings.append(get_text("qa_warn_missing_esw", lang=lang))
     if jcorr is None:
-        qa_warnings.append("Missing j_corr (None)")
+        qa_warnings.append(get_text("qa_warn_missing_jcorr", lang=lang))
     if esw is None and jcorr is None and her is None:
         is_viable = False
         status = "failed"
@@ -340,6 +346,8 @@ def _extract_lsv_fields(
 def _extract_cv_fields(
     report: ElectrochemicalAnalysisReport,
     tech_str: str,
+    *,
+    lang: str = "en",
 ) -> ReportObservationFields:
     cv = report.cv
     assert cv is not None
@@ -365,7 +373,7 @@ def _extract_cv_fields(
     qa_warnings: List[str] = []
 
     if dep is None and nuc is None:
-        qa_warnings.append("Missing CV peak metrics (None)")
+        qa_warnings.append(get_text("qa_warn_missing_cv_peaks", lang=lang))
         is_viable = False
         status = "failed"
         failure_mode = "missing_metrics"
@@ -390,6 +398,7 @@ def extract_report_observation_fields(
     *,
     min_viable_cycles: int = 1,
     censor_threshold_hours: Optional[float] = None,
+    lang: str = "en",
 ) -> ReportObservationFields:
     """Extract canonical finite-sanitized metrics, viability, failure mode, censoring, and QA warnings."""
     tech_str = report.technique.value if hasattr(report.technique, "value") else str(report.technique)
@@ -400,15 +409,20 @@ def extract_report_observation_fields(
             tech_str,
             min_viable_cycles=min_viable_cycles,
             censor_threshold_hours=censor_threshold_hours,
+            lang=lang,
         )
     if report.asymmetric_cell is not None:
-        return _extract_asymmetric_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
+        return _extract_asymmetric_fields(
+            report, tech_str, min_viable_cycles=min_viable_cycles, lang=lang
+        )
     if report.full_cell is not None:
-        return _extract_full_cell_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
+        return _extract_full_cell_fields(
+            report, tech_str, min_viable_cycles=min_viable_cycles, lang=lang
+        )
     if report.lsv is not None:
-        return _extract_lsv_fields(report, tech_str)
+        return _extract_lsv_fields(report, tech_str, lang=lang)
     if report.cv is not None:
-        return _extract_cv_fields(report, tech_str)
+        return _extract_cv_fields(report, tech_str, lang=lang)
 
     return ReportObservationFields(
         technique=tech_str,
@@ -421,7 +435,7 @@ def extract_report_observation_fields(
         is_censored=False,
         censor_bound_hours=None,
         overpotential_masked=False,
-        qa_warnings=["Unrecognized technique — recorded as auxiliary metadata"],
+        qa_warnings=[get_text("qa_warn_unrecognized_technique", lang=lang)],
     )
 
 
@@ -434,6 +448,7 @@ def build_observation_from_cell_result(
     timestamp: Optional[str] = None,
     min_viable_cycles: int = 1,
     censor_threshold_hours: Optional[float] = None,
+    lang: str = "en",
 ) -> OptimizationObservation:
     """Convert a heavy FormulatedCellResult into a slim, finite-sanitized OptimizationObservation."""
     meta = cell.metadata or {}
@@ -460,6 +475,7 @@ def build_observation_from_cell_result(
             report,
             min_viable_cycles=min_viable_cycles,
             censor_threshold_hours=censor_threshold_hours,
+            lang=lang,
         )
         objectives = dict(fields.objectives)
         extra_metrics = dict(fields.extra_metrics)

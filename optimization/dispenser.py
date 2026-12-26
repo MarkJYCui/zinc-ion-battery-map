@@ -22,6 +22,7 @@ from core.formulation_utils import (
     compute_dispense_volumes,
     validate_finite_float,
 )
+from localization import get_text
 from models import (
     DispensingSchedule,
     DoEPlan,
@@ -74,6 +75,8 @@ def _auto_size_additive_stock(
     salt_stock: float,
     sol_limit: Optional[float],
     sol_ceil: Optional[float],
+    *,
+    lang: str = "en",
 ) -> Tuple[float, bool, List[str]]:
     """Auto-size additive stock concentration respecting volumetric feasibility and ESOL ceilings."""
     stock_warnings: List[str] = []
@@ -104,17 +107,24 @@ def _auto_size_additive_stock(
         if add_stock > sol_limit:
             requires_cosolvent = True
             stock_warnings.append(
-                f"Aqueous stock solubility alert: Required additive stock concentration "
-                f"({add_stock:g} mM) exceeds Delaney ESOL aqueous saturation limit "
-                f"({sol_limit:.2f} mM; 80% ceiling {sol_ceil:.2f} mM) for {plan.additive_name}. "
-                f"An aqueous stock cannot be prepared at this concentration — use a water-miscible "
-                f"co-solvent stock or direct solid/neat micro-dosing."
+                get_text(
+                    "disp_warn_auto_stock_exceeds_sol",
+                    lang=lang,
+                    stock=f"{add_stock:g}",
+                    limit=sol_limit,
+                    ceiling=sol_ceil,
+                    additive=plan.additive_name,
+                )
             )
         else:
             stock_warnings.append(
-                f"Aqueous stock saturation caution: Auto-selected additive stock ({add_stock:g} mM) "
-                f"exceeds the 80% Delaney ESOL safety ceiling ({sol_ceil:.2f} mM) for {plan.additive_name}; "
-                f"inspect stock bottle for crystallization before dispensing."
+                get_text(
+                    "disp_warn_auto_stock_exceeds_ceil",
+                    lang=lang,
+                    stock=f"{add_stock:g}",
+                    ceiling=sol_ceil,
+                    additive=plan.additive_name,
+                )
             )
         return add_stock, requires_cosolvent, stock_warnings
 
@@ -200,6 +210,8 @@ class RoboticDispenserEngine:
         profile: Dict[str, Any],
         salt_stock_conc_M: Optional[float],
         additive_stock_conc_mM: Optional[float],
+        *,
+        lang: str = "en",
     ) -> Tuple[float, float, Optional[float], float, float, bool, List[str]]:
         """Validate or auto-size salt and additive stock concentrations with ESOL alerts."""
         max_add_conc = max((f.additive_conc_mM for f in plan.formulations), default=0.0)
@@ -218,7 +230,7 @@ class RoboticDispenserEngine:
 
         if additive_stock_conc_mM is None:
             add_stock, requires_cosolvent, stock_warnings = _auto_size_additive_stock(
-                plan, max_add_conc, salt_stock, sol_limit, sol_ceil
+                plan, max_add_conc, salt_stock, sol_limit, sol_ceil, lang=lang
             )
             return add_stock, salt_stock, sol_limit, max_add_conc, max_salt_conc, requires_cosolvent, stock_warnings
 
@@ -229,15 +241,23 @@ class RoboticDispenserEngine:
             if add_stock > sol_limit:
                 requires_cosolvent = True
                 stock_warnings.append(
-                    f"Aqueous stock solubility alert: Provided additive stock concentration "
-                    f"({add_stock:g} mM) exceeds Delaney ESOL aqueous saturation limit "
-                    f"({sol_limit:.2f} mM) for {plan.additive_name}. "
-                    f"Use a water-miscible co-solvent stock or direct solid/neat micro-dosing."
+                    get_text(
+                        "disp_warn_provided_stock_exceeds_sol",
+                        lang=lang,
+                        stock=f"{add_stock:g}",
+                        limit=sol_limit,
+                        additive=plan.additive_name,
+                    )
                 )
             elif sol_ceil is not None and add_stock > sol_ceil:
                 stock_warnings.append(
-                    f"Aqueous stock saturation caution: Provided additive stock ({add_stock:g} mM) "
-                    f"exceeds 80% Delaney ESOL safety ceiling ({sol_ceil:.2f} mM) for {plan.additive_name}."
+                    get_text(
+                        "disp_warn_provided_stock_exceeds_ceil",
+                        lang=lang,
+                        stock=f"{add_stock:g}",
+                        ceiling=sol_ceil,
+                        additive=plan.additive_name,
+                    )
                 )
         return add_stock, salt_stock, sol_limit, max_add_conc, max_salt_conc, requires_cosolvent, stock_warnings
 
@@ -249,6 +269,8 @@ class RoboticDispenserEngine:
         functional_groups: Sequence[str],
         aspiration_rate_ul_s: Optional[float],
         dispense_rate_ul_s: Optional[float],
+        *,
+        lang: str = "en",
     ) -> Tuple[float, float, List[str]]:
         """Evaluate electrolyte viscosity/precipitation alerts and default OT-2 pipetting flow rates."""
         visc_warnings: List[str] = []
@@ -258,20 +280,17 @@ class RoboticDispenserEngine:
 
         if is_viscous_zncl2:
             visc_warnings.append(
-                f"High viscosity alert: ZnCl2 electrolyte at high concentration (up to {max_salt_conc:.1f} M; "
-                f"stock {_format_molarity(salt_stock)} M) exhibits elevated dynamic viscosity (> 10 mPa·s). "
-                f"Recommend reverse pipetting or slow aspiration speed (50%) on automated liquid handlers."
+                get_text(
+                    "disp_warn_viscous_zncl2",
+                    lang=lang,
+                    max_salt=max_salt_conc,
+                    stock=_format_molarity(salt_stock),
+                )
             )
         if is_viscous_zntfsi2:
-            visc_warnings.append(
-                "High viscosity alert: Concentrated Zn(TFSI)2 WiSE electrolyte displays high kinematic viscosity "
-                "and low surface tension. Recommend using positive displacement pipetting or extended equilibration delays."
-            )
+            visc_warnings.append(get_text("disp_warn_viscous_zntfsi2", lang=lang))
         if target_salt == "Zn(TFSI)2" and "quaternary_ammonium" in functional_groups:
-            visc_warnings.append(
-                "Precipitation risk alert: Quaternary ammonium cation paired with Zn(TFSI)2 electrolyte risks "
-                "hydrophobic [NR4][TFSI] ion-pair precipitation. Inspect vials post-mixing."
-            )
+            visc_warnings.append(get_text("disp_warn_precip_quat_tfsi", lang=lang))
 
         default_rate = 25.0 if is_viscous else 50.0
         effective_asp_rate = float(aspiration_rate_ul_s) if aspiration_rate_ul_s is not None else default_rate
@@ -288,6 +307,8 @@ class RoboticDispenserEngine:
         v_salt_stock: float,
         v_water: float,
         min_pip_uL: float,
+        *,
+        lang: str = "en",
     ) -> List[str]:
         """Return OT-2 minimum pipetting accuracy warnings for positive concentration steps."""
         if min_pip_uL <= 0.0:
@@ -297,31 +318,26 @@ class RoboticDispenserEngine:
         if formulation.additive_conc_mM > 0.0 and (raw_add < min_pip_uL - 1e-9 or v_add_stock < min_pip_uL):
             if v_add_stock == 0.0:
                 warns.append(
-                    f"Pipette volume for additive stock ({raw_add:.4g} uL, rounds to 0.0 uL) is below "
-                    f"robotic accuracy threshold ({min_pip_uL:.1f} uL). Recommend preparing a more dilute intermediate stock."
+                    get_text("disp_warn_pipette_add_zero", lang=lang, raw=f"{raw_add:.4g}", min_pip=min_pip_uL)
                 )
             else:
                 warns.append(
-                    f"Pipette volume for additive stock ({v_add_stock:.2f} uL) is below robotic accuracy "
-                    f"threshold ({min_pip_uL:.1f} uL). Recommend preparing a more dilute intermediate stock."
+                    get_text("disp_warn_pipette_add_low", lang=lang, vol=v_add_stock, min_pip=min_pip_uL)
                 )
 
         if formulation.salt_conc_M > 0.0 and (raw_salt < min_pip_uL - 1e-9 or v_salt_stock < min_pip_uL):
             if v_salt_stock == 0.0:
                 warns.append(
-                    f"Pipette volume for salt stock ({raw_salt:.4g} uL, rounds to 0.0 uL) is below "
-                    f"robotic accuracy threshold ({min_pip_uL:.1f} uL)."
+                    get_text("disp_warn_pipette_salt_zero", lang=lang, raw=f"{raw_salt:.4g}", min_pip=min_pip_uL)
                 )
             else:
                 warns.append(
-                    f"Pipette volume for salt stock ({v_salt_stock:.2f} uL) is below robotic accuracy "
-                    f"threshold ({min_pip_uL:.1f} uL)."
+                    get_text("disp_warn_pipette_salt_low", lang=lang, vol=v_salt_stock, min_pip=min_pip_uL)
                 )
 
         if raw_water > WATER_ZERO_EPS_UL and (raw_water < min_pip_uL - 1e-9 or 0.0 < v_water < min_pip_uL):
             warns.append(
-                f"Pipette volume for diluent water ({v_water:.2f} uL) is below robotic accuracy "
-                f"threshold ({min_pip_uL:.1f} uL)."
+                get_text("disp_warn_pipette_water_low", lang=lang, vol=v_water, min_pip=min_pip_uL)
             )
         return warns
 
@@ -338,6 +354,7 @@ class RoboticDispenserEngine:
         deck_slot: int,
         effective_asp_rate: float,
         effective_disp_rate: float,
+        lang: str = "en",
     ) -> Tuple[RoboticVial, bool, bool]:
         """Compute volumetric dispensing steps and safety warnings for a single vial."""
         vial_id, row, col = vial_coord
@@ -366,10 +383,14 @@ class RoboticDispenserEngine:
             v_salt_stock = 0.0
             v_water = 0.0
             vial_warns.append(
-                f"Infeasible formulation (Negative water balance): Required stock volumes "
-                f"({raw_add:.2f} uL additive + {raw_salt:.2f} uL salt = {raw_stock_total:.2f} uL) "
-                f"exceed target volume ({total_vol:g} uL). Stock concentrations are too low; "
-                f"dispense volumes set to 0.0 uL to enforce volume conservation."
+                get_text(
+                    "disp_warn_infeasible_vial",
+                    lang=lang,
+                    raw_add=raw_add,
+                    raw_salt=raw_salt,
+                    raw_total=raw_stock_total,
+                    target_vol=f"{total_vol:g}",
+                )
             )
             has_neg_water = True
         else:
@@ -396,6 +417,7 @@ class RoboticDispenserEngine:
                 v_salt_stock,
                 v_water,
                 min_pip_uL,
+                lang=lang,
             )
             if pip_warns:
                 vial_warns.extend(pip_warns)
@@ -403,9 +425,12 @@ class RoboticDispenserEngine:
 
         if sol_limit is not None and sol_limit > 0.0 and formulation.additive_conc_mM > 0.75 * sol_limit:
             vial_warns.append(
-                f"Solubility risk alert: Additive concentration ({formulation.additive_conc_mM:.1f} mM) "
-                f"exceeds 75% of saturation limit ({sol_limit:.1f} mM); "
-                f"risk of crystallization during storage."
+                get_text(
+                    "disp_warn_solubility_risk",
+                    lang=lang,
+                    conc=formulation.additive_conc_mM,
+                    limit=sol_limit,
+                )
             )
 
         vial = RoboticVial(
@@ -443,6 +468,7 @@ class RoboticDispenserEngine:
         existing_vials: Optional[List[RoboticVial]] = None,
         iteration_round: Optional[int] = None,
         min_pipette_uL: float = 5.0,
+        lang: str = "en",
     ) -> DispensingSchedule:
         """
         Generate a complete DispensingSchedule from a DoEPlan without mutating `plan.formulations`.
@@ -485,9 +511,16 @@ class RoboticDispenserEngine:
             max_salt_conc,
             requires_cosolvent_or_solid_dosing,
             stock_warnings,
-        ) = self._size_stock_concentrations(plan, profile, salt_stock_conc_M, additive_stock_conc_mM)
+        ) = self._size_stock_concentrations(
+            plan, profile, salt_stock_conc_M, additive_stock_conc_mM, lang=lang
+        )
 
-        salt_stock_name = f"{target_salt} stock solution ({_format_molarity(salt_stock)} M)"
+        salt_stock_name = get_text(
+            "disp_salt_stock_name",
+            lang=lang,
+            salt=target_salt,
+            molarity=_format_molarity(salt_stock),
+        )
         effective_asp_rate, effective_disp_rate, visc_warnings = self._evaluate_viscosity_and_rates(
             target_salt=target_salt,
             max_salt_conc=max_salt_conc,
@@ -495,6 +528,7 @@ class RoboticDispenserEngine:
             functional_groups=plan.anchor.functional_groups,
             aspiration_rate_ul_s=aspiration_rate_ul_s,
             dispense_rate_ul_s=dispense_rate_ul_s,
+            lang=lang,
         )
 
         schedule_warnings: List[str] = [*stock_warnings, *visc_warnings]
@@ -527,24 +561,18 @@ class RoboticDispenserEngine:
                 deck_slot=deck_slot,
                 effective_asp_rate=effective_asp_rate,
                 effective_disp_rate=effective_disp_rate,
+                lang=lang,
             )
             vials.append(vial)
             has_low_volume_warning = has_low_volume_warning or low_vol
             has_negative_water = has_negative_water or neg_water
 
         if has_low_volume_warning:
-            schedule_warnings.append(
-                f"One or more pipetting steps are below the {min_pip_uL:.1f} uL robotic accuracy threshold; "
-                f"consider adjusting stock concentrations or scaling up total volume."
-            )
+            schedule_warnings.append(get_text("disp_warn_sched_low_vol", lang=lang, min_pip=min_pip_uL))
 
         if has_negative_water:
-            schedule_warnings.append(
-                "Stock feasibility alert: One or more formulations require stock solutions more concentrated than provided."
-            )
-            schedule_warnings.append(
-                "Negative water balance alert: Infeasible vials have been flagged (is_feasible=False) with 0.0 uL dispense volumes."
-            )
+            schedule_warnings.append(get_text("disp_warn_sched_stock_feas", lang=lang))
+            schedule_warnings.append(get_text("disp_warn_sched_neg_water", lang=lang))
 
         schedule_id = f"SCHED_{target_salt}_{plan.additive_name.replace(' ', '_')}_{uuid.uuid4().hex[:6]}"
 

@@ -132,11 +132,18 @@ def _render_tab4_batch_tell_section(
         width="stretch",
         disabled=["Filename", "Technique", "Primary", "Secondary", "QA Flags"],
         column_config={
-            "Commit": st.column_config.CheckboxColumn("Commit", default=True),
-            "Additive (mM)": st.column_config.NumberColumn("Additive (mM)", min_value=0.0, format="%.3f"),
-            "Salt (M)": st.column_config.NumberColumn("Salt (M)", min_value=0.0, format="%.3f"),
-            "Round": st.column_config.NumberColumn("Round", min_value=0, step=1, format="%d"),
-            "Right-Censored": st.column_config.CheckboxColumn("Right-Censored"),
+            "Commit": st.column_config.CheckboxColumn(tr("bo_col_commit"), default=True),
+            "Filename": st.column_config.TextColumn(tr("bo_col_filename")),
+            "Sample ID": st.column_config.TextColumn(tr("bo_col_sample_id")),
+            "Vial ID": st.column_config.TextColumn(tr("bo_col_vial_id")),
+            "Round": st.column_config.NumberColumn(tr("bo_col_round"), min_value=0, step=1, format="%d"),
+            "Additive (mM)": st.column_config.NumberColumn(tr("bo_col_additive_mm"), min_value=0.0, format="%.3f"),
+            "Salt (M)": st.column_config.NumberColumn(tr("bo_col_salt_m"), min_value=0.0, format="%.3f"),
+            "Technique": st.column_config.TextColumn(tr("bo_col_technique")),
+            "Primary": st.column_config.TextColumn(tr("bo_col_primary")),
+            "Secondary": st.column_config.TextColumn(tr("bo_col_secondary")),
+            "Right-Censored": st.column_config.CheckboxColumn(tr("bo_col_right_censored")),
+            "QA Flags": st.column_config.TextColumn(tr("bo_col_qa_flags")),
         },
         alt="Multi-file batch QA review table mapping uploaded cycler files to formulation samples and vials for BO ledger commit",
     )
@@ -255,13 +262,9 @@ def _render_tab4_tell_inputs_and_preview(
             or str(preview.get("failure_mode") or "").strip().lower() in {"polarization_cut_off", "passivation"}
         )
         if is_passivated_mask:
-            pass_warn = next(
-                (str(w) for w in (preview.get("qa_warnings") or []) if "passivation" in str(w).lower()),
-                None,
-            )
-            st.warning(
-                f"⚠️ {pass_warn or 'Cycle-1 instant passivation: overpotential masked (None)'}"
-            )
+            qa_warns = preview.get("qa_warnings") or []
+            pass_warn = str(qa_warns[0]) if qa_warns else tr("qa_warn_c1_instant_passivation")
+            st.warning(f"⚠️ {pass_warn}")
         else:
             st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
     elif preview["qa_warnings"]:
@@ -354,7 +357,9 @@ def _render_tab4_bo_tell_panel(
 
     preview = _extract_tell_preview_from_report(active_report, lang=cur_lang)
     matched = _match_filename_to_vial(active_filename, ledger, active_plan, active_sched)
-    vial_choices, default_choice_label = build_tell_vial_choices(ledger, active_plan, active_sched, matched)
+    vial_choices, default_choice_label = build_tell_vial_choices(
+        ledger, active_plan, active_sched, matched, lang=cur_lang
+    )
     choice_labels = [lbl for lbl, _ in vial_choices]
     choice_map = dict(vial_choices)
 
@@ -1256,7 +1261,7 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
 
     tech_str = active_report.technique.value if hasattr(active_report.technique, "value") else str(active_report.technique)
     tech_display_name = technique_labels.get(tech_str, tech_str.replace("_", " ").title())
-    pts_count, dur_label, dur_display = _count_report_data_points(active_report)
+    pts_count, dur_label, dur_display = _count_report_data_points(active_report, lang=ctx.cur_lang)
     render_tech_file_banner(
         tech_display_name=tech_display_name,
         file_source=active_report.file_source,

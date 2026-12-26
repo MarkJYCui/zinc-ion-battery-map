@@ -318,7 +318,10 @@ def render_tab5_summary(ctx: SidebarContext) -> None:
     else:
         st.markdown(f"### **{tr('tab5_custom_bo_title')}**")
         st.markdown(tr("tab5_custom_bo_desc"))
-        campaign = _build_custom_bo_campaign_result(cast(Mapping[str, Any], st.session_state))
+        campaign = _build_custom_bo_campaign_result(
+            cast(Mapping[str, Any], st.session_state),
+            lang=ctx.cur_lang,
+        )
 
     if campaign is None:
         if ctx.is_demo:

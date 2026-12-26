@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from core.formulation_utils import coerce_observations
+from localization import get_text
 from models import (
     BODiagnostics,
     CampaignResult,
@@ -130,6 +131,7 @@ class MAPOrchestrator:
         aspiration_rate_ul_s: Optional[float] = None,
         dispense_rate_ul_s: Optional[float] = None,
         *,
+        lang: str = "en",
         config: Optional[FormulationConfig] = None,
     ) -> Tuple[DoEPlan, DispensingSchedule]:
         """
@@ -164,6 +166,7 @@ class MAPOrchestrator:
                 deck_slot=deck_slot,
                 aspiration_rate_ul_s=aspiration_rate_ul_s,
                 dispense_rate_ul_s=dispense_rate_ul_s,
+                lang=lang,
             )
         )
 
@@ -177,6 +180,7 @@ class MAPOrchestrator:
             candidate_index=cfg.candidate_index,
             esol_logs_override=cfg.esol_logs_override,
             fallback_conc_mM=15.0,
+            lang=cfg.lang,
         )
 
         anchor = self.anchor_engine.calculate_anchor(
@@ -191,6 +195,7 @@ class MAPOrchestrator:
             published_unit=resolved["published_unit"],
             published_concentration_raw=resolved["published_concentration_raw"],
             unit_conversion_warning=resolved["unit_conversion_warning"],
+            lang=cfg.lang,
         )
 
         canonical_rf, _, _, default_vol_uL = normalize_rack_format(cfg.rack_format)
@@ -210,6 +215,7 @@ class MAPOrchestrator:
             salt_stock_conc_M=cfg.salt_stock_conc_M,
             total_volume_uL=eff_total_vol,
             min_pipette_uL=cfg.min_pipette_uL,
+            lang=cfg.lang,
         )
 
         schedule = self.dispenser_engine.generate_schedule(
@@ -222,6 +228,7 @@ class MAPOrchestrator:
             aspiration_rate_ul_s=cfg.aspiration_rate_ul_s,
             dispense_rate_ul_s=cfg.dispense_rate_ul_s,
             min_pipette_uL=cfg.min_pipette_uL,
+            lang=cfg.lang,
         )
 
         return plan, schedule
@@ -329,6 +336,7 @@ class MAPOrchestrator:
         no_html: bool = False,
         progress_callback: Optional[ProgressCallback] = None,
         total_rounds: int = 1,
+        lang: str = "en",
     ) -> Tuple[List[FormulatedCellResult], List[OptimizationObservation]]:
         """Delegate batch Phase 3 evaluation to `orchestration.batch_evaluator.evaluate_batch`."""
         return evaluate_batch(
@@ -348,6 +356,7 @@ class MAPOrchestrator:
             no_html=no_html,
             progress_callback=progress_callback,
             total_rounds=total_rounds,
+            lang=lang,
         )
 
     def compute_pareto_frontier(
@@ -431,6 +440,7 @@ class MAPOrchestrator:
         min_dist_norm: float = 0.03,
         kernel_factory: Optional[Callable[[int], Any]] = None,
         min_pipette_uL: float = 5.0,
+        lang: str = "en",
         config: Optional[BOConfig] = None,
     ) -> Tuple[DoEPlan, DispensingSchedule, BODiagnostics]:
         """
@@ -458,6 +468,7 @@ class MAPOrchestrator:
                 min_dist_norm=min_dist_norm,
                 kernel_factory=kernel_factory,
                 min_pipette_uL=min_pipette_uL,
+                lang=lang,
             )
         )
 
@@ -491,6 +502,7 @@ class MAPOrchestrator:
             objectives=resolved_objectives,
             min_dist_norm=cfg.min_dist_norm,
             kernel_factory=cfg.kernel_factory,
+            lang=cfg.lang,
         )
 
         raw_diag = next_plan.metadata.get("bo_diagnostics")
@@ -513,6 +525,7 @@ class MAPOrchestrator:
             existing_vials=existing_vials,
             iteration_round=resolved_round,
             min_pipette_uL=eff_min_pip,
+            lang=cfg.lang,
         )
 
         return next_plan, next_schedule, bo_diagnostics
@@ -598,6 +611,7 @@ class MAPOrchestrator:
         progress_callback: Optional[ProgressCallback] = None,
         _total_rounds_hint: int = 1,
         *,
+        lang: str = "en",
         config: Optional[CampaignConfig] = None,
     ) -> CampaignResult:
         """
@@ -636,6 +650,7 @@ class MAPOrchestrator:
                 enforce_stock_balance=enforce_stock_balance,
                 enforce_min_pipette=enforce_min_pipette,
                 progress_callback=progress_callback,
+                lang=lang,
             )
         )
 
@@ -659,7 +674,7 @@ class MAPOrchestrator:
                 "stage": "start",
                 "campaign_id": campaign_id,
                 "progress_fraction": 0.05 / max(_total_rounds_hint, 1),
-                "message": "Phase 1: Resolving additive discovery input & physicochemical baseline...",
+                "message": get_text("orch_msg_discovery_start", lang=cfg.lang),
             },
         )
 
@@ -676,9 +691,12 @@ class MAPOrchestrator:
                 "method": cfg.doe_method,
                 "num_samples": cfg.num_samples,
                 "progress_fraction": 0.20 / max(_total_rounds_hint, 1),
-                "message": (
-                    f"Round 0: Planning {cfg.num_samples}-point {cfg.doe_method.upper()} "
-                    f"matrix for {cfg.target_salt}..."
+                "message": get_text(
+                    "orch_msg_formulation_start",
+                    lang=cfg.lang,
+                    num_samples=cfg.num_samples,
+                    method=cfg.doe_method.upper(),
+                    target_salt=cfg.target_salt,
                 ),
             },
         )
@@ -699,6 +717,7 @@ class MAPOrchestrator:
                 smiles_override=cfg.smiles,
                 min_pipette_uL=cfg.min_pipette_uL,
                 seed=cfg.seed,
+                lang=cfg.lang,
             ),
         )
 
@@ -748,6 +767,7 @@ class MAPOrchestrator:
             no_html=cfg.no_html,
             progress_callback=cfg.progress_callback,
             total_rounds=_total_rounds_hint,
+            lang=cfg.lang,
         )
 
         pareto_candidates, best_cand = self.compute_pareto_frontier(cell_results)
@@ -819,9 +839,12 @@ class MAPOrchestrator:
                 "n_viable": n_viable_r0,
                 "n_total": len(cell_results),
                 "progress_fraction": 1.0 / max(_total_rounds_hint, 1),
-                "message": (
-                    f"Round 0 complete: {len(cell_results)} cells evaluated "
-                    f"({n_viable_r0} viable, {len(pareto_candidates)} Pareto-optimal)."
+                "message": get_text(
+                    "orch_msg_round0_complete",
+                    lang=cfg.lang,
+                    total=len(cell_results),
+                    viable=n_viable_r0,
+                    pareto=len(pareto_candidates),
                 ),
             },
         )
@@ -853,6 +876,7 @@ class MAPOrchestrator:
         progress_callback: Optional[ProgressCallback] = None,
         total_rounds: Optional[int] = None,
         *,
+        lang: str = "en",
         config: Optional[BOConfig] = None,
         analysis_config: Optional[AnalysisConfig] = None,
     ) -> CampaignResult:
@@ -873,6 +897,7 @@ class MAPOrchestrator:
         eff_objectives = resolve_objectives(config.objectives if config is not None else objectives)
         eff_min_dist = config.min_dist_norm if config is not None else min_dist_norm
         eff_kernel_factory = config.kernel_factory if config is not None else kernel_factory
+        eff_lang = config.lang if config is not None else lang
 
         target_dir = Path(
             analysis_config.output_dir
@@ -900,6 +925,18 @@ class MAPOrchestrator:
         )
         base_anchor = base_plan.anchor
 
+        strat_disp = eff_strategy
+        if (eff_lang or "en").strip().lower() != "en":
+            s_low = (eff_strategy or "balanced").strip().lower()
+            s_norm = (
+                "exploration"
+                if any(tok in s_low for tok in ("fast", "explor", "ucb", "thompson"))
+                else ("exploitation" if any(tok in s_low for tok in ("refin", "exploit", "greedy")) else "balanced")
+            )
+            s_loc = get_text(f"bo_strategy_mode_{s_norm}", lang=eff_lang)
+            if s_loc != f"bo_strategy_mode_{s_norm}":
+                strat_disp = s_loc
+
         emit_progress(
             progress_callback,
             next_round,
@@ -911,9 +948,12 @@ class MAPOrchestrator:
                 "al_strategy": eff_strategy,
                 "num_samples": eff_batch_size,
                 "progress_fraction": (next_round + 0.15) / eff_total_rounds,
-                "message": (
-                    f"Round {next_round}: Fitting constrained GP surrogates & proposing "
-                    f"{eff_batch_size} BO formulations ({eff_strategy})..."
+                "message": get_text(
+                    "orch_msg_bo_propose_start",
+                    lang=eff_lang,
+                    round_num=next_round,
+                    num_samples=eff_batch_size,
+                    strategy=strat_disp,
                 ),
             },
         )
@@ -946,6 +986,7 @@ class MAPOrchestrator:
                 min_dist_norm=eff_min_dist,
                 kernel_factory=eff_kernel_factory,
                 min_pipette_uL=locked_constraints.min_pipette_uL,
+                lang=eff_lang,
             ),
         )
 
@@ -972,9 +1013,12 @@ class MAPOrchestrator:
                 "best_viable_score": bo_diag.best_viable_score,
                 "pareto_hypervolume": bo_diag.pareto_hypervolume,
                 "progress_fraction": (next_round + 0.35) / eff_total_rounds,
-                "message": (
-                    f"Round {next_round}: BO proposed {len(adaptive_plan.formulations)} feasible "
-                    f"candidates in {bo_diag.solve_time_ms:.1f} ms."
+                "message": get_text(
+                    "orch_msg_bo_propose_complete",
+                    lang=eff_lang,
+                    round_num=next_round,
+                    count=len(adaptive_plan.formulations),
+                    solve_ms=bo_diag.solve_time_ms,
                 ),
             },
         )
@@ -1026,6 +1070,7 @@ class MAPOrchestrator:
             no_html=eff_no_html,
             progress_callback=progress_callback,
             total_rounds=eff_total_rounds,
+            lang=eff_lang,
         )
 
         pareto_candidates, best_cand = self.compute_pareto_frontier(
@@ -1061,9 +1106,12 @@ class MAPOrchestrator:
                 "n_viable": n_viable_now,
                 "n_total": len(campaign.cell_results),
                 "progress_fraction": min(1.0, (next_round + 1) / eff_total_rounds),
-                "message": (
-                    f"Round {next_round} complete: {len(campaign.cell_results)} cumulative cells "
-                    f"({len(pareto_candidates)} Pareto-optimal)."
+                "message": get_text(
+                    "orch_msg_round_complete",
+                    lang=eff_lang,
+                    round_num=next_round,
+                    total=len(campaign.cell_results),
+                    pareto=len(pareto_candidates),
                 ),
             },
         )
@@ -1107,6 +1155,7 @@ class MAPOrchestrator:
         kernel_factory: Optional[Callable[[int], Any]] = None,
         progress_callback: Optional[ProgressCallback] = None,
         *,
+        lang: str = "en",
         config: Optional[CampaignConfig] = None,
     ) -> CampaignResult:
         """
@@ -1152,6 +1201,7 @@ class MAPOrchestrator:
                 min_dist_norm=min_dist_norm,
                 kernel_factory=kernel_factory,
                 progress_callback=progress_callback,
+                lang=lang,
             )
         )
 
@@ -1211,6 +1261,7 @@ class MAPOrchestrator:
                 kernel_factory=cfg.kernel_factory,
                 progress_callback=cfg.progress_callback,
                 total_rounds=cfg.max_iterations,
+                lang=cfg.lang,
             )
 
         emit_progress(
@@ -1225,9 +1276,12 @@ class MAPOrchestrator:
                 "best_sample_id": campaign.best_sample_id,
                 "best_score": campaign.best_candidate.performance_score if campaign.best_candidate else None,
                 "progress_fraction": 1.0,
-                "message": (
-                    f"Campaign {campaign.campaign_id} finished: {len(campaign.cell_results)} cells "
-                    f"across {campaign.total_iterations} round(s)."
+                "message": get_text(
+                    "orch_msg_campaign_complete",
+                    lang=cfg.lang,
+                    campaign_id=campaign.campaign_id,
+                    total_cells=len(campaign.cell_results),
+                    total_iterations=campaign.total_iterations,
                 ),
             },
         )

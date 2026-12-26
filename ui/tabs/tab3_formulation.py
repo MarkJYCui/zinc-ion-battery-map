@@ -58,6 +58,9 @@ from ui.services.bo_ledger import (
     build_bo_candidates_table_rows,
     build_ot2_dispensing_rows,
     build_ot2_vial_meta,
+    format_bo_status_label,
+    get_bo_profile_column_label,
+    refresh_plan_prose_for_lang,
 )
 from ui.state import _on_step2_target_salt_change, build_tab3_plan_signature
 from ui.tabs.shared import (
@@ -172,8 +175,9 @@ def _render_tab3_ot2_dispensing_section(
     infeasible_vials = [v for v in schedule.vials if not getattr(v, "is_feasible", True)]
     _render_ot2_dispensing_alerts(anchor, schedule, infeasible_vials)
 
+    cur_lang = get_current_lang()
     render_section_title(tr("sec_ot2_protocol"))
-    vial_records = build_ot2_dispensing_rows(plan, schedule, vial_meta)
+    vial_records = build_ot2_dispensing_rows(plan, schedule, vial_meta, lang=cur_lang)
     sched_h = max(175, min(380, 42 + len(vial_records) * 35))
     st.dataframe(
         pd.DataFrame(vial_records),
@@ -187,7 +191,6 @@ def _render_tab3_ot2_dispensing_section(
     )
 
     render_section_title(tr("sec_deck_layout"))
-    cur_lang = get_current_lang()
     rack_disp = (
         tr("rack_24")
         if schedule.rack_format == "24-vial rack"
@@ -238,6 +241,7 @@ def _render_tab3_ledger_io_controls(
                     filename=up_results.name,
                     existing_obs=synced_obs,
                     profile=bo_objective_profile,
+                    lang=get_current_lang(),
                 )
                 ss["bo_campaign_ledger"] = updated_obs
                 ss["_bo_ledger_last_synced_digest"] = None
@@ -289,8 +293,11 @@ def _render_tab3_bo_suggestions_panel(
     active_constraints: FormulationConstraints,
 ) -> None:
     """Render latest proposed BO candidates rationale table and interactive 2D GP/acquisition contour."""
+    cur_lang = get_current_lang()
     col1_key, col1_lbl = col_specs[0][0], col_specs[0][1]
     col2_key, col2_lbl = col_specs[1][0], col_specs[1][1]
+    col1_disp = get_bo_profile_column_label(col1_key, lang=cur_lang, default_label=col1_lbl)
+    col2_disp = get_bo_profile_column_label(col2_key, lang=cur_lang, default_label=col2_lbl)
 
     st.markdown("---")
     st.markdown(f"**{escape_html(tr('tab3_bo_suggestions_title'))}** (Round {last_diag.iteration_round})")
@@ -299,7 +306,7 @@ def _render_tab3_bo_suggestions_panel(
         st.info(tr("tab3_cold_start_notice", viable=last_diag.n_observations_viable, needed=3))
 
     if last_diag.candidates:
-        cand_rows = build_bo_candidates_table_rows(last_diag, schedule, col_specs)
+        cand_rows = build_bo_candidates_table_rows(last_diag, schedule, col_specs, lang=cur_lang)
         st.dataframe(
             pd.DataFrame(cand_rows),
             hide_index=True,
@@ -323,9 +330,9 @@ def _render_tab3_bo_suggestions_panel(
         layer_opts = ["acquisition", f"mu:{col1_key}", f"sigma:{col1_key}", f"mu:{col2_key}", "p_viable"]
         layer_lbls = {
             "acquisition": tr("bo_layer_acquisition"),
-            f"mu:{col1_key}": f"μ({col1_lbl})",
-            f"sigma:{col1_key}": f"σ({col1_lbl})",
-            f"mu:{col2_key}": f"μ({col2_lbl})",
+            f"mu:{col1_key}": f"μ({col1_disp})",
+            f"sigma:{col1_key}": f"σ({col1_disp})",
+            f"mu:{col2_key}": f"μ({col2_disp})",
             "p_viable": tr("bo_layer_p_viable"),
         }
 
@@ -339,7 +346,6 @@ def _render_tab3_bo_suggestions_panel(
     )
     active_layer = sel_layer_w if sel_layer_w in layer_opts else "acquisition"
 
-    cur_lang = get_current_lang()
     fig_wetlab_bo = create_bo_surface_figure(
         surface_data=last_surf_pack.get("surface_data"),
         observations=synced_obs,
@@ -415,6 +421,7 @@ def _execute_wetlab_bo_suggest_next_batch(
             deck_slot=schedule.ot2_deck_slot,
             objectives=get_default_objectives(bo_objective_profile),
             min_pipette_uL=active_constraints.min_pipette_uL,
+            lang=get_current_lang(),
         )
 
         new_round_plans = list(round_plans) + [next_plan]
@@ -489,29 +496,30 @@ def _render_tab3_ledger_editor(
         ss["_bo_ledger_editor_version"] = int(ss.get("_bo_ledger_editor_version", 0)) + 1
         ss["_bo_ledger_last_synced_digest"] = cur_digest
 
+    cur_lang = get_current_lang()
     editor_ver = int(ss.get("_bo_ledger_editor_version", 0))
-    _, col1_lbl, col1_fmt, _ = col_specs[0]
-    _, col2_lbl, col2_fmt, _ = col_specs[1]
+    col1_key, col1_default_lbl, col1_fmt, _ = col_specs[0]
+    col2_key, col2_default_lbl, col2_fmt, _ = col_specs[1]
+    col1_disp = get_bo_profile_column_label(col1_key, lang=cur_lang, default_label=col1_default_lbl)
+    col2_disp = get_bo_profile_column_label(col2_key, lang=cur_lang, default_label=col2_default_lbl)
     editor_col_config = {
-        "sample_id": st.column_config.TextColumn("Sample ID", width="small"),
-        "vial_id": st.column_config.TextColumn("Vial", width="small"),
-        "iteration_round": st.column_config.NumberColumn("Round", min_value=0, step=1, format="%d"),
+        "sample_id": st.column_config.TextColumn(tr("bo_col_sample_id"), width="small"),
+        "vial_id": st.column_config.TextColumn(tr("bo_col_vial"), width="small"),
+        "iteration_round": st.column_config.NumberColumn(tr("bo_col_round"), min_value=0, step=1, format="%d"),
         "additive_conc_mM": st.column_config.NumberColumn(f"{anchor.additive_name} (mM)", min_value=0.0, format="%.3f"),
         "salt_conc_M": st.column_config.NumberColumn(
             f"{format_chem_formula(selected_target_salt)} (M)",
             min_value=0.0,
             format="%.3f",
         ),
-        col1_lbl: st.column_config.NumberColumn(col1_lbl, format=col1_fmt),
-        col2_lbl: st.column_config.NumberColumn(col2_lbl, format=col2_fmt),
+        col1_key: st.column_config.NumberColumn(col1_disp, format=col1_fmt),
+        col2_key: st.column_config.NumberColumn(col2_disp, format=col2_fmt),
         "status": st.column_config.SelectboxColumn(
-            "Status",
+            tr("bo_col_status"),
             options=_BO_LEDGER_STATUS_CHOICES,
+            format_func=lambda s: format_bo_status_label(str(s), lang=cur_lang),
             required=True,
-            help=(
-                "Cell outcome: pending_cycling, viable, shorted (Cycle-1 shorts auto-mask overpotential), "
-                "soft_short, passivated, or right_censored (survivor L ≥ T_max)."
-            ),
+            help=tr("bo_col_status_help"),
         ),
     }
 
@@ -1107,6 +1115,7 @@ def _sync_tab3_formulation_plan(
     plan_key = "demo_formulation_plan" if ctx.is_demo else "custom_formulation_plan"
     sched_key = "demo_dispensing_schedule" if ctx.is_demo else "custom_dispensing_schedule"
     sig_key = "_demo_tab3_plan_sig" if ctx.is_demo else "_custom_tab3_plan_sig"
+    lang_sig_key = f"{sig_key}_lang"
 
     plan: Optional[DoEPlan] = st.session_state.get(plan_key) or st.session_state.get("extracted_formulation_plan")
     schedule: Optional[DispensingSchedule] = (
@@ -1147,12 +1156,24 @@ def _sync_tab3_formulation_plan(
         desired_plan_sig=desired_plan_sig,
     )
     if demo_camp_reused:
+        if st.session_state.get(lang_sig_key) != ctx.cur_lang:
+            refresh_plan_prose_for_lang(reused_plan, reused_anchor, ctx.cur_lang)
+            st.session_state[lang_sig_key] = ctx.cur_lang
         return reused_plan, reused_sched, reused_anchor
 
+    lang_changed = st.session_state.get(lang_sig_key) != ctx.cur_lang
+    has_multiround_bo = (not ctx.is_demo) and len(st.session_state.get("bo_round_plans") or []) > 1
     needs_resync = bool(active_add_for_sig) and (
-        plan is None or schedule is None or anchor is None or st.session_state.get(sig_key) != desired_plan_sig
+        plan is None
+        or schedule is None
+        or anchor is None
+        or st.session_state.get(sig_key) != desired_plan_sig
+        or (lang_changed and not has_multiround_bo)
     )
     if not needs_resync:
+        if lang_changed and has_multiround_bo:
+            refresh_plan_prose_for_lang(plan, anchor, ctx.cur_lang)
+            st.session_state[lang_sig_key] = ctx.cur_lang
         return plan, schedule, anchor
 
     prev_unit_warn, prev_pub_unit, prev_unspec, prev_reported = _extract_preserved_anchor_metadata(
@@ -1180,6 +1201,7 @@ def _sync_tab3_formulation_plan(
             reported_in_file=prev_reported,
             published_unit=prev_pub_unit,
             unit_conversion_warning=prev_unit_warn,
+            lang=ctx.cur_lang,
         )
         if ctx.is_demo:
             st.session_state["demo_formulation_plan"] = plan
@@ -1187,6 +1209,7 @@ def _sync_tab3_formulation_plan(
         else:
             _update_custom_ledger_after_resync(plan, schedule, anchor, selected_target_salt)
         st.session_state[sig_key] = desired_plan_sig
+        st.session_state[lang_sig_key] = ctx.cur_lang
     except Exception as sync_exc:
         logger.exception("Tab 3 formulation sync failed")
         st.error(f"Unable to synchronize formulation plan & OT-2 schedule: {sync_exc}")

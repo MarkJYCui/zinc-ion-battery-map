@@ -97,7 +97,7 @@ def _render_tab1_bo_diagnostics_studio() -> None:
     with col_m3:
         st.metric(
             tr("bo_lengthscales_label"),
-            _format_lengthscales(ls_map),
+            _format_lengthscales(ls_map, lang=get_current_lang()),
         )
 
     layer_labels = {
@@ -179,6 +179,7 @@ def _build_demo_campaign_config(
         enforce_stock_balance=ctx.bo_enforce_stock_balance,
         enforce_min_pipette=ctx.bo_enforce_min_pipette,
         progress_callback=progress_callback,
+        lang=ctx.cur_lang,
     )
 
 
@@ -186,6 +187,8 @@ def _make_bo_progress_callback(
     status_box: Any,
     progress_bar: Any,
 ) -> Callable[[int, int, Dict[str, Any]], None]:
+    cur_lang = get_current_lang()
+
     def _on_bo_progress(round_idx: int, total_rounds: int, event: Dict[str, Any]) -> None:
         frac = float(event.get("progress_fraction", 0.05) or 0.05)
         frac = min(max(frac, 0.01), 0.99)
@@ -199,7 +202,7 @@ def _make_bo_progress_callback(
         elif phase == "formulation" and stage == "start":
             status_box.write(f"🧪 {msg}")
         elif phase == "bo_propose" and stage == "complete":
-            ls_txt = _format_lengthscales(event.get("gp_lengthscales"))
+            ls_txt = _format_lengthscales(event.get("gp_lengthscales"), lang=cur_lang)
             hv_txt = _fmt_metric(event.get("pareto_hypervolume"), ".1f")
             best_txt = _fmt_metric(event.get("best_viable_score"), ".2f")
             acq_txt = str(event.get("acquisition_function") or event.get("al_strategy") or "BO")

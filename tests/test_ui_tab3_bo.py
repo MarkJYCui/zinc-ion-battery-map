@@ -569,8 +569,8 @@ def test_tab3_zview_eis_bo_profile_manual_csv_xlsx_suggestion_and_snapshot_round
     assert n_xlsx == 1
 
     ed_df = _ledger_to_editor_dataframe(ledger, profile="EIS")
-    assert "Rct·A (Ω·cm²)" in ed_df.columns and "Rs·A (Ω·cm²)" in ed_df.columns
-    assert ed_df["Rct·A (Ω·cm²)"].notna().all()
+    assert "asr_rct_ohm_cm2" in ed_df.columns and "asr_rs_ohm_cm2" in ed_df.columns
+    assert ed_df["asr_rct_ohm_cm2"].notna().all()
 
     # 4. BO suggestion + 2D surrogate surface under "EIS" objective profile
     constraints = _build_tab3_active_constraints(plan_r0, sched_r0, True, True)
