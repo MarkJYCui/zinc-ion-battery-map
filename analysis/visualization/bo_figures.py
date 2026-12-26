@@ -21,6 +21,7 @@ from analysis.visualization.common import (
     is_finite_num,
 )
 from core.formulation_utils import compute_polytope_vertices
+from localization import get_text
 from models import (
     BOCandidateSuggestion,
     FormulatedCellResult,
@@ -33,12 +34,12 @@ from orchestration.scoring import compute_observations_hypervolume
 logger = logging.getLogger(__name__)
 
 _OBS_STATUS_STYLES: Dict[str, Dict[str, Any]] = {
-    "viable": {"label": "Viable", "color": "#10b981", "symbol": "circle", "size": 10},
-    "right_censored": {"label": "Right-Censored (Survivor)", "color": "#0ea5e9", "symbol": "triangle-right", "size": 12},
-    "shorted": {"label": "Shorted", "color": "#ef4444", "symbol": "x", "size": 11},
-    "passivated": {"label": "Passivated", "color": "#f59e0b", "symbol": "diamond", "size": 11},
-    "failed": {"label": "Failed", "color": "#dc2626", "symbol": "x", "size": 10},
-    "pending_cycling": {"label": "Pending Cycling", "color": "#94a3b8", "symbol": "circle-open", "size": 9},
+    "viable": {"label": "Viable", "label_key": "fig_bo_status_viable", "color": "#10b981", "symbol": "circle", "size": 10},
+    "right_censored": {"label": "Right-Censored (Survivor)", "label_key": "fig_bo_status_right_censored", "color": "#0ea5e9", "symbol": "triangle-right", "size": 12},
+    "shorted": {"label": "Shorted", "label_key": "fig_bo_status_shorted", "color": "#ef4444", "symbol": "x", "size": 11},
+    "passivated": {"label": "Passivated", "label_key": "fig_bo_status_passivated", "color": "#f59e0b", "symbol": "diamond", "size": 11},
+    "failed": {"label": "Failed", "label_key": "fig_bo_status_failed", "color": "#dc2626", "symbol": "x", "size": 10},
+    "pending_cycling": {"label": "Pending Cycling", "label_key": "fig_bo_status_pending_cycling", "color": "#94a3b8", "symbol": "circle-open", "size": 9},
 }
 
 _MAXIMIZE_PREF_KEYS: Tuple[str, ...] = (
@@ -80,10 +81,21 @@ def _pick_surface_objective(
     return keys[0] if keys else None
 
 
+def _format_bo_objective_label(obj_key: str, lang: str = "en") -> str:
+    """Resolve localized display label for a canonical BO objective key."""
+    loc_key = f"fig_bo_obj_{obj_key}"
+    translated = get_text(loc_key, lang=lang)
+    if translated != loc_key:
+        return translated
+    return obj_key.replace("_", " ").title()
+
+
 def _resolve_surface_layer(
     sdata: Dict[str, Any],
     layer: str,
     objective_name: Optional[str],
+    *,
+    lang: str = "en",
 ) -> Tuple[Optional[np.ndarray[Any, Any]], str, Union[str, List[Any]], Optional[float], Optional[float], str]:
     mu_map = sdata.get("mu") or {}
     sigma_map = sdata.get("sigma") or {}
@@ -92,11 +104,25 @@ def _resolve_surface_layer(
 
     if layer_l == "acquisition":
         z_raw = np.asarray(sdata["acquisition"], dtype=float) if sdata.get("acquisition") is not None else None
-        return z_raw, "Acquisition α_feas(x)", "Viridis", None, None, "BO Acquisition Landscape α_feas(x)"
+        return (
+            z_raw,
+            get_text("fig_bo_cbar_acquisition", lang=lang),
+            "Viridis",
+            None,
+            None,
+            get_text("fig_bo_title_acquisition", lang=lang),
+        )
 
     if layer_l == "p_viable":
         z_raw = np.asarray(sdata["p_viable"], dtype=float) if sdata.get("p_viable") is not None else None
-        return z_raw, "P(viable | x)", "RdYlGn", 0.0, 1.0, "Viability Classifier Surface P(viable | x)"
+        return (
+            z_raw,
+            get_text("fig_bo_cbar_p_viable", lang=lang),
+            "RdYlGn",
+            0.0,
+            1.0,
+            get_text("fig_bo_title_p_viable", lang=lang),
+        )
 
     if layer_l.startswith("mu:") or layer_l in ("lifespan_mu", "mu"):
         obj_k = (
@@ -105,9 +131,23 @@ def _resolve_surface_layer(
             else _pick_surface_objective(objective_name, mu_map, sigma_map, obj_dirs, _MAXIMIZE_PREF_KEYS, "maximize")
         )
         if obj_k and obj_k in mu_map:
-            label_k = obj_k.replace("_", " ").title()
-            return np.asarray(mu_map[obj_k], dtype=float), f"μ({label_k})", "Viridis", None, None, f"GP Posterior Mean — {label_k}"
-        return None, "Lifespan μ (h)", "Viridis", None, None, "GP Posterior Mean (Surrogate Pending)"
+            label_k = _format_bo_objective_label(obj_k, lang=lang)
+            return (
+                np.asarray(mu_map[obj_k], dtype=float),
+                f"μ({label_k})",
+                "Viridis",
+                None,
+                None,
+                get_text("fig_bo_title_gp_mean", lang=lang, label=label_k),
+            )
+        return (
+            None,
+            get_text("fig_bo_cbar_lifespan_mu_pending", lang=lang),
+            "Viridis",
+            None,
+            None,
+            get_text("fig_bo_title_gp_mean_pending", lang=lang),
+        )
 
     if layer_l.startswith("sigma:") or layer_l in ("lifespan_sigma", "sigma"):
         obj_k = (
@@ -116,9 +156,23 @@ def _resolve_surface_layer(
             else _pick_surface_objective(objective_name, mu_map, sigma_map, obj_dirs, _MAXIMIZE_PREF_KEYS, "maximize")
         )
         if obj_k and obj_k in sigma_map:
-            label_k = obj_k.replace("_", " ").title()
-            return np.asarray(sigma_map[obj_k], dtype=float), f"σ({label_k})", "Cividis", None, None, f"GP Epistemic Uncertainty — {label_k}"
-        return None, "Uncertainty σ", "Cividis", None, None, "GP Epistemic Uncertainty (Surrogate Pending)"
+            label_k = _format_bo_objective_label(obj_k, lang=lang)
+            return (
+                np.asarray(sigma_map[obj_k], dtype=float),
+                f"σ({label_k})",
+                "Cividis",
+                None,
+                None,
+                get_text("fig_bo_title_gp_uncertainty", lang=lang, label=label_k),
+            )
+        return (
+            None,
+            get_text("fig_bo_cbar_uncertainty_pending", lang=lang),
+            "Cividis",
+            None,
+            None,
+            get_text("fig_bo_title_gp_uncertainty_pending", lang=lang),
+        )
 
     if layer_l in ("overpotential_mu", "overpotential_sigma"):
         is_sig = layer_l.endswith("sigma")
@@ -126,14 +180,35 @@ def _resolve_surface_layer(
         source_map = sigma_map if is_sig else mu_map
         colorscale = "Cividis" if is_sig else "Plasma_r"
         if obj_k and obj_k in source_map:
-            label_k = obj_k.replace("_", " ").title()
+            label_k = _format_bo_objective_label(obj_k, lang=lang)
             sym = "σ" if is_sig else "μ"
-            kind = "Uncertainty" if is_sig else "Mean"
-            return np.asarray(source_map[obj_k], dtype=float), f"{sym}({label_k})", colorscale, None, None, f"GP Posterior {kind} — {label_k}"
-        return None, "Overpotential (mV)", colorscale, None, None, "GP Overpotential Surface (Surrogate Pending)"
+            title_key = "fig_bo_title_gp_post_uncertainty" if is_sig else "fig_bo_title_gp_mean"
+            return (
+                np.asarray(source_map[obj_k], dtype=float),
+                f"{sym}({label_k})",
+                colorscale,
+                None,
+                None,
+                get_text(title_key, lang=lang, label=label_k),
+            )
+        return (
+            None,
+            get_text("fig_bo_cbar_overpotential_pending", lang=lang),
+            colorscale,
+            None,
+            None,
+            get_text("fig_bo_title_overpotential_pending", lang=lang),
+        )
 
     z_raw = np.asarray(sdata["acquisition"], dtype=float) if sdata.get("acquisition") is not None else None
-    return z_raw, "Acquisition α_feas(x)", "Viridis", None, None, "Bayesian Optimization Acquisition Landscape"
+    return (
+        z_raw,
+        get_text("fig_bo_cbar_acquisition", lang=lang),
+        "Viridis",
+        None,
+        None,
+        get_text("fig_bo_title_acquisition_fallback", lang=lang),
+    )
 
 
 def _add_surface_contour_trace(
@@ -146,6 +221,8 @@ def _add_surface_contour_trace(
     colorscale: Union[str, List[Any]],
     zmin: Optional[float],
     zmax: Optional[float],
+    *,
+    lang: str = "en",
 ) -> None:
     if z_raw is None or len(add_grid) == 0 or len(salt_grid) == 0 or z_raw.size == 0:
         return
@@ -156,6 +233,8 @@ def _add_surface_contour_trace(
         [float(v) if math.isfinite(float(v)) else None for v in row]
         for row in z_plot
     ]
+    add_lbl = esc(get_text("fig_bo_hover_additive", lang=lang))
+    salt_lbl = esc(get_text("fig_bo_hover_salt", lang=lang))
     contour_kwargs: Dict[str, Any] = dict(
         x=add_grid.tolist(),
         y=salt_grid.tolist(),
@@ -167,9 +246,9 @@ def _add_surface_contour_trace(
         connectgaps=False,
         name=cbar_title,
         hovertemplate=(
-            "Additive: %{x:.2f} mM<br>"
-            "Salt: %{y:.2f} M<br>"
-            f"{cbar_title}: %{{z:.3g}}<extra></extra>"
+            f"{add_lbl}: %{{x:.2f}} mM<br>"
+            f"{salt_lbl}: %{{y:.2f}} M<br>"
+            f"{esc(cbar_title)}: %{{z:.3g}}<extra></extra>"
         ),
     )
     if zmin is not None and zmax is not None:
@@ -178,7 +257,12 @@ def _add_surface_contour_trace(
     fig.add_trace(go.Contour(**contour_kwargs))
 
 
-def _add_polytope_overlay(fig: go.Figure, constraints: Optional[FormulationConstraints]) -> None:
+def _add_polytope_overlay(
+    fig: go.Figure,
+    constraints: Optional[FormulationConstraints],
+    *,
+    lang: str = "en",
+) -> None:
     """Overlay linear stock-volume + 5 uL feasibility polytope outline with narrowed logging."""
     if constraints is None:
         return
@@ -202,7 +286,7 @@ def _add_polytope_overlay(fig: go.Figure, constraints: Optional[FormulationConst
         x=poly_x,
         y=poly_y,
         mode="lines",
-        name="Feasible Polytope (Stock + Pipette)",
+        name=get_text("fig_bo_polytope_legend", lang=lang),
         line=dict(color="#38bdf8", width=2.2, dash="dash"),
         hoverinfo="skip",
     ))
@@ -241,7 +325,20 @@ def _add_observation_traces(
     fig: go.Figure,
     observations: Optional[Sequence[Union[OptimizationObservation, FormulatedCellResult, Dict[str, Any]]]],
     x_candidates: List[float],
+    *,
+    lang: str = "en",
 ) -> None:
+    status_labels = {
+        k: get_text(str(style["label_key"]), lang=lang)
+        for k, style in _OBS_STATUS_STYLES.items()
+    }
+    sample_fb = get_text("fig_bo_sample_fallback", lang=lang)
+    add_lbl = esc(get_text("fig_bo_hover_additive", lang=lang))
+    salt_lbl = esc(get_text("fig_bo_hover_salt", lang=lang))
+    status_lbl = esc(get_text("fig_bo_hover_status", lang=lang))
+    score_lbl = esc(get_text("fig_bo_hover_score", lang=lang))
+    na_masked = esc(get_text("fig_bo_na_masked", lang=lang))
+
     grouped: Dict[str, Dict[str, List[Any]]] = {
         k: {"x": [], "y": [], "text": []} for k in _OBS_STATUS_STYLES
     }
@@ -257,19 +354,21 @@ def _add_observation_traces(
         x_candidates.append(x_f)
 
         bucket = _classify_observation_bucket(o_dict)
-        sid = esc(o_dict.get("sample_id") or "Sample")
+        sid = esc(o_dict.get("sample_id") or sample_fb)
         rnd = o_dict.get("iteration_round", 0)
+        rnd_txt = esc(get_text("fig_round_label", lang=lang, rnd=rnd))
         objs = o_dict.get("objectives") or {}
         obj_parts = [
-            f"{ok}: {fmt_num(ov, '.2f') if ov is not None else 'N/A (masked)'}"
+            f"{esc(_format_bo_objective_label(str(ok), lang=lang))}: "
+            f"{fmt_num(ov, '.2f') if ov is not None else na_masked}"
             for ok, ov in objs.items()
         ]
         score_str = fmt_num(o_dict.get("performance_score"), ".3f")
         hover = (
-            f"<b>{sid}</b> (Round {rnd})<br>"
-            f"Additive: {x_f:.2f} mM | Salt: {y_f:.2f} M<br>"
-            f"Status: {_OBS_STATUS_STYLES[bucket]['label']}<br>"
-            f"Score: {score_str}"
+            f"<b>{sid}</b> ({rnd_txt})<br>"
+            f"{add_lbl}: {x_f:.2f} mM | {salt_lbl}: {y_f:.2f} M<br>"
+            f"{status_lbl}: {esc(status_labels[bucket])}<br>"
+            f"{score_lbl}: {score_str}"
             + (f"<br>{'<br>'.join(obj_parts)}" if obj_parts else "")
         )
         grouped[bucket]["x"].append(x_f)
@@ -284,7 +383,7 @@ def _add_observation_traces(
             x=pts["x"],
             y=pts["y"],
             mode="markers",
-            name=style["label"],
+            name=status_labels[bucket],
             text=pts["text"],
             hovertemplate="%{text}<extra></extra>",
             marker=dict(
@@ -300,10 +399,17 @@ def _add_next_batch_trace(
     fig: go.Figure,
     next_batch: Optional[Sequence[Union[FormulationPoint, BOCandidateSuggestion, Dict[str, Any]]]],
     x_candidates: List[float],
+    *,
+    lang: str = "en",
 ) -> None:
     batch_x: List[float] = []
     batch_y: List[float] = []
     batch_hover: List[str] = []
+    cand_fb = get_text("fig_bo_candidate_fallback", lang=lang)
+    add_lbl = esc(get_text("fig_bo_hover_additive", lang=lang))
+    salt_lbl = esc(get_text("fig_bo_hover_salt", lang=lang))
+    p_viab_lbl = esc(get_text("fig_bo_hover_p_viable", lang=lang))
+    acq_lbl = esc(get_text("fig_bo_hover_acquisition", lang=lang))
 
     for cand in next_batch or []:
         if isinstance(cand, (FormulationPoint, BOCandidateSuggestion)):
@@ -321,20 +427,22 @@ def _add_next_batch_trace(
         batch_x.append(cx_f)
         batch_y.append(cy_f)
 
-        sid = esc(cd.get("sample_id") or "Candidate")
-        lines = [f"<b>Proposed: {sid}</b>", f"Additive: {cx_f:.2f} mM | Salt: {cy_f:.2f} M"]
+        raw_sid = str(cd.get("sample_id") or cand_fb)
+        prop_hdr = esc(get_text("fig_bo_hover_proposed", lang=lang, sid=raw_sid))
+        lines = [f"<b>{prop_hdr}</b>", f"{add_lbl}: {cx_f:.2f} mM | {salt_lbl}: {cy_f:.2f} M"]
         p_means = cd.get("predicted_means") or {}
         p_stds = cd.get("predicted_stds") or {}
         for pk, pm in p_means.items():
             ps = p_stds.get(pk)
+            pk_lbl = esc(_format_bo_objective_label(str(pk), lang=lang))
             if is_finite_num(pm) and is_finite_num(ps):
-                lines.append(f"{pk}: {float(pm):.2f} ± {float(ps):.2f}")
+                lines.append(f"{pk_lbl}: {float(pm):.2f} ± {float(ps):.2f}")
             elif is_finite_num(pm):
-                lines.append(f"{pk}: {float(pm):.2f}")
+                lines.append(f"{pk_lbl}: {float(pm):.2f}")
         if is_finite_num(cd.get("viability_probability")):
-            lines.append(f"P(viable): {float(cd['viability_probability']):.2%}")
+            lines.append(f"{p_viab_lbl}: {float(cd['viability_probability']):.2%}")
         if is_finite_num(cd.get("acquisition_value")):
-            lines.append(f"Acquisition: {float(cd['acquisition_value']):.4g}")
+            lines.append(f"{acq_lbl}: {float(cd['acquisition_value']):.4g}")
         batch_hover.append("<br>".join(lines))
 
     if batch_x:
@@ -342,7 +450,7 @@ def _add_next_batch_trace(
             x=batch_x,
             y=batch_y,
             mode="markers",
-            name="Proposed Next Batch (BO)",
+            name=get_text("fig_bo_next_batch_legend", lang=lang),
             text=batch_hover,
             hovertemplate="%{text}<extra></extra>",
             marker=dict(
@@ -358,6 +466,8 @@ def _add_esol_ceiling_marker(
     fig: go.Figure,
     constraints: Optional[FormulationConstraints],
     x_candidates: Sequence[float],
+    *,
+    lang: str = "en",
 ) -> None:
     if (
         constraints is None
@@ -373,7 +483,7 @@ def _add_esol_ceiling_marker(
             line_dash="dot",
             line_color="#f97316",
             line_width=2,
-            annotation_text=f"ESOL 80% Cap ({esol_cap:.1f} mM)",
+            annotation_text=get_text("fig_esol_cap_vline", lang=lang, cap=esol_cap),
             annotation_position="top left",
         )
     else:
@@ -385,7 +495,7 @@ def _add_esol_ceiling_marker(
             xanchor="right",
             yanchor="top",
             showarrow=False,
-            text=f"ESOL 80% Cap: {esol_cap:.0f} mM (high headroom)",
+            text=get_text("fig_esol_cap_headroom", lang=lang, cap=esol_cap),
             bgcolor="rgba(249, 115, 22, 0.16)",
             bordercolor="#f97316",
             borderwidth=1,
@@ -403,6 +513,7 @@ def create_bo_surface_figure(
     objective_name: Optional[str] = None,
     title: Optional[str] = None,
     height: int = 480,
+    lang: str = "en",
 ) -> go.Figure:
     """Render a theme-agnostic 2D GP Surrogate & Acquisition Surface (`Additive mM x Salt M`)."""
     fig = go.Figure()
@@ -414,10 +525,12 @@ def create_bo_surface_figure(
     feas_arr = np.asarray(feas_mask, dtype=bool) if feas_mask is not None else None
 
     z_raw, cbar_title, colorscale, zmin, zmax, default_title = _resolve_surface_layer(
-        sdata, layer, objective_name
+        sdata, layer, objective_name, lang=lang
     )
-    _add_surface_contour_trace(fig, add_grid, salt_grid, z_raw, feas_arr, cbar_title, colorscale, zmin, zmax)
-    _add_polytope_overlay(fig, constraints)
+    _add_surface_contour_trace(
+        fig, add_grid, salt_grid, z_raw, feas_arr, cbar_title, colorscale, zmin, zmax, lang=lang
+    )
+    _add_polytope_overlay(fig, constraints, lang=lang)
 
     x_candidates: List[float] = []
     if len(add_grid) > 0:
@@ -425,13 +538,13 @@ def create_bo_surface_figure(
     if constraints is not None:
         x_candidates.extend([float(constraints.additive_min_mM), float(constraints.effective_additive_max_mM)])
 
-    _add_observation_traces(fig, observations, x_candidates)
-    _add_next_batch_trace(fig, next_batch, x_candidates)
-    _add_esol_ceiling_marker(fig, constraints, x_candidates)
+    _add_observation_traces(fig, observations, x_candidates, lang=lang)
+    _add_next_batch_trace(fig, next_batch, x_candidates, lang=lang)
+    _add_esol_ceiling_marker(fig, constraints, x_candidates, lang=lang)
 
     if len(fig.data) == 0:
         fig.add_annotation(
-            text="No BO surrogate surface or observations available yet.",
+            text=get_text("fig_bo_surface_empty", lang=lang),
             xref="paper",
             yref="paper",
             x=0.5,
@@ -443,8 +556,8 @@ def create_bo_surface_figure(
     return apply_theme_agnostic_layout(
         fig,
         title=title or default_title,
-        xaxis=dict(title="Additive Concentration (mM)", automargin=True),
-        yaxis=dict(title="Electrolyte Salt Concentration (M)", automargin=True),
+        xaxis=dict(title=get_text("fig_bo_xaxis_additive", lang=lang), automargin=True),
+        yaxis=dict(title=get_text("fig_bo_yaxis_salt", lang=lang), automargin=True),
         height=height,
         margin=dict(l=60, r=30, t=55, b=95),
         legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5),
@@ -567,14 +680,16 @@ def _build_convergence_annotations(
     cum_best_scores: Sequence[Optional[float]],
     round_censored_counts: Dict[int, int],
     round_failed_counts: Dict[int, int],
+    *,
+    lang: str = "en",
 ) -> List[Dict[str, Any]]:
     annotations: List[Dict[str, Any]] = []
     for idx, r in enumerate(sorted_rounds):
         tags: List[str] = []
         if round_censored_counts.get(r, 0) > 0:
-            tags.append(f"{round_censored_counts[r]} censored")
+            tags.append(get_text("fig_bo_conv_censored_tag", lang=lang, count=round_censored_counts[r]))
         if round_failed_counts.get(r, 0) > 0:
-            tags.append(f"{round_failed_counts[r]} failed")
+            tags.append(get_text("fig_bo_conv_failed_tag", lang=lang, count=round_failed_counts[r]))
         if not tags:
             continue
         y_anchor = cum_hvs[idx]
@@ -608,15 +723,20 @@ def create_bo_convergence_figure(
     history: Optional[Sequence[Dict[str, Any]]] = None,
     title: Optional[str] = None,
     height: int = 420,
+    lang: str = "en",
 ) -> go.Figure:
     """Render theme-agnostic BO convergence chart tracking cumulative HV & Best Viable Merit."""
     fig = go.Figure()
+    xaxis_title = get_text("fig_bo_conv_xaxis", lang=lang)
+    hv_label = get_text("fig_bo_conv_trace_hv", lang=lang)
+    best_label = get_text("fig_bo_conv_trace_best", lang=lang)
+
     sorted_rounds, obs_by_round, hv_by_round, score_by_round = _collect_convergence_inputs(
         observations, hypervolume_history, history
     )
     if not sorted_rounds:
         fig.add_annotation(
-            text="No completed BO optimization rounds available yet.",
+            text=get_text("fig_bo_conv_empty", lang=lang),
             xref="paper",
             yref="paper",
             x=0.5,
@@ -626,9 +746,9 @@ def create_bo_convergence_figure(
         )
         return apply_theme_agnostic_layout(
             fig,
-            title=title or "BO Convergence & Pareto Hypervolume",
-            xaxis=dict(title="Optimization Round", automargin=True),
-            yaxis=dict(title="Cumulative Pareto Hypervolume", automargin=True),
+            title=title or get_text("fig_bo_conv_title_empty", lang=lang),
+            xaxis=dict(title=xaxis_title, automargin=True),
+            yaxis=dict(title=hv_label, automargin=True),
             height=height,
             margin=dict(l=60, r=60, t=55, b=80),
         )
@@ -643,7 +763,7 @@ def create_bo_convergence_figure(
             x=round_labels,
             y=cum_hvs,
             mode="lines+markers",
-            name="Cumulative Pareto Hypervolume",
+            name=hv_label,
             line=dict(color="#0ea5e9", width=2.5),
             marker=dict(size=9, symbol="circle"),
             yaxis="y1",
@@ -653,22 +773,28 @@ def create_bo_convergence_figure(
             x=round_labels,
             y=cum_best_scores,
             mode="lines+markers",
-            name="Best Viable Merit Score",
+            name=best_label,
             line=dict(color="#10b981", width=2.5, dash="dash"),
             marker=dict(size=9, symbol="diamond"),
             yaxis="y2",
         ))
 
     annotations = _build_convergence_annotations(
-        sorted_rounds, round_labels, cum_hvs, cum_best_scores, round_censored_counts, round_failed_counts
+        sorted_rounds,
+        round_labels,
+        cum_hvs,
+        cum_best_scores,
+        round_censored_counts,
+        round_failed_counts,
+        lang=lang,
     )
     return apply_theme_agnostic_layout(
         fig,
-        title=title or "BO Convergence: Cumulative Hypervolume & Best Viable Merit",
-        xaxis=dict(title="Optimization Round", automargin=True),
-        yaxis=dict(title="Cumulative Pareto Hypervolume", side="left", automargin=True),
+        title=title or get_text("fig_bo_conv_title", lang=lang),
+        xaxis=dict(title=xaxis_title, automargin=True),
+        yaxis=dict(title=hv_label, side="left", automargin=True),
         yaxis2=dict(
-            title="Best Viable Merit Score",
+            title=best_label,
             overlaying="y",
             side="right",
             showgrid=False,

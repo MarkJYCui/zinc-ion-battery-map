@@ -14,10 +14,24 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeGuard, Union
 import numpy as np
 import plotly.graph_objects as go
 
-from exports.formatting import format_failure_mode as format_failure_mode_label
+from exports.formatting import format_failure_mode as _format_failure_mode_fallback
+from localization import get_text
 
 MAX_PLOT_POINTS = 10000
 _MAX_PLOT_POINTS = MAX_PLOT_POINTS
+
+
+def format_failure_mode_label(mode: Optional[str], lang: str = "en") -> str:
+    """Format raw machine failure mode token into localized publication-grade phrasing."""
+    norm = str(mode or "").strip().lower()
+    if not norm or norm in ("none", "null", "n/a"):
+        loc_none = get_text("failure_none", lang=lang)
+        return loc_none if loc_none != "failure_none" else _format_failure_mode_fallback(mode)
+    loc_key = f"failure_{norm}"
+    localized = get_text(loc_key, lang=lang)
+    if localized != loc_key:
+        return localized
+    return _format_failure_mode_fallback(mode)
 
 
 def esc(val: Any) -> str:

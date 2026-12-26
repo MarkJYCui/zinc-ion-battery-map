@@ -19,7 +19,7 @@ from ui.helpers import (
     persistent_expander,
     safe_float_or_none as _safe_float_or_none,
 )
-from ui.i18n import tr
+from ui.i18n import get_current_lang, tr
 from ui.services.bo_ledger import _build_custom_bo_campaign_result
 from ui.state import (
     cached_campaign_summary_json,
@@ -119,14 +119,12 @@ def _render_tab5_history_and_bo_trace(campaign: CampaignResult, *, is_demo: bool
         history=campaign.history,
         title=tr("bo_convergence_title"),
         height=380,
+        lang=get_current_lang(),
     )
     st.plotly_chart(
         fig_tab5_conv,
         width="stretch",
-        alt=(
-            f"Bayesian optimization convergence chart for {campaign.campaign_id} "
-            f"tracking cumulative Pareto hypervolume and best viable score"
-        ),
+        alt=tr("alt_bo_convergence_tab5", campaign_id=campaign.campaign_id),
     )
 
     if not is_demo and campaign.observations:

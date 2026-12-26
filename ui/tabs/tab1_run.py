@@ -20,7 +20,7 @@ from models import CampaignResult, FormulatedCellResult
 from orchestration.observation_builder import extract_report_observation_fields
 from orchestration.scoring import resolve_active_symmetric_metric
 from ui.helpers import escape_html, fmt_metric as _fmt_metric
-from ui.i18n import format_failure_mode, tr
+from ui.i18n import format_failure_mode, get_current_lang, tr
 from ui.services.bo_ledger import (
     DemoCampaignRunConfig,
     _format_lengthscales,
@@ -118,6 +118,7 @@ def _render_tab1_bo_diagnostics_studio() -> None:
     active_layer = selected_layer if selected_layer in _BO_SURFACE_LAYERS else "acquisition"
 
     latest_candidates = latest_diag.get("candidates") if latest_diag else None
+    cur_lang = get_current_lang()
     col_surf, col_conv = st.columns([1.15, 1.0])
     with col_surf:
         fig_surface = create_bo_surface_figure(
@@ -128,13 +129,15 @@ def _render_tab1_bo_diagnostics_studio() -> None:
             layer=active_layer,
             title=f"{layer_labels.get(active_layer, active_layer)} — {campaign.formulation_plan.additive_name}",
             height=460,
+            lang=cur_lang,
         )
         st.plotly_chart(
             fig_surface,
             width="stretch",
-            alt=(
-                f"2D Gaussian Process {layer_labels.get(active_layer, active_layer)} contour over "
-                f"additive concentration and {campaign.target_salt} salt molarity with feasible polytope and observations"
+            alt=tr(
+                "alt_bo_surface_tab1",
+                layer=layer_labels.get(active_layer, active_layer),
+                salt=campaign.target_salt,
             ),
         )
     with col_conv:
@@ -143,11 +146,12 @@ def _render_tab1_bo_diagnostics_studio() -> None:
             history=campaign.history,
             title=tr("bo_convergence_title"),
             height=460,
+            lang=cur_lang,
         )
         st.plotly_chart(
             fig_conv,
             width="stretch",
-            alt="Cumulative Pareto hypervolume and best viable merit score across closed-loop BO rounds",
+            alt=tr("alt_bo_convergence_tab1"),
         )
 
 
@@ -519,11 +523,12 @@ def _render_evaluated_formulations_section(campaign: CampaignResult) -> None:
             y_label=tr("pareto_y_axis"),
             frontier_label=tr("frontier_top"),
             height=465,
+            lang=get_current_lang(),
         )
         st.plotly_chart(
             fig_pareto,
             width="stretch",
-            alt="Pareto frontier scatter of stable cycling lifespan versus mean overpotential across optimization rounds",
+            alt=tr("alt_pareto_tab1"),
         )
 
 

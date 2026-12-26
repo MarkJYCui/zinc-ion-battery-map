@@ -34,7 +34,7 @@ from ui.helpers import (
     persistent_expander,
     safe_float_or_none as _safe_float_or_none,
 )
-from ui.i18n import format_failure_mode, tr
+from ui.i18n import format_failure_mode, get_current_lang, tr
 from ui.services.bo_ledger import (
     _build_slim_observation_from_report,
     _coerce_ledger_observations,
@@ -829,28 +829,27 @@ def _render_symmetric_panel(
         fail_cyc_str = f" (Cycle {symm.failure_cycle})" if symm.failure_cycle is not None else ""
         st.error(f"⚠️ Failure Detected at {fail_t_num:.1f} h{fail_cyc_str} — {format_failure_mode(m['fail_mode_raw'])}")
 
+    cur_lang = get_current_lang()
     fig_v, fig_cyc = create_symmetric_figures(
         active_report,
         view_mode=view_mode,
         voltage_title=f"{escape_html(tr('chart_voltage_title'))} ({safe_file_src_html})",
         cycle_title=escape_html(tr("chart_overpotential_title")),
-        voltage_trace_name="Cell Potential (V)",
+        lang=cur_lang,
     )
-    fig_v.update_layout(yaxis_title=tr("chart_voltage_y"))
     st.plotly_chart(
         fig_v,
         width="stretch",
         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_symmetric_voltage_profile"}},
-        alt=f"Symmetric cell voltage profile vs time ({t_unit}) for {active_report.file_source}",
+        alt=tr("alt_symm_voltage", t_unit=t_unit, source=active_report.file_source),
     )
 
     if fig_cyc is not None:
-        fig_cyc.update_layout(yaxis_title=tr("chart_overpotential_y"))
         st.plotly_chart(
             fig_cyc,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_symmetric_cycle_metrics"}},
-            alt=f"Cycle-by-cycle stripping/plating overpotential and hysteresis for {active_report.file_source}",
+            alt=tr("alt_symm_cycle", source=active_report.file_source),
         )
 
 
@@ -879,19 +878,18 @@ def _render_asymmetric_panel(
     for w_msg in asymm.warnings or []:
         st.warning(f"⚠️ {w_msg}")
 
+    cur_lang = get_current_lang()
     fig_v, fig_as, _ = create_asymmetric_figures(
         active_report,
         voltage_title=f"{escape_html(tr('chart_voltage_title'))} ({safe_file_src_html})",
-        ce_title="Coulombic Efficiency vs Cycle Number",
-        voltage_trace_name="Cell Potential (V)",
+        lang=cur_lang,
     )
     if d is not None and d.voltage_v:
-        fig_v.update_layout(yaxis_title=tr("chart_voltage_y"))
         st.plotly_chart(
             fig_v,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_asymmetric_voltage_profile"}},
-            alt=f"Asymmetric half-cell plating and stripping voltage profile for {active_report.file_source}",
+            alt=tr("alt_asym_voltage", source=active_report.file_source),
         )
 
     if fig_as is not None:
@@ -899,7 +897,7 @@ def _render_asymmetric_panel(
             fig_as,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_asymmetric_ce_profile"}},
-            alt=f"Asymmetric cell Coulombic efficiency vs cycle number for {active_report.file_source}",
+            alt=tr("alt_asym_ce", source=active_report.file_source),
         )
 
 
@@ -932,34 +930,28 @@ def _render_full_cell_panel(
     for w_msg in fc.warnings or []:
         st.warning(f"⚠️ {w_msg}")
 
+    cur_lang = get_current_lang()
     is_summary = bool(d.metadata.get("is_cycle_summary", False)) if (d is not None and isinstance(d.metadata, dict)) else True
     fig_fc, fig_v = create_full_cell_figures(
         active_report,
         capacity_title=f"{escape_html(tr('fc_chart_title'))} ({safe_file_src_html})",
-        voltage_title=f"Full Cell Galvanostatic Voltage vs Time ({safe_file_src_html})",
-        capacity_trace_name=tr("fc_trace_capacity"),
-        ce_trace_name=tr("fc_yaxis_ce"),
-        voltage_trace_name="Full Cell Voltage (V)",
+        voltage_title=tr("fig_fc_voltage_title_with_source", source=safe_file_src_html),
+        lang=cur_lang,
     )
     if fig_v is not None:
         st.plotly_chart(
             fig_v,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_full_cell_voltage_profile"}},
-            alt=f"Full cell galvanostatic voltage profile vs time for {active_report.file_source}",
+            alt=tr("alt_fc_voltage", source=active_report.file_source),
         )
 
     if fc.cycle_numbers and len(fc.cycle_numbers) >= 1:
-        fig_fc.update_layout(
-            xaxis_title=tr("fc_xaxis_cycle"),
-            yaxis_title=tr("fc_yaxis_cap"),
-            yaxis2_title=tr("fc_yaxis_ce"),
-        )
         st.plotly_chart(
             fig_fc,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_full_cell_capacity_ce"}},
-            alt=f"Full cell discharge capacity and Coulombic efficiency vs cycle number for {active_report.file_source}",
+            alt=tr("alt_fc_capacity_ce", unit=cap_unit, source=active_report.file_source),
         )
 
     if d is not None and (not is_summary) and len(d.voltage_v or []) >= 15:
@@ -970,13 +962,12 @@ def _render_full_cell_panel(
         )
         if exp_dqdv.open:
             with exp_dqdv:
-                fig_dqdv = create_dqdv_figure(active_report)
-                fig_dqdv.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                fig_dqdv = create_dqdv_figure(active_report, lang=cur_lang)
                 st.plotly_chart(
                     fig_dqdv,
                     width="stretch",
                     config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_dqdv_profile"}},
-                    alt=f"Differential capacity dQ/dV vs potential curves for {active_report.file_source}",
+                    alt=tr("alt_dqdv", source=active_report.file_source),
                 )
 
 
@@ -1067,19 +1058,17 @@ def _render_cv_panel(
         if (has_cyc and sel_cyc != "all")
         else active_report
     )
-    fig_cv = create_cv_figure(cv_plot_report)
-    fig_cv.update_layout(
-        title=dict(text=f"{escape_html(tr('chart_cv_title'))} ({safe_file_src_html})", x=0.5, xanchor="center"),
-        xaxis=dict(title=dict(text=tr("chart_voltage_y"), standoff=10), automargin=True),
-        yaxis=dict(title=tr("chart_cv_y"), automargin=True),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
+    cur_lang = get_current_lang()
+    fig_cv = create_cv_figure(
+        cv_plot_report,
+        title=f"{escape_html(tr('chart_cv_title'))} ({safe_file_src_html})",
+        lang=cur_lang,
     )
     st.plotly_chart(
         fig_cv,
         width="stretch",
         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_cyclic_voltammetry"}},
-        alt=f"Cyclic voltammogram with anodic and cathodic peaks for {active_report.file_source}",
+        alt=tr("alt_cv", source=active_report.file_source),
     )
 
 
@@ -1107,37 +1096,22 @@ def _render_lsv_panel(active_report: ElectrochemicalAnalysisReport) -> None:
         st.warning("Processed LSV polarization trace data is unavailable.")
         return
 
-    fig_lsv, fig_tafel = create_lsv_figures(active_report)
-    fig_lsv.update_layout(
-        title=dict(text=escape_html(tr("chart_lsv_title")), x=0.5, xanchor="center"),
-        xaxis=dict(title=tr("chart_voltage_y"), automargin=True),
-        yaxis=dict(title=tr("chart_lsv_y"), automargin=True),
-        height=390,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-    )
-    fig_tafel.update_layout(
-        title=dict(text=escape_html(tr("chart_tafel_title")), x=0.5, xanchor="center"),
-        xaxis=dict(title=tr("chart_voltage_y"), automargin=True),
-        yaxis=dict(title=tr("chart_tafel_y"), automargin=True),
-        height=390,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-    )
+    cur_lang = get_current_lang()
+    fig_lsv, fig_tafel = create_lsv_figures(active_report, height=390, lang=cur_lang)
     col_plot1, col_plot2 = st.columns(2)
     with col_plot1:
         st.plotly_chart(
             fig_lsv,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_lsv_polarization"}},
-            alt=f"Linear sweep voltammetry polarization curve for {active_report.file_source}",
+            alt=tr("alt_lsv", source=active_report.file_source),
         )
     with col_plot2:
         st.plotly_chart(
             fig_tafel,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_tafel_slope"}},
-            alt=f"Tafel slope log current density vs potential curve for {active_report.file_source}",
+            alt=tr("alt_tafel", source=active_report.file_source),
         )
 
 
@@ -1167,18 +1141,18 @@ def _render_generic_panel(
     with col_g4:
         st.metric(tr("general_min_v"), f"{min(fin_v):.4f} V" if fin_v else "N/A")
 
+    cur_lang = get_current_lang()
     fig_gen, fig_i = create_generic_figures(
         active_report,
-        voltage_title=f"Electrochemical Potential vs Time ({safe_file_src_html})",
-        current_title=f"Applied Current vs Time ({safe_file_src_html})",
-        voltage_trace_name="Potential (V)",
+        voltage_title=tr("fig_gen_voltage_title_with_source", source=safe_file_src_html),
+        lang=cur_lang,
     )
-    fig_gen.update_layout(yaxis_title="Cell Potential vs Zn/Zn²⁺ (V)")
+    fig_gen.update_layout(yaxis_title=tr("chart_voltage_y"))
     st.plotly_chart(
         fig_gen,
         width="stretch",
         config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_potential"}},
-        alt=f"General electrochemical potential vs time profile for {active_report.file_source}",
+        alt=tr("alt_gen_voltage", source=active_report.file_source),
     )
 
     if fig_i is not None:
@@ -1186,7 +1160,7 @@ def _render_generic_panel(
             fig_i,
             width="stretch",
             config={"toImageButtonOptions": {"format": "svg", "scale": 3, "filename": f"{active_report.sample_id}_general_current"}},
-            alt=f"Applied current vs time profile for {active_report.file_source}",
+            alt=tr("alt_gen_current", source=active_report.file_source),
         )
 
 

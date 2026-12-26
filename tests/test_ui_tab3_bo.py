@@ -47,7 +47,7 @@ def _all_markdown_text(at) -> str:
 
 @pytest.mark.unit
 def test_tab3_static_hygiene_and_helper_contracts():
-    from analysis.visualization.technique_figures import _DOE_ROUND_COLORS
+    from analysis.visualization.technique_figures import _DOE_ROUND_COLORS, _PARETO_ROUND_COLORS
     from ui.services.bo_ledger import (
         _build_observation_from_row_fields,
         _import_lab_results_to_ledger,
@@ -75,7 +75,8 @@ def test_tab3_static_hygiene_and_helper_contracts():
     assert "create_doe_design_figure(" in ui_sources["tab3_formulation.py"]
     assert "create_ot2_heatmap_figure(" in ui_sources["tab3_formulation.py"]
     assert {0, 1, 2, 3}.issubset(_DOE_ROUND_COLORS.keys())
-    assert "Adaptive DoE" in tech_figs_src and '"Round 3"' in tech_figs_src
+    assert {0, 1, 2, 3}.issubset(_PARETO_ROUND_COLORS.keys())
+    assert "fig_doe_round_adaptive" in tech_figs_src
     assert 'state_key="step2_demo_guide_exp"' in combined_src
     assert 'state_key="step2_downloads_exp"' in combined_src
     assert "def _render_tab3_wetlab_bo_studio" in combined_src

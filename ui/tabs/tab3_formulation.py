@@ -39,7 +39,7 @@ from ui.helpers import (
     is_unspecified_text,
     persistent_expander,
 )
-from ui.i18n import SALT_DISPLAY_MAP, SALT_DISPLAY_MAPS, tr
+from ui.i18n import SALT_DISPLAY_MAP, SALT_DISPLAY_MAPS, get_current_lang, tr
 from ui.services.bo_ledger import (
     _BO_LEDGER_STATUS_CHOICES,
     _BO_PROFILE_COLUMN_SPECS,
@@ -187,13 +187,21 @@ def _render_tab3_ot2_dispensing_section(
     )
 
     render_section_title(tr("sec_deck_layout"))
-    fig_heatmap = create_ot2_heatmap_figure(schedule, vial_meta=vial_meta)
+    cur_lang = get_current_lang()
+    rack_disp = (
+        tr("rack_24")
+        if schedule.rack_format == "24-vial rack"
+        else (tr("rack_96") if schedule.rack_format == "96-well plate" else schedule.rack_format)
+    )
+    fig_heatmap = create_ot2_heatmap_figure(schedule, vial_meta=vial_meta, lang=cur_lang)
     st.plotly_chart(
         fig_heatmap,
         width="stretch",
-        alt=(
-            f"Opentrons OT-2 {schedule.rack_format} deck coordinate heatmap showing additive stock volumes "
-            f"across {len(schedule.vials)} assigned wells for {anchor.additive_name}"
+        alt=tr(
+            "alt_ot2_heatmap",
+            rack=rack_disp,
+            count=len(schedule.vials),
+            additive=anchor.additive_name,
         ),
     )
     _render_ot2_liquid_handling_metrics(schedule, selected_target_salt, infeasible_vials)
@@ -331,6 +339,7 @@ def _render_tab3_bo_suggestions_panel(
     )
     active_layer = sel_layer_w if sel_layer_w in layer_opts else "acquisition"
 
+    cur_lang = get_current_lang()
     fig_wetlab_bo = create_bo_surface_figure(
         surface_data=last_surf_pack.get("surface_data"),
         observations=synced_obs,
@@ -339,17 +348,20 @@ def _render_tab3_bo_suggestions_panel(
         layer=active_layer,
         title=(
             f"{layer_lbls.get(active_layer, active_layer)} — "
-            f"{anchor.additive_name} in {format_chem_formula(selected_target_salt)}"
+            f"{anchor.additive_name} {tr('in_salt_label', salt=format_chem_formula(selected_target_salt))}"
         ),
         height=440,
+        lang=cur_lang,
     )
     st.plotly_chart(
         fig_wetlab_bo,
         width="stretch",
-        alt=(
-            f"2D Gaussian Process {layer_lbls.get(active_layer, active_layer)} contour for "
-            f"{anchor.additive_name} in {selected_target_salt} showing feasible stock-pipette polytope, "
-            f"recorded wet-lab cells, and proposed Round {last_diag.iteration_round} batch"
+        alt=tr(
+            "alt_bo_surface_tab3",
+            layer=layer_lbls.get(active_layer, active_layer),
+            additive=anchor.additive_name,
+            salt=selected_target_salt,
+            round_num=last_diag.iteration_round,
         ),
     )
 
@@ -1498,6 +1510,7 @@ def _render_tab3_doe_space_and_table(
         )
         salt_lbl_plot = format_chem_formula(anchor.target_electrolyte_salt)
 
+        cur_lang = get_current_lang()
         if campaign_matches_plan and campaign_res and campaign_res.cell_results:
             n_doe_pts = len(campaign_res.cell_results)
             fig_doe = create_doe_design_figure(
@@ -1506,6 +1519,7 @@ def _render_tab3_doe_space_and_table(
                 target_salt_label=salt_lbl_plot,
                 ref_salt_molarity=ref_salt_m,
                 height=465,
+                lang=cur_lang,
             )
         elif (not is_demo) and len(bo_round_plans_active) >= 2:
             n_doe_pts = sum(len(rp.formulations) for rp in bo_round_plans_active)
@@ -1516,6 +1530,7 @@ def _render_tab3_doe_space_and_table(
                 target_salt_label=salt_lbl_plot,
                 ref_salt_molarity=ref_salt_m,
                 height=465,
+                lang=cur_lang,
             )
         else:
             n_doe_pts = len(plan.formulations)
@@ -1524,14 +1539,17 @@ def _render_tab3_doe_space_and_table(
                 target_salt_label=salt_lbl_plot,
                 ref_salt_molarity=ref_salt_m,
                 height=465,
+                lang=cur_lang,
             )
 
         st.plotly_chart(
             fig_doe,
             width="stretch",
-            alt=(
-                f"2D electrolyte formulation space for {anchor.additive_name} in {target_elyte_clean} "
-                f"showing {n_doe_pts} planned concentrations and reference anchor"
+            alt=tr(
+                "alt_doe_space",
+                additive=anchor.additive_name,
+                electrolyte=target_elyte_clean,
+                count=n_doe_pts,
             ),
         )
 

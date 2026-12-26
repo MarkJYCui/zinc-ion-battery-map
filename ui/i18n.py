@@ -39,10 +39,14 @@ SALT_DISPLAY_MAPS: Dict[str, Dict[str, str]] = {
 SALT_DISPLAY_MAP: Dict[str, str] = SALT_DISPLAY_MAPS["en"]
 
 
+def get_current_lang() -> str:
+    """Return the active UI language code (`en`, `fr`, or `zh`)."""
+    return str(st.session_state.get("app_language", "en") or "en")
+
+
 def tr(key: str, **kwargs: Any) -> str:
     """Retrieve localized text for the active UI language."""
-    current_lang = str(st.session_state.get("app_language", "en") or "en")
-    return get_text(key, lang=current_lang, **kwargs)
+    return get_text(key, lang=get_current_lang(), **kwargs)
 
 
 def format_failure_mode(mode: Optional[str]) -> str:

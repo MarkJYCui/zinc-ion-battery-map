@@ -27,6 +27,7 @@ from analysis.visualization.common import (
     hours_to_time_unit,
     is_finite_num,
 )
+from localization import get_text
 from models import (
     DispensingSchedule,
     DoEPlan,
@@ -46,6 +47,7 @@ def create_cv_figure(
     title: Optional[str] = None,
     height: int = 450,
     trace_color: str = "#1f77b4",
+    lang: str = "en",
 ) -> go.Figure:
     """Create theme-agnostic Plotly Figure for Cyclic Voltammetry with peaks & onset vlines."""
     d = report.processed_data
@@ -58,7 +60,7 @@ def create_cv_figure(
         x=v_plot,
         y=i_plot,
         mode="lines",
-        name="Cyclic Voltammogram",
+        name=get_text("fig_cv_trace", lang=lang),
         line=dict(color=trace_color, width=2),
     ))
     if cv and is_finite_num(cv.anodic_peak_potential_epa_v) and is_finite_num(cv.anodic_peak_current_ipa_ma):
@@ -86,7 +88,7 @@ def create_cv_figure(
             x=float(cv.plating_onset_potential_v),
             line_dash="dot",
             line_color="#7f7f7f",
-            annotation_text=f"Plating Onset: {float(cv.plating_onset_potential_v):.3f} V",
+            annotation_text=get_text("fig_cv_plating_onset", lang=lang, val=float(cv.plating_onset_potential_v)),
             annotation_position="bottom left",
         )
     if cv and is_finite_num(cv.stripping_onset_potential_v):
@@ -94,14 +96,14 @@ def create_cv_figure(
             x=float(cv.stripping_onset_potential_v),
             line_dash="dot",
             line_color="#ff7f0e",
-            annotation_text=f"Stripping Onset: {float(cv.stripping_onset_potential_v):.3f} V",
+            annotation_text=get_text("fig_cv_stripping_onset", lang=lang, val=float(cv.stripping_onset_potential_v)),
             annotation_position="top right",
         )
     return apply_theme_agnostic_layout(
         fig,
-        title=title or f"Cyclic Voltammogram ({esc(report.file_source)})",
-        xaxis=dict(title=dict(text="Cell Potential vs Zn/Zn²⁺ (V)", standoff=10), automargin=True),
-        yaxis=dict(title="Current (mA)", automargin=True),
+        title=title or get_text("fig_cv_default_title", lang=lang, source=esc(report.file_source)),
+        xaxis=dict(title=dict(text=get_text("chart_voltage_y", lang=lang), standoff=10), automargin=True),
+        yaxis=dict(title=get_text("chart_cv_y", lang=lang), automargin=True),
         legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
         height=height,
         margin=dict(l=55, r=25, t=55, b=95),
@@ -114,6 +116,7 @@ def create_lsv_figures(
     lsv_title: Optional[str] = None,
     tafel_title: Optional[str] = None,
     height: int = 400,
+    lang: str = "en",
 ) -> Tuple[go.Figure, go.Figure]:
     """Create dual theme-agnostic Plotly figures for LSV polarization and Tafel kinetics."""
     d = report.processed_data
@@ -121,6 +124,7 @@ def create_lsv_figures(
 
     v_plot, j_plot, use_gl = decimate_xy_minmax(d.voltage_v, d.current_density_ma_cm2, max_pts=MAX_PLOT_POINTS)
     scatter_cls = go.Scattergl if use_gl else go.Scatter
+    pot_xaxis = get_text("fig_potential_vs_zn", lang=lang)
 
     fig_lsv = go.Figure()
     fig_lsv.add_trace(scatter_cls(
@@ -148,9 +152,9 @@ def create_lsv_figures(
         )
     apply_theme_agnostic_layout(
         fig_lsv,
-        title=lsv_title or "LSV Polarization Curve (j vs V)",
-        xaxis=dict(title="Potential vs Zn/Zn²⁺ (V)", automargin=True),
-        yaxis=dict(title="Current Density j (mA/cm²)", automargin=True),
+        title=lsv_title or get_text("chart_lsv_title", lang=lang),
+        xaxis=dict(title=pot_xaxis, automargin=True),
+        yaxis=dict(title=get_text("chart_lsv_y", lang=lang), automargin=True),
         height=height,
         margin=dict(l=55, r=25, t=55, b=60),
     )
@@ -176,9 +180,9 @@ def create_lsv_figures(
         )
     apply_theme_agnostic_layout(
         fig_tafel,
-        title=tafel_title or "Tafel Slope Kinetics (log₁₀|j| vs V)",
-        xaxis=dict(title="Potential vs Zn/Zn²⁺ (V)", automargin=True),
-        yaxis=dict(title="log₁₀ |j| (mA/cm²)", automargin=True),
+        title=tafel_title or get_text("chart_tafel_title", lang=lang),
+        xaxis=dict(title=pot_xaxis, automargin=True),
+        yaxis=dict(title=get_text("chart_tafel_y", lang=lang), automargin=True),
         height=height,
         margin=dict(l=55, r=25, t=55, b=60),
     )
@@ -190,6 +194,8 @@ def create_dqdv_figure(
     window_length: int = 15,
     polyorder: int = 3,
     max_cycles: int = 8,
+    *,
+    lang: str = "en",
 ) -> go.Figure:
     """
     Create differential capacity dQ/dV vs V plot split cleanly by cycle and charge/discharge
@@ -197,6 +203,8 @@ def create_dqdv_figure(
     """
     d = report.processed_data
     n = len(d.voltage_v)
+    dqdv_title = get_text("fig_dqdv_title", lang=lang, source=esc(report.file_source))
+    pot_title = get_text("chart_voltage_y", lang=lang)
 
     if d.specific_capacity_mah_g and len(d.specific_capacity_mah_g) == n:
         cap_data = d.specific_capacity_mah_g
@@ -240,8 +248,8 @@ def create_dqdv_figure(
     if n == 0 or len(dq_vals) != n:
         return apply_theme_agnostic_layout(
             fig,
-            title=f"Differential Capacity Analysis dQ/dV ({esc(report.file_source)})",
-            xaxis=dict(title="Cell Potential vs Zn/Zn²⁺ (V)", automargin=True),
+            title=dqdv_title,
+            xaxis=dict(title=pot_title, automargin=True),
             yaxis=dict(title=y_label, automargin=True),
             height=400,
         )
@@ -287,7 +295,7 @@ def create_dqdv_figure(
             x=vx,
             y=dy,
             mode="lines",
-            name="dQ/dV (Savitzky-Golay)",
+            name=get_text("fig_dqdv_trace_savgol", lang=lang),
             line=dict(color="#2ca02c", width=1.8),
         ))
     else:
@@ -323,21 +331,24 @@ def create_dqdv_figure(
 
         total_pts = sum(len(xs) for xs, _ in grouped.values())
         scatter_cls = go.Scattergl if total_pts > MAX_PLOT_POINTS else go.Scatter
+        charge_lbl = get_text("fig_dqdv_branch_charge", lang=lang)
+        discharge_lbl = get_text("fig_dqdv_branch_discharge", lang=lang)
+        sweep_lbl = get_text("fig_dqdv_branch_sweep", lang=lang)
         for (cyc_val, seg_pol), (xs, ys) in sorted(grouped.items()):
-            branch_lbl = "Charge" if seg_pol > 0 else ("Discharge" if seg_pol < 0 else "Sweep")
+            branch_lbl = charge_lbl if seg_pol > 0 else (discharge_lbl if seg_pol < 0 else sweep_lbl)
             dash_style = "solid" if seg_pol >= 0 else "dash"
             fig.add_trace(scatter_cls(
                 x=xs,
                 y=ys,
                 mode="lines",
-                name=f"Cycle {cyc_val} ({branch_lbl})",
+                name=get_text("fig_dqdv_cycle_trace", lang=lang, cycle=cyc_val, branch=branch_lbl),
                 line=dict(color=cyc_color_map.get(cyc_val, "#2ca02c"), width=1.8, dash=dash_style),
             ))
 
     return apply_theme_agnostic_layout(
         fig,
-        title=f"Differential Capacity Analysis dQ/dV ({esc(report.file_source)})",
-        xaxis=dict(title="Cell Potential vs Zn/Zn²⁺ (V)", automargin=True),
+        title=dqdv_title,
+        xaxis=dict(title=pot_title, automargin=True),
         yaxis=dict(title=y_label, automargin=True),
         legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
         height=420,
@@ -417,8 +428,9 @@ def create_symmetric_figures(
     max_points: int = MAX_PLOT_POINTS,
     voltage_title: Optional[str] = None,
     cycle_title: Optional[str] = None,
-    voltage_trace_name: str = "Voltage (V)",
+    voltage_trace_name: Optional[str] = None,
     include_empty_cycle_fig: bool = False,
+    lang: str = "en",
 ) -> Tuple[go.Figure, Optional[go.Figure]]:
     """
     Create theme-agnostic, decimated WebGL Plotly figures for Symmetric `Zn||Zn` cycling:
@@ -439,12 +451,12 @@ def create_symmetric_figures(
         x=plot_x,
         y=plot_y,
         mode="lines",
-        name=voltage_trace_name,
+        name=voltage_trace_name or get_text("fig_trace_voltage_v", lang=lang),
         line=dict(color="#1f77b4", width=1.5),
     ))
 
     xaxis_cfg: Dict[str, Any] = {
-        "title": {"text": f"Time ({esc(t_unit)})", "standoff": 14},
+        "title": {"text": get_text("fig_axis_time", lang=lang, unit=esc(t_unit)), "standoff": 14},
         "rangeslider": {"visible": True},
         "automargin": True,
     }
@@ -460,9 +472,9 @@ def create_symmetric_figures(
 
     apply_theme_agnostic_layout(
         fig_v,
-        title=voltage_title or f"Galvanostatic Voltage Profile ({info['curr_dens']:.2f} mA/cm²)",
+        title=voltage_title or get_text("fig_symm_voltage_title", lang=lang, curr_dens=info["curr_dens"]),
         xaxis=xaxis_cfg,
-        yaxis=dict(title="Cell Potential vs Zn/Zn²⁺ (V)", automargin=True),
+        yaxis=dict(title=get_text("chart_voltage_y", lang=lang), automargin=True),
         height=410,
         margin=dict(l=65, r=30, t=55, b=75),
     )
@@ -480,14 +492,14 @@ def create_symmetric_figures(
         x=cyc_nums,
         y=overpots,
         mode="lines+markers",
-        name="Overpotential η (mV)",
+        name=get_text("fig_symm_trace_overpot", lang=lang),
         line=dict(color="#d62728", width=2),
     ))
     fig_cyc.add_trace(go.Scatter(
         x=cyc_nums,
         y=hyst,
         mode="lines+markers",
-        name="Hysteresis ΔV (mV)",
+        name=get_text("fig_symm_trace_hyst", lang=lang),
         line=dict(color="#ff7f0e", width=1.5, dash="dash"),
     ))
     if symm is not None and symm.failure_cycle is not None and cyc_nums:
@@ -495,9 +507,9 @@ def create_symmetric_figures(
 
     apply_theme_agnostic_layout(
         fig_cyc,
-        title=cycle_title or "Zinc Stripping/Plating Overpotential & Hysteresis Evolution",
-        xaxis=dict(title=dict(text="Cycle Number", standoff=10), automargin=True),
-        yaxis=dict(title="Overpotential / Hysteresis (mV)", automargin=True),
+        title=cycle_title or get_text("fig_symm_cycle_title", lang=lang),
+        xaxis=dict(title=dict(text=get_text("fc_xaxis_cycle", lang=lang), standoff=10), automargin=True),
+        yaxis=dict(title=get_text("fig_symm_cycle_y", lang=lang), automargin=True),
         legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
         height=380,
         margin=dict(l=65, r=30, t=55, b=95),
@@ -512,8 +524,9 @@ def create_asymmetric_figures(
     voltage_title: Optional[str] = None,
     ce_title: Optional[str] = None,
     nuc_title: Optional[str] = None,
-    voltage_trace_name: str = "Voltage (V)",
+    voltage_trace_name: Optional[str] = None,
     include_empty_cycle_figs: bool = False,
+    lang: str = "en",
 ) -> Tuple[go.Figure, Optional[go.Figure], Optional[go.Figure]]:
     """
     Create theme-agnostic, decimated WebGL Plotly figures for Asymmetric `Zn||Cu` half-cells:
@@ -531,14 +544,18 @@ def create_asymmetric_figures(
         x=plot_x,
         y=plot_y,
         mode="lines",
-        name=voltage_trace_name,
+        name=voltage_trace_name or get_text("fig_trace_voltage_v", lang=lang),
         line=dict(color="#1f77b4", width=1.5),
     ))
     apply_theme_agnostic_layout(
         fig_v,
-        title=voltage_title or "Asymmetric Cell Plating/Stripping Profiles",
-        xaxis=dict(title=f"Time ({esc(t_unit)})", rangeslider=dict(visible=True, thickness=0.10), automargin=True),
-        yaxis=dict(title="Potential vs Zn/Zn²⁺ (V)", automargin=True),
+        title=voltage_title or get_text("fig_asym_voltage_title", lang=lang),
+        xaxis=dict(
+            title=get_text("fig_axis_time", lang=lang, unit=esc(t_unit)),
+            rangeslider=dict(visible=True, thickness=0.10),
+            automargin=True,
+        ),
+        yaxis=dict(title=get_text("fig_potential_vs_zn", lang=lang), automargin=True),
         height=400,
         margin=dict(l=65, r=30, t=55, b=60),
     )
@@ -553,20 +570,23 @@ def create_asymmetric_figures(
 
     valid_ces = [float(v) for v in ces if is_finite_num(v)]
     ce_max = max(105.0, max(valid_ces) + 5.0) if valid_ces else 105.0
+    ce_lbl = get_text("fc_yaxis_ce", lang=lang)
+    cyc_x_lbl = get_text("fc_xaxis_cycle", lang=lang)
+    nuc_lbl = get_text("fig_asym_nuc_y", lang=lang)
 
     fig_ce = go.Figure()
     fig_ce.add_trace(go.Scatter(
         x=cyc_nums,
         y=ces,
         mode="lines+markers",
-        name="Coulombic Efficiency (%)",
+        name=ce_lbl,
         line=dict(color="#2ca02c", width=2),
     ))
     apply_theme_agnostic_layout(
         fig_ce,
-        title=ce_title or "Coulombic Efficiency (CE) Retention across Plating/Stripping Cycles",
-        xaxis=dict(title="Cycle Number", automargin=True),
-        yaxis=dict(title="Coulombic Efficiency (%)", range=[0, min(150.0, ce_max)], automargin=True),
+        title=ce_title or get_text("fig_asym_ce_title", lang=lang),
+        xaxis=dict(title=cyc_x_lbl, automargin=True),
+        yaxis=dict(title=ce_lbl, range=[0, min(150.0, ce_max)], automargin=True),
         height=350,
         margin=dict(l=65, r=30, t=55, b=60),
     )
@@ -576,14 +596,14 @@ def create_asymmetric_figures(
         x=cyc_nums,
         y=nucs,
         mode="lines+markers",
-        name="Nucleation Overpotential (mV)",
+        name=nuc_lbl,
         line=dict(color="#9467bd", width=1.5, dash="dash"),
     ))
     apply_theme_agnostic_layout(
         fig_nuc,
-        title=nuc_title or "Zinc Nucleation Overpotential Evolution",
-        xaxis=dict(title="Cycle Number", automargin=True),
-        yaxis=dict(title="Nucleation Overpotential (mV)", automargin=True),
+        title=nuc_title or get_text("fig_asym_nuc_title", lang=lang),
+        xaxis=dict(title=cyc_x_lbl, automargin=True),
+        yaxis=dict(title=nuc_lbl, automargin=True),
         height=350,
         margin=dict(l=65, r=30, t=55, b=60),
     )
@@ -597,8 +617,9 @@ def create_full_cell_figures(
     capacity_title: Optional[str] = None,
     voltage_title: Optional[str] = None,
     capacity_trace_name: Optional[str] = None,
-    ce_trace_name: str = "Coulombic Efficiency (%)",
-    voltage_trace_name: str = "Cell Voltage (V)",
+    ce_trace_name: Optional[str] = None,
+    voltage_trace_name: Optional[str] = None,
+    lang: str = "en",
 ) -> Tuple[go.Figure, Optional[go.Figure]]:
     """
     Create theme-agnostic Plotly figures for Full-Cell cycling:
@@ -607,6 +628,9 @@ def create_full_cell_figures(
     d = report.processed_data
     fc = report.full_cell
     cap_unit = (fc.capacity_unit if (fc and fc.capacity_unit) else "mAh/g")
+    cap_lbl = get_text("fig_fc_discharge_cap", lang=lang, unit=cap_unit)
+    ce_lbl = get_text("fc_yaxis_ce", lang=lang)
+    v_lbl = get_text("fig_fc_voltage_y", lang=lang)
 
     ce_series: List[Optional[float]] = [
         float(v) if is_finite_num(v) else None
@@ -623,7 +647,7 @@ def create_full_cell_figures(
         x=fc.cycle_numbers if fc else [],
         y=fc.discharge_capacities_mah_g if fc else [],
         mode="lines+markers",
-        name=capacity_trace_name or f"Discharge Capacity ({cap_unit})",
+        name=capacity_trace_name or cap_lbl,
         line=dict(color="#1f77b4", width=2),
         marker=dict(symbol="circle", size=6, color="#1f77b4"),
         yaxis="y1",
@@ -632,18 +656,18 @@ def create_full_cell_figures(
         x=fc.cycle_numbers if fc else [],
         y=ce_series,
         mode="lines+markers",
-        name=ce_trace_name,
+        name=ce_trace_name or ce_lbl,
         line=dict(color="#ff7f0e", width=1.5, dash="dot"),
         marker=dict(symbol="diamond", size=6, color="#ff7f0e"),
         yaxis="y2",
     ))
     apply_theme_agnostic_layout(
         fig_cap,
-        title=capacity_title or "Full Cell Specific Capacity & Coulombic Efficiency vs Cycle",
-        xaxis=dict(title=dict(text="Cycle Number", standoff=10), showgrid=True, automargin=True),
-        yaxis=dict(title=f"Discharge Capacity ({cap_unit})", side="left", showgrid=True, automargin=True),
+        title=capacity_title or get_text("fc_chart_title", lang=lang),
+        xaxis=dict(title=dict(text=get_text("fc_xaxis_cycle", lang=lang), standoff=10), showgrid=True, automargin=True),
+        yaxis=dict(title=cap_lbl, side="left", showgrid=True, automargin=True),
         yaxis2=dict(
-            title="Coulombic Efficiency (%)",
+            title=ce_lbl,
             overlaying="y",
             side="right",
             showgrid=False,
@@ -666,14 +690,18 @@ def create_full_cell_figures(
             x=plot_x,
             y=plot_y,
             mode="lines",
-            name=voltage_trace_name,
+            name=voltage_trace_name or v_lbl,
             line=dict(color="#1f77b4", width=1.5),
         ))
         apply_theme_agnostic_layout(
             fig_v,
-            title=voltage_title or "Full Cell Galvanostatic Voltage Curve",
-            xaxis=dict(title=f"Time ({esc(d.time_unit or 'h')})", rangeslider=dict(visible=True, thickness=0.10), automargin=True),
-            yaxis=dict(title="Cell Voltage (V)", automargin=True),
+            title=voltage_title or get_text("fig_fc_voltage_title", lang=lang),
+            xaxis=dict(
+                title=get_text("fig_axis_time", lang=lang, unit=esc(d.time_unit or "h")),
+                rangeslider=dict(visible=True, thickness=0.10),
+                automargin=True,
+            ),
+            yaxis=dict(title=v_lbl, automargin=True),
             height=400,
             margin=dict(l=65, r=30, t=55, b=60),
         )
@@ -687,11 +715,15 @@ def create_generic_figures(
     max_points: int = MAX_PLOT_POINTS,
     voltage_title: Optional[str] = None,
     current_title: Optional[str] = None,
-    voltage_trace_name: str = "Voltage (V)",
+    voltage_trace_name: Optional[str] = None,
+    lang: str = "en",
 ) -> Tuple[go.Figure, Optional[go.Figure]]:
     """Create decimated WebGL generic potential and optional current time-series figures."""
     d = report.processed_data
     t_unit = d.time_unit or "h"
+    t_lbl = get_text("fig_axis_time", lang=lang, unit=esc(t_unit))
+    v_lbl = get_text("fig_trace_voltage_v", lang=lang)
+    i_lbl = get_text("fig_axis_current_ma", lang=lang)
 
     vx, vy, use_gl_v = decimate_xy_minmax(d.display_time, d.voltage_v, max_pts=max_points)
     v_cls = go.Scattergl if use_gl_v else go.Scatter
@@ -700,14 +732,14 @@ def create_generic_figures(
         x=vx,
         y=vy,
         mode="lines",
-        name=voltage_trace_name,
+        name=voltage_trace_name or v_lbl,
         line=dict(color="#1f77b4", width=1.5),
     ))
     apply_theme_agnostic_layout(
         fig_v,
-        title=voltage_title or "Electrochemical Time Series",
-        xaxis=dict(title=f"Time ({esc(t_unit)})", rangeslider=dict(visible=True), automargin=True),
-        yaxis=dict(title="Voltage (V)", automargin=True),
+        title=voltage_title or get_text("fig_gen_voltage_title", lang=lang),
+        xaxis=dict(title=t_lbl, rangeslider=dict(visible=True), automargin=True),
+        yaxis=dict(title=v_lbl, automargin=True),
         height=400,
     )
 
@@ -720,14 +752,14 @@ def create_generic_figures(
             x=ix,
             y=iy,
             mode="lines",
-            name="Current (mA)",
+            name=i_lbl,
             line=dict(color="#ff7f0e", width=1.5),
         ))
         apply_theme_agnostic_layout(
             fig_i,
-            title=current_title or f"Applied Current vs Time ({esc(report.file_source)})",
-            xaxis=dict(title=f"Time ({esc(t_unit)})", automargin=True),
-            yaxis=dict(title="Current (mA)", automargin=True),
+            title=current_title or get_text("fig_gen_current_title", lang=lang, source=esc(report.file_source)),
+            xaxis=dict(title=t_lbl, automargin=True),
+            yaxis=dict(title=i_lbl, automargin=True),
             height=300,
         )
 
@@ -745,6 +777,22 @@ _DOE_ROUND_COLORS: Dict[int, str] = {
     3: "#9467bd",
     4: "#17becf",
 }
+
+_PARETO_ROUND_COLORS: Dict[int, str] = {
+    0: "#1f77b4",
+    1: "#2ca02c",
+    2: "#ff7f0e",
+    3: "#9467bd",
+}
+
+
+def _localize_rack_format(rack_format: str, lang: str = "en") -> str:
+    """Resolve localized display name for canonical OT-2 rack format identifiers."""
+    if rack_format == "24-vial rack":
+        return get_text("rack_24", lang=lang)
+    if rack_format == "96-well plate":
+        return get_text("rack_96", lang=lang)
+    return rack_format
 
 _LABEL_OFFSET_CANDIDATES: Tuple[Tuple[int, int, bool, str], ...] = (
     (0, 20, False, "bottom center"),
@@ -889,6 +937,7 @@ def create_doe_design_figure(
     ref_salt_molarity: Optional[float] = None,
     title: Optional[str] = None,
     height: int = 465,
+    lang: str = "en",
 ) -> go.Figure:
     """
     Create a theme-agnostic 2D DoE Formulation Space scatter figure with collision-free
@@ -896,8 +945,8 @@ def create_doe_design_figure(
     """
     anchor = plan.anchor
     salt_lbl = target_salt_label or anchor.target_electrolyte_salt
-    x_label = f"{anchor.additive_name} Conc (mM)"
-    y_label = f"{salt_lbl} Salt Conc (M)"
+    x_label = get_text("fig_doe_xaxis", lang=lang, additive=anchor.additive_name)
+    y_label = get_text("fig_doe_yaxis", lang=lang, salt=salt_lbl)
 
     grouped_pts: Dict[int, List[Tuple[str, float, float, str, str]]] = {}
     if cell_results:
@@ -910,9 +959,12 @@ def create_doe_design_figure(
                 str(getattr(c, "point_type", "lhs")),
                 str(c.vial_id),
             ))
-        default_title = (
-            f"<b>DoE Multi-Round Formulation Space</b>"
-            f"<br><sup>{esc(anchor.additive_name)} in {esc(salt_lbl)} ({len(cell_results)} Formulations Evaluated)</sup>"
+        default_title = get_text(
+            "fig_doe_title_multiround",
+            lang=lang,
+            additive=esc(anchor.additive_name),
+            salt=esc(salt_lbl),
+            count=len(cell_results),
         )
     elif round_plans and len(round_plans) >= 2:
         vial_lookup = {v.sample_id: v.vial_id for v in (schedule.vials if schedule else []) if v.sample_id}
@@ -928,9 +980,13 @@ def create_doe_design_figure(
                     vial_lookup.get(f.sample_id, "—"),
                 ))
                 total_n += 1
-        default_title = (
-            f"<b>Wet-Lab Multi-Round Formulation Space</b>"
-            f"<br><sup>{esc(anchor.additive_name)} in {esc(salt_lbl)} ({total_n} Formulations Across {len(round_plans)} Rounds)</sup>"
+        default_title = get_text(
+            "fig_doe_title_wetlab_multiround",
+            lang=lang,
+            additive=esc(anchor.additive_name),
+            salt=esc(salt_lbl),
+            count=total_n,
+            rounds=len(round_plans),
         )
     else:
         for f in plan.formulations:
@@ -941,14 +997,20 @@ def create_doe_design_figure(
                 str(f.point_type),
                 "—",
             ))
-        default_title = (
-            f"<b>{esc(plan.method.upper())} Formulation Matrix</b>"
-            f"<br><sup>{esc(anchor.additive_name)} in {esc(salt_lbl)} ({len(plan.formulations)} Points)</sup>"
+        default_title = get_text(
+            "fig_doe_title_matrix",
+            lang=lang,
+            method=esc(plan.method.upper()),
+            additive=esc(anchor.additive_name),
+            salt=esc(salt_lbl),
+            count=len(plan.formulations),
         )
 
     fig = go.Figure()
     sample_xs: List[float] = []
     sample_ys: List[float] = []
+    vial_lbl = esc(get_text("fig_doe_hover_vial", lang=lang))
+    type_lbl = esc(get_text("fig_doe_hover_type", lang=lang))
     for rnd in sorted(grouped_pts.keys()):
         pts = grouped_pts[rnd]
         xs = [p[1] for p in pts]
@@ -957,7 +1019,11 @@ def create_doe_design_figure(
         custom = [[p[4], p[3]] for p in pts]
         sample_xs.extend([x for x in xs if math.isfinite(x)])
         sample_ys.extend([y for y in ys if math.isfinite(y)])
-        rnd_name = f"Round {rnd} ({'Baseline DoE' if rnd == 0 else 'Adaptive DoE'})"
+        rnd_name = get_text(
+            "fig_doe_round_baseline" if rnd == 0 else "fig_doe_round_adaptive",
+            lang=lang,
+            rnd=rnd,
+        )
         fig.add_trace(go.Scatter(
             x=xs,
             y=ys,
@@ -974,7 +1040,7 @@ def create_doe_design_figure(
                 "<b>%{text}</b><br>"
                 f"{esc(x_label)}: %{{x:.2f}}<br>"
                 f"{esc(y_label)}: %{{y:.2f}}<br>"
-                "Vial: %{customdata[0]} | Type: %{customdata[1]}<extra></extra>"
+                f"{vial_lbl}: %{{customdata[0]}} | {type_lbl}: %{{customdata[1]}}<extra></extra>"
             ),
         ))
 
@@ -1023,8 +1089,8 @@ def create_doe_design_figure(
         x=[ref_x],
         y=[ref_y],
         mode="markers+text",
-        name="Reference Center",
-        text=["  ★ REFERENCE"],
+        name=get_text("fig_doe_ref_legend", lang=lang),
+        text=[get_text("fig_doe_ref_marker", lang=lang)],
         textposition=ref_text_pos,
         marker=dict(symbol="star", size=16, color="#d62728", line=dict(width=1.5, color="#111827")),
     ))
@@ -1035,7 +1101,7 @@ def create_doe_design_figure(
             line_width=2,
             line_dash="dash",
             line_color="#e63946",
-            annotation_text=f"ESOL 80% Cap ({esol_cap_val:.1f} mM)",
+            annotation_text=get_text("fig_esol_cap_vline", lang=lang, cap=esol_cap_val),
             annotation_position="top left",
             annotation_font_color="#e63946",
         )
@@ -1048,7 +1114,7 @@ def create_doe_design_figure(
             xanchor="right",
             yanchor="top",
             showarrow=False,
-            text=f"ESOL 80% Cap: {esol_cap_val:.0f} mM (high headroom)",
+            text=get_text("fig_esol_cap_headroom", lang=lang, cap=esol_cap_val),
             bgcolor="rgba(249, 115, 22, 0.16)",
             bordercolor="#f97316",
             borderwidth=1,
@@ -1072,6 +1138,7 @@ def create_ot2_heatmap_figure(
     *,
     vial_meta: Optional[Dict[str, Tuple[str, int]]] = None,
     title: Optional[str] = None,
+    lang: str = "en",
 ) -> go.Figure:
     """Create theme-agnostic Opentrons OT-2 24-vial rack / 96-well plate layout heatmap."""
     if schedule.rack_format == "24-vial rack":
@@ -1083,6 +1150,9 @@ def create_ot2_heatmap_figure(
 
     vial_map = {(v.row, v.col): v for v in schedule.vials}
     meta_lookup = vial_meta or {}
+    infeas_tag_lbl = get_text("fig_ot2_infeas_tag", lang=lang)
+    unassigned_lbl = get_text("fig_ot2_unassigned", lang=lang)
+    none_lbl = get_text("fig_ot2_none", lang=lang)
     z_vals: List[List[float]] = []
     text_vals: List[List[str]] = []
     custom_vals: List[List[List[Any]]] = []
@@ -1098,7 +1168,7 @@ def create_ot2_heatmap_figure(
                     v.vial_id,
                     (v.sample_id or v.vial_id, int(getattr(schedule, "iteration_round", 0))),
                 )
-                feas_tag = "" if getattr(v, "is_feasible", True) else "<br>⚠ INFEAS"
+                feas_tag = "" if getattr(v, "is_feasible", True) else f"<br>{esc(infeas_tag_lbl)}"
                 z_row.append(float(v.additive_stock_uL))
                 t_row.append(
                     f"<b>{esc(v.vial_id)}</b> ({esc(s_id)})<br>"
@@ -1107,7 +1177,7 @@ def create_ot2_heatmap_figure(
                 c_row.append([
                     esc(v.vial_id),
                     esc(s_id),
-                    f"Round {r_num}",
+                    esc(get_text("fig_round_label", lang=lang, rnd=r_num)),
                     float(v.additive_conc_mM),
                     float(v.salt_conc_M),
                     float(v.additive_stock_uL),
@@ -1115,26 +1185,37 @@ def create_ot2_heatmap_figure(
                     float(v.water_uL),
                     float(v.aspiration_rate_ul_s),
                     float(v.dispense_rate_ul_s),
-                    esc("; ".join(v.warnings)) if v.warnings else "None",
+                    esc("; ".join(v.warnings)) if v.warnings else esc(none_lbl),
                 ])
             else:
                 z_row.append(0.0)
                 t_row.append("—")
                 c_row.append([
-                    "Unassigned", "-", "Unassigned",
+                    esc(unassigned_lbl), "-", esc(unassigned_lbl),
                     0.0, 0.0, 0.0, 0.0, 0.0,
                     float(schedule.default_aspiration_rate_ul_s),
                     float(schedule.default_dispense_rate_ul_s),
-                    "None",
+                    esc(none_lbl),
                 ])
         z_vals.append(z_row)
         text_vals.append(t_row)
         custom_vals.append(c_row)
 
     heatmap_font_size = 12 if len(grid_cols) <= 6 else 9
+    h_vial = esc(get_text("fig_ot2_hover_vial", lang=lang))
+    h_sid = esc(get_text("fig_ot2_hover_sample_id", lang=lang))
+    h_add_c = esc(get_text("fig_ot2_hover_add_conc", lang=lang))
+    h_salt_c = esc(get_text("fig_ot2_hover_salt_conc", lang=lang))
+    h_add_s = esc(get_text("fig_ot2_hover_add_stock", lang=lang))
+    h_salt_s = esc(get_text("fig_ot2_hover_salt_stock", lang=lang))
+    h_water = esc(get_text("fig_ot2_hover_water", lang=lang))
+    h_asp = esc(get_text("fig_ot2_hover_asp_rate", lang=lang))
+    h_disp = esc(get_text("fig_ot2_hover_disp_rate", lang=lang))
+    h_warn = esc(get_text("fig_ot2_hover_warnings", lang=lang))
+
     fig = go.Figure(data=go.Heatmap(
         z=z_vals,
-        x=[f"Col {c}" for c in grid_cols],
+        x=[get_text("fig_ot2_col_tick", lang=lang, col=c) for c in grid_cols],
         y=grid_rows,
         text=text_vals,
         texttemplate="%{text}",
@@ -1143,28 +1224,40 @@ def create_ot2_heatmap_figure(
         hoverongaps=False,
         customdata=custom_vals,
         hovertemplate=(
-            "<b>Vial %{customdata[0]} (%{y}%{x})</b><br>"
-            "Sample ID: %{customdata[1]} (%{customdata[2]})<br>"
-            "Additive Conc: %{customdata[3]:.2f} mM<br>"
-            "Salt Conc: %{customdata[4]:.2f} M<br>"
-            "Additive Stock: %{customdata[5]:.1f} µL<br>"
-            "Salt Stock: %{customdata[6]:.1f} µL<br>"
-            "Diluent Water: %{customdata[7]:.1f} µL<br>"
-            "Aspiration Rate: %{customdata[8]:.1f} µL/s<br>"
-            "Dispense Rate: %{customdata[9]:.1f} µL/s<br>"
-            "Warnings: %{customdata[10]}<extra></extra>"
+            f"<b>{h_vial} %{{customdata[0]}} (%{{y}}%{{x}})</b><br>"
+            f"{h_sid}: %{{customdata[1]}} (%{{customdata[2]}})<br>"
+            f"{h_add_c}: %{{customdata[3]:.2f}} mM<br>"
+            f"{h_salt_c}: %{{customdata[4]:.2f}} M<br>"
+            f"{h_add_s}: %{{customdata[5]:.1f}} µL<br>"
+            f"{h_salt_s}: %{{customdata[6]:.1f}} µL<br>"
+            f"{h_water}: %{{customdata[7]:.1f}} µL<br>"
+            f"{h_asp}: %{{customdata[8]:.1f}} µL/s<br>"
+            f"{h_disp}: %{{customdata[9]:.1f}} µL/s<br>"
+            f"{h_warn}: %{{customdata[10]}}<extra></extra>"
         ),
-        colorbar=dict(title="Additive Stock (µL)"),
+        colorbar=dict(title=get_text("fig_ot2_cbar_add_stock", lang=lang)),
     ))
-    default_title = (
-        f"<b>OT-2 Deck Coordinate Layout ({esc(schedule.rack_format)} — Slot {schedule.ot2_deck_slot})</b>"
-        f"<br><sup>Multi-Round Continuity ({len(schedule.vials)} Assigned Wells)</sup>"
+    default_title = get_text(
+        "fig_ot2_title",
+        lang=lang,
+        rack=esc(_localize_rack_format(schedule.rack_format, lang=lang)),
+        slot=schedule.ot2_deck_slot,
+        count=len(schedule.vials),
     )
     return apply_theme_agnostic_layout(
         fig,
         title=title or default_title,
-        xaxis=dict(tickfont=dict(size=12), title=dict(text="Column", font=dict(size=13)), automargin=True),
-        yaxis=dict(autorange="reversed", tickfont=dict(size=12), title=dict(text="Row", font=dict(size=13)), automargin=True),
+        xaxis=dict(
+            tickfont=dict(size=12),
+            title=dict(text=get_text("fig_ot2_xaxis", lang=lang), font=dict(size=13)),
+            automargin=True,
+        ),
+        yaxis=dict(
+            autorange="reversed",
+            tickfont=dict(size=12),
+            title=dict(text=get_text("fig_ot2_yaxis", lang=lang), font=dict(size=13)),
+            automargin=True,
+        ),
         height=390 if len(grid_rows) == 4 else 530,
         margin=dict(l=45, r=25, t=65, b=40),
     )
@@ -1174,13 +1267,17 @@ def create_pareto_figure(
     cells: Sequence[FormulatedCellResult],
     *,
     title: Optional[str] = None,
-    x_label: str = "Active Lifespan (h)",
-    y_label: str = "Mean Overpotential (mV)",
-    frontier_label: str = "Pareto Frontier",
+    x_label: Optional[str] = None,
+    y_label: Optional[str] = None,
+    frontier_label: Optional[str] = None,
     height: int = 465,
+    lang: str = "en",
 ) -> go.Figure:
     """Create theme-agnostic multi-objective Pareto frontier scatter figure across campaign rounds."""
-    round_colors = {"Round 0": "#1f77b4", "Round 1": "#2ca02c", "Round 2": "#ff7f0e", "Round 3": "#9467bd"}
+    eff_x_label = x_label or get_text("fig_pareto_default_x", lang=lang)
+    eff_y_label = y_label or get_text("fig_pareto_default_y", lang=lang)
+    eff_frontier_label = frontier_label or get_text("fig_pareto_default_frontier", lang=lang)
+    eval_lbl = get_text("fig_pareto_status_evaluated", lang=lang)
     valid_rows: List[Dict[str, Any]] = []
 
     for c in cells:
@@ -1207,7 +1304,8 @@ def create_pareto_figure(
         score = float(c.performance_score) if is_finite_num(c.performance_score) else 0.0
         rnd = int(getattr(c, "iteration_round", 0) or 0)
         valid_rows.append({
-            "round_name": f"Round {rnd}",
+            "round_num": rnd,
+            "round_name": get_text("fig_round_label", lang=lang, rnd=rnd),
             "sample_id": c.sample_id,
             "vial_id": c.vial_id,
             "x": float(raw_x),
@@ -1217,8 +1315,8 @@ def create_pareto_figure(
             "salt_M": fmt_num(c.salt_conc_M, ".2f"),
             "score_str": fmt_num(c.performance_score, ".2f"),
             "is_pareto": bool(c.is_pareto_optimal),
-            "status_str": frontier_label if c.is_pareto_optimal else "Evaluated",
-            "failure_mode": format_failure_mode_label(fm_raw),
+            "status_str": eff_frontier_label if c.is_pareto_optimal else eval_lbl,
+            "failure_mode": format_failure_mode_label(fm_raw, lang=lang),
         })
 
     fig = go.Figure()
@@ -1227,13 +1325,24 @@ def create_pareto_figure(
         if max_score <= 0.0:
             max_score = 1.0
 
-        seen_rounds: List[str] = []
+        seen_round_nums: List[int] = []
         for r in valid_rows:
-            if r["round_name"] not in seen_rounds:
-                seen_rounds.append(r["round_name"])
+            if r["round_num"] not in seen_round_nums:
+                seen_round_nums.append(r["round_num"])
 
-        for r_name in seen_rounds:
-            sub = [r for r in valid_rows if r["round_name"] == r_name]
+        h_sample = esc(get_text("fig_pareto_hover_sample", lang=lang))
+        h_round = esc(get_text("fig_pareto_hover_round", lang=lang))
+        h_status = esc(get_text("fig_pareto_hover_status", lang=lang))
+        h_life = esc(get_text("fig_pareto_hover_lifespan", lang=lang))
+        h_overpot = esc(get_text("fig_pareto_hover_overpot", lang=lang))
+        h_score = esc(get_text("fig_pareto_hover_score", lang=lang))
+        h_add = esc(get_text("fig_pareto_hover_add_conc", lang=lang))
+        h_salt = esc(get_text("fig_pareto_hover_salt_conc", lang=lang))
+        h_fail = esc(get_text("fig_pareto_hover_failure", lang=lang))
+
+        for r_num in seen_round_nums:
+            sub = [r for r in valid_rows if r["round_num"] == r_num]
+            r_name = sub[0]["round_name"]
             sizes = [float(np.clip(r["score"] / max_score * 22.0 + 10.0, 10.0, 32.0)) for r in sub]
             custom = [
                 [r["sample_id"], r["vial_id"], r["add_mM"], r["salt_M"], r["score_str"], r["status_str"], r["failure_mode"]]
@@ -1248,21 +1357,21 @@ def create_pareto_figure(
                 textposition="top center",
                 marker=dict(
                     size=sizes,
-                    color=round_colors.get(r_name, "#17becf"),
+                    color=_PARETO_ROUND_COLORS.get(r_num, "#17becf"),
                     opacity=0.85,
                     line=dict(width=1.5, color="#2b2d42"),
                 ),
                 customdata=custom,
                 hovertemplate=(
-                    "<b>Sample %{customdata[0]} (%{customdata[1]})</b><br>"
-                    f"Round: {esc(r_name)}<br>"
-                    "Status: %{customdata[5]}<br>"
-                    "Stable Lifespan: %{x:.1f} h<br>"
-                    "Mean Overpotential: %{y:.1f} mV<br>"
-                    "Performance Score: %{customdata[4]}<br>"
-                    "Additive Conc: %{customdata[2]} mM<br>"
-                    "Salt Conc: %{customdata[3]} M<br>"
-                    "Failure Mode: %{customdata[6]}<extra></extra>"
+                    f"<b>{h_sample} %{{customdata[0]}} (%{{customdata[1]}})</b><br>"
+                    f"{h_round}: {esc(r_name)}<br>"
+                    f"{h_status}: %{{customdata[5]}}<br>"
+                    f"{h_life}: %{{x:.1f}} h<br>"
+                    f"{h_overpot}: %{{y:.1f}} mV<br>"
+                    f"{h_score}: %{{customdata[4]}}<br>"
+                    f"{h_add}: %{{customdata[2]}} mM<br>"
+                    f"{h_salt}: %{{customdata[3]}} M<br>"
+                    f"{h_fail}: %{{customdata[6]}}<extra></extra>"
                 ),
             ))
 
@@ -1272,7 +1381,7 @@ def create_pareto_figure(
                 x=[r["x"] for r in pareto_pts],
                 y=[r["y"] for r in pareto_pts],
                 mode="lines+markers",
-                name=frontier_label,
+                name=eff_frontier_label,
                 line=dict(color="#f59f00", width=2.5, dash="dot"),
                 marker=dict(symbol="star", size=14, color="#f59f00", line=dict(width=1.5, color="#b25e00")),
                 hoverinfo="skip",
@@ -1285,7 +1394,7 @@ def create_pareto_figure(
     else:
         y_range = [0.0, 100.0]
         fig.add_annotation(
-            text="No viable cells with finite active overpotential yet.",
+            text=get_text("fig_pareto_empty", lang=lang),
             xref="paper",
             yref="paper",
             x=0.5,
@@ -1296,9 +1405,9 @@ def create_pareto_figure(
 
     return apply_theme_agnostic_layout(
         fig,
-        title=title or "<b>Multi-Objective Pareto Trade-Off Frontier</b>",
-        xaxis=dict(title=dict(text=x_label, standoff=10), automargin=True),
-        yaxis=dict(title=y_label, range=y_range, automargin=True),
+        title=title or get_text("fig_pareto_default_title", lang=lang),
+        xaxis=dict(title=dict(text=eff_x_label, standoff=10), automargin=True),
+        yaxis=dict(title=eff_y_label, range=y_range, automargin=True),
         legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5),
         height=height,
         margin=dict(l=55, r=30, t=55, b=95),
