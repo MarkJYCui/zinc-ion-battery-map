@@ -33,7 +33,7 @@ load_dotenv()
 # Streamlit Page Configuration, Global Styling & Session State Bootstrap
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Autonomous ZIB Materials Acceleration Platform (MAP)",
+    page_title=tr("app_page_title"),
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -45,6 +45,7 @@ init_session_state()
 # Sidebar: Configuration & Automation Parameters
 # -----------------------------------------------------------------------------
 sidebar_ctx = render_sidebar()
+st.set_page_config(page_title=tr("app_page_title"))
 
 # -----------------------------------------------------------------------------
 # Main Header & Native Lazy Dashboard Navigation (Streamlit 1.68 st.tabs)

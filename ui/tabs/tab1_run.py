@@ -24,6 +24,7 @@ from ui.i18n import format_failure_mode, get_current_lang, tr
 from ui.services.bo_ledger import (
     DemoCampaignRunConfig,
     _format_lengthscales,
+    format_bo_status_label,
     run_demo_campaign_in_tempdir,
 )
 from ui.state import _cached_compute_bo_surface
@@ -64,7 +65,7 @@ def _render_tab1_bo_diagnostics_studio() -> None:
     try:
         bo_bundle = _cached_compute_bo_surface(campaign, strategy=strategy_code, grid_size=36)
     except Exception as diag_exc:
-        st.error(f"Unable to compute Bayesian Optimization surrogate surface: {diag_exc}")
+        st.error(tr("tab1_bo_surface_error", error=diag_exc))
         return
 
     latest_diag: Optional[Dict[str, Any]] = None
@@ -87,7 +88,11 @@ def _render_tab1_bo_diagnostics_studio() -> None:
         st.metric(
             tr("bo_viable_count_label"),
             f"{bo_bundle['n_viable']} / {bo_bundle['n_total']}",
-            delta=f"{bo_bundle['n_censored']} right-censored" if bo_bundle["n_censored"] > 0 else None,
+            delta=(
+                tr("bo_right_censored_delta", count=bo_bundle["n_censored"])
+                if bo_bundle["n_censored"] > 0
+                else None
+            ),
         )
     with col_m2:
         st.metric(
@@ -194,7 +199,10 @@ def _make_bo_progress_callback(
         frac = min(max(frac, 0.01), 0.99)
         phase = str(event.get("phase") or "")
         stage = str(event.get("stage") or "")
-        msg = str(event.get("message") or f"Round {round_idx}/{total_rounds}...")
+        msg = str(
+            event.get("message")
+            or tr("tab1_bo_progress_fallback", round_num=round_idx, total_rounds=total_rounds)
+        )
         progress_bar.progress(frac, text=msg)
 
         if phase == "discovery" and stage == "start":
@@ -207,10 +215,16 @@ def _make_bo_progress_callback(
             best_txt = _fmt_metric(event.get("best_viable_score"), ".2f")
             acq_txt = str(event.get("acquisition_function") or event.get("al_strategy") or "BO")
             status_box.write(
-                f"🧠 **Round {round_idx} BO Surrogate ({acq_txt}):** "
-                f"{tr('bo_lengthscales_label')}: `{ls_txt}` • "
-                f"Best Viable Score: `{best_txt}` • "
-                f"{tr('bo_hypervolume_label')}: `{hv_txt}`"
+                tr(
+                    "tab1_bo_surrogate_log",
+                    round_num=round_idx,
+                    acq=acq_txt,
+                    ls_label=tr("bo_lengthscales_label"),
+                    ls_val=ls_txt,
+                    best_val=best_txt,
+                    hv_label=tr("bo_hypervolume_label"),
+                    hv_val=hv_txt,
+                )
             )
         elif phase == "round_complete":
             best_txt = _fmt_metric(event.get("best_score"), ".2f")
@@ -219,8 +233,16 @@ def _make_bo_progress_callback(
             n_t = event.get("n_total", 0)
             n_p = event.get("n_pareto", 0)
             status_box.write(
-                f"✅ **Round {round_idx} Complete:** {n_v}/{n_t} viable ({n_p} Pareto-optimal) • "
-                f"Best Score: `{best_txt}` • {tr('bo_hypervolume_label')}: `{hv_txt}`"
+                tr(
+                    "tab1_bo_round_complete_log",
+                    round_num=round_idx,
+                    n_viable=n_v,
+                    n_total=n_t,
+                    n_pareto=n_p,
+                    best_val=best_txt,
+                    hv_label=tr("bo_hypervolume_label"),
+                    hv_val=hv_txt,
+                )
             )
 
     return _on_bo_progress
@@ -265,7 +287,7 @@ def _open_demo_campaign_modal(campaign_res: CampaignResult) -> None:
                 )
             )
         else:
-            st.warning("No viable non-shorted formulation achieved measurable stable cycling in this run.")
+            st.warning(tr("tab1_modal_no_viable_warning"))
         st.info(tr("demo_campaign_modal_sidebar_tip"))
         if st.button(
             tr("demo_campaign_modal_close_btn"),
@@ -305,14 +327,11 @@ def _execute_demo_campaign_run(ctx: SidebarContext, status_container: Any) -> No
             except Exception as camp_exc:
                 logger.exception("Demo closed-loop BO campaign failed")
                 status_box.update(
-                    label="❌ Autonomous BO Campaign Failed",
+                    label=f"❌ {tr('bo_status_failed_banner')}",
                     state="error",
                     expanded=True,
                 )
-                st.error(
-                    f"Closed-loop Bayesian Optimization failed: {camp_exc}. "
-                    "Adjust sidebar concentration, salt, or hardware constraint settings and retry."
-                )
+                st.error(tr("tab1_bo_campaign_failed_error", error=camp_exc))
 
         if ctx.is_demo and campaign_res is not None:
             _open_demo_campaign_modal(campaign_res)
@@ -320,7 +339,7 @@ def _execute_demo_campaign_run(ctx: SidebarContext, status_container: Any) -> No
 
 def _preload_demo_campaign(ctx: SidebarContext) -> Optional[CampaignResult]:
     render_callout_box(tr("campaign_callout"))
-    with st.spinner("Pre-loading closed-loop Bayesian Optimization baseline..."):
+    with st.spinner(tr("tab1_preload_spinner")):
         try:
             campaign = run_demo_campaign_in_tempdir(
                 _build_demo_campaign_config(ctx, is_demo=True)
@@ -335,8 +354,11 @@ def _preload_demo_campaign(ctx: SidebarContext) -> Optional[CampaignResult]:
         except Exception as preload_exc:
             logger.exception("Demo baseline campaign preload failed")
             st.error(
-                f"Unable to pre-load closed-loop BO baseline: {preload_exc}. "
-                "Click 'Run Autonomous Optimization Experiment' after adjusting parameters."
+                tr(
+                    "tab1_preload_error",
+                    error=preload_exc,
+                    run_btn=tr("btn_run_campaign"),
+                )
             )
             return None
 
@@ -382,16 +404,19 @@ def _render_top_formulation_section(campaign: CampaignResult) -> None:
         )
     elif best is not None:
         st.info(
-            f"Top Candidate: **{best.sample_id}** ({best.vial_id}) — "
-            f"{_fmt_metric(best.additive_conc_mM, '.1f', ' mM')} {campaign.formulation_plan.additive_name} / "
-            f"{_fmt_metric(best.salt_conc_M, '.2f', ' M')} {format_chem_formula(campaign.target_salt)} "
-            f"(Score: {_fmt_metric(best.performance_score, '.2f')})"
+            tr(
+                "tab1_top_candidate_fallback_info",
+                sample_id=best.sample_id,
+                vial_id=best.vial_id,
+                additive_conc=_fmt_metric(best.additive_conc_mM, ".1f", " mM"),
+                additive_name=campaign.formulation_plan.additive_name,
+                salt_conc=_fmt_metric(best.salt_conc_M, ".2f", " M"),
+                target_salt=format_chem_formula(campaign.target_salt),
+                score=_fmt_metric(best.performance_score, ".2f"),
+            )
         )
     else:
-        st.warning(
-            "No viable winning candidate was identified in this run "
-            "(all tested cells experienced early failure or lacked finite metrics)."
-        )
+        st.warning(tr("tab1_no_winning_candidate_warning"))
 
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
@@ -442,6 +467,7 @@ def _resolve_cell_failure_mode_and_status(
 
 
 def _build_evaluated_cells_df(campaign: CampaignResult) -> pd.DataFrame:
+    cur_lang = get_current_lang()
     obs_by_sid = {
         str(o.sample_id): o
         for o in (campaign.observations or [])
@@ -464,7 +490,7 @@ def _build_evaluated_cells_df(campaign: CampaignResult) -> pd.DataFrame:
             {
                 "Sample ID": cell.sample_id,
                 "Vial": cell.vial_id,
-                "Optimization Round": f"Round {rnd}",
+                "Optimization Round": tr("tab1_round_label", round_num=rnd),
                 "Frontier Status": tr("frontier_top") if is_pareto else tr("frontier_dominated"),
                 "Additive Conc (mM)": _finite_float_or_none(cell.additive_conc_mM),
                 "Salt Conc (M)": _finite_float_or_none(cell.salt_conc_M),
@@ -472,7 +498,7 @@ def _build_evaluated_cells_df(campaign: CampaignResult) -> pd.DataFrame:
                 "Mean Overpot (mV)": _finite_float_or_none(raw_overpot),
                 "Failure Mode": format_failure_mode(raw_fm),
                 "Performance Score": _finite_float_or_none(cell.performance_score),
-                "Status": display_status,
+                "Status": format_bo_status_label(display_status, lang=cur_lang),
             }
         )
     return pd.DataFrame(cell_rows)
@@ -498,24 +524,39 @@ def _render_evaluated_formulations_section(campaign: CampaignResult) -> None:
         st.dataframe(
             df_cells,
             column_config={
+                "Sample ID": st.column_config.TextColumn(tr("bo_col_sample_id")),
+                "Vial": st.column_config.TextColumn(tr("bo_col_vial")),
+                "Optimization Round": st.column_config.TextColumn(tr("tab1_col_opt_round")),
+                "Frontier Status": st.column_config.TextColumn(
+                    tr("tab1_col_frontier_status"),
+                    help=tr("tab1_col_frontier_status_help"),
+                ),
+                "Additive Conc (mM)": st.column_config.NumberColumn(
+                    tr("tab1_col_additive_conc"), format="%.1f mM"
+                ),
+                "Salt Conc (M)": st.column_config.NumberColumn(
+                    tr("tab1_col_salt_conc"), format="%.2f M"
+                ),
+                "Stable Lifespan (h)": st.column_config.NumberColumn(
+                    tr("tab1_col_stable_lifespan"), format="%.1f h"
+                ),
+                "Mean Overpot (mV)": st.column_config.NumberColumn(
+                    tr("tab1_col_mean_overpot"), format="%.1f mV"
+                ),
+                "Failure Mode": st.column_config.TextColumn(tr("tab1_col_failure_mode")),
                 "Performance Score": st.column_config.ProgressColumn(
-                    "Performance Score",
-                    help="Scoring metric: Stable Lifespan / (1 + η / 50)",
+                    tr("tab1_col_perf_score"),
+                    help=tr("tab1_col_perf_score_help"),
                     format="%.2f",
                     min_value=0.0,
                     max_value=max_score,
                 ),
-                "Stable Lifespan (h)": st.column_config.NumberColumn("Stable Lifespan (h)", format="%.1f h"),
-                "Mean Overpot (mV)": st.column_config.NumberColumn("Mean Overpot (mV)", format="%.1f mV"),
-                "Frontier Status": st.column_config.TextColumn(
-                    "Frontier Status",
-                    help="Top-performing formulations balancing lifespan and overpotential",
-                ),
+                "Status": st.column_config.TextColumn(tr("bo_col_status")),
             },
             hide_index=True,
             width="stretch",
             height=340,
-            alt="Evaluated electrolyte formulations with active lifespan, overpotential, failure mode, and Pareto status",
+            alt=tr("alt_evaluated_formulations_tab1"),
         )
 
     with col_chart:
@@ -551,10 +592,14 @@ def render_tab1_run(ctx: SidebarContext) -> None:
             )
         with col_info:
             round_info = (
-                f"Closed-Loop: {ctx.closed_loop_iterations} Rounds "
-                f"({ctx.num_doe_samples} in Batch 1 + {ctx.bo_batch_size} in follow-up rounds)"
+                tr(
+                    "tab1_round_info_closed_loop",
+                    rounds=ctx.closed_loop_iterations,
+                    batch1=ctx.num_doe_samples,
+                    followup=ctx.bo_batch_size,
+                )
                 if ctx.closed_loop_iterations >= 2
-                else f"Single Pass: {ctx.num_doe_samples} points"
+                else tr("tab1_round_info_single_pass", count=ctx.num_doe_samples)
             )
             render_experiment_setup_banner(
                 additive_name=ctx.selected_additive_name,

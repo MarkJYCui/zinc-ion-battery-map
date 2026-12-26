@@ -1146,14 +1146,14 @@ def test_fix06_d3_07_tab4_soft_short_passivation_and_tab1_canonical_status():
         output_dir="in-memory",
     )
     df_with_obs = _build_evaluated_cells_df(camp_with_obs).set_index("Sample ID")
-    assert df_with_obs.loc["S01", "Status"] == "shorted"
-    assert df_with_obs.loc["S02", "Status"] == "failed"
+    assert df_with_obs.loc["S01", "Status"] == "Shorted"
+    assert df_with_obs.loc["S02", "Status"] == "Failed"
     assert "unknown" not in str(df_with_obs.loc["S02", "Failure Mode"]).lower()
     assert "anomalous" in str(df_with_obs.loc["S02", "Failure Mode"]).lower()
 
     # Also without campaign.observations populated (falls back to report/metadata cleanly)
     camp_no_obs = camp_with_obs.model_copy(update={"observations": []})
     df_no_obs = _build_evaluated_cells_df(camp_no_obs).set_index("Sample ID")
-    assert df_no_obs.loc["S01", "Status"] == "shorted"
-    assert df_no_obs.loc["S02", "Status"] == "failed"
+    assert df_no_obs.loc["S01", "Status"] == "Shorted"
+    assert df_no_obs.loc["S02", "Status"] == "Failed"
     assert "anomalous" in str(df_no_obs.loc["S02", "Failure Mode"]).lower()

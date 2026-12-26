@@ -44,7 +44,7 @@ def _render_sidebar_logo(assets_dir: Path) -> None:
     if svg_clean:
         st.markdown(f'<div class="sidebar-logo-container">{svg_clean}</div>', unsafe_allow_html=True)
     elif logo_png_file.exists():
-        st.image(str(logo_png_file), width="stretch", alt="ZIB MAP platform logo")
+        st.image(str(logo_png_file), width="stretch", alt=tr("alt_sidebar_logo"))
     else:
         st.markdown("## ⚡ **ZIB · MAP**")
 
@@ -57,10 +57,7 @@ def _render_sidebar_language_and_mode() -> Tuple[str, str, bool]:
             list(_LANG_OPTIONS),
             format_func=lambda x: _LANG_NAMES.get(x, x),
             key="app_language",
-            help=(
-                "Select platform interface language (English, Français, 中文). "
-                "Chemical formulas and scientific terms remain standard."
-            ),
+            help=tr("sidebar_language_help"),
         )
         or "en"
     )

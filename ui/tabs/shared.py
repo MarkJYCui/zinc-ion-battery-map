@@ -131,7 +131,7 @@ def format_extraction_method_badge(method: Optional[str]) -> str:
     """Return an extraction provenance badge for `'heuristic'` or `'gemini'` methods."""
     normalized = (method or "").strip().lower()
     if normalized == "heuristic":
-        return render_badge_html("⚠️ Heuristic Fallback", "amber")
+        return render_badge_html(f"⚠️ {tr('badge_heuristic_fallback')}", "amber")
     if normalized == "gemini":
         return render_badge_html("✨ Gemini AI", "green")
     return ""
@@ -254,12 +254,20 @@ def render_experiment_setup_banner(
     safe_target = escape_html(format_chem_formula(target_salt))
     safe_doe = escape_html(doe_method.upper())
     safe_round = escape_html(round_info)
+    setup_html = tr(
+        "tab1_experiment_setup_banner_html",
+        additive=safe_add,
+        conc_mM=f"{published_conc_mM:g}",
+        parent=safe_parent,
+        target_salt=safe_target,
+        doe_method=safe_doe,
+        round_info=safe_round,
+    )
     st.markdown(
         '<div class="tab1-experiment-setup-info" '
         'style="font-size: 1.0rem; line-height: 1.35; display: flex; align-items: center; '
         'min-height: 44px; margin: 0; padding: 0; color: inherit;">'
-        f"<span><strong>Experiment Setup:</strong> {safe_add} ({published_conc_mM:g} mM in {safe_parent}) "
-        f"➔ Transferred to <strong>{safe_target}</strong> using {safe_doe} | {safe_round}.</span>"
+        f"<span>{setup_html}</span>"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -299,7 +307,7 @@ def build_hero_winner_card_html(
             tr("stable_cycling_lifespan"),
             "green",
             life_disp,
-            f"{escape_html(cyc_disp)} cycles (Failure: {escape_html(fail_mode)})",
+            escape_html(tr("hero_cycles_failure_sub", cycles=cyc_disp, failure_mode=fail_mode)),
         ),
         (tr("mean_overpotential"), "amber", overpot_disp, escape_html(tr("polarization_note"))),
     )
@@ -309,15 +317,23 @@ def build_hero_winner_card_html(
         f'<div class="hero-stat-sub">{sub}</div></div>'
         for lbl, color, val, sub in stats
     )
+    title_html = escape_html(
+        tr(
+            "hero_sample_title",
+            sample_id=sample_id,
+            vial_id=vial_id,
+            top_performer=tr("top_performer"),
+        )
+    )
+    discovered_html = tr("hero_discovered_in_round", round_num=int(round_num))
+    stable_note_html = escape_html(tr("hero_evaluated_stable_note"))
     return (
         '<div class="metric-card-hero">'
         '<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">'
         "<div>"
-        f'<h3 class="hero-card-title">Sample {escape_html(sample_id)} ({escape_html(vial_id)}) — '
-        f'{escape_html(tr("top_performer"))}</h3>'
+        f'<h3 class="hero-card-title">{title_html}</h3>'
         '<div class="hero-card-subtitle">'
-        f"Discovered in <strong>Round {int(round_num)}</strong> • {pareto_subtitle_html} • "
-        "Evaluated during stable cycling (before failure)"
+        f"{discovered_html} • {pareto_subtitle_html} • {stable_note_html}"
         "</div>"
         "</div>"
         f"{score_badge}"
@@ -431,7 +447,11 @@ def _build_paper_badges_html(
         if (valid_doi and safe_doi_url)
         else ""
     )
-    cite_badge = render_badge_html(f"Cited by {int(citation_cnt)}", "blue") if citation_cnt is not None else ""
+    cite_badge = (
+        render_badge_html(tr("badge_cited_by", count=int(citation_cnt)), "blue")
+        if citation_cnt is not None
+        else ""
+    )
     method_badge = (
         format_extraction_method_badge(getattr(ext_item, "extraction_method", None))
         if ext_item is not None
@@ -461,9 +481,10 @@ def _build_co_additives_html(paper_additives: Sequence[Any]) -> str:
         elif co_oc is not None and getattr(co_oc, "value", None) is not None:
             co_c = f" ({co_oc.value:g} {getattr(co_oc, 'unit', None) or 'mM'})"
         co_parts.append(escape_html(f"{co_a.name}{co_c}"))
+    co_label = escape_html(tr("card_co_additives_label", count=len(paper_additives) - 1))
     return (
         '<div style="font-size: 0.84rem; color: inherit; margin-top: 3px;">'
-        f'• <strong>Co-Additives ({len(paper_additives) - 1}):</strong> {", ".join(co_parts)}'
+        f'• <strong>{co_label}:</strong> {", ".join(co_parts)}'
         "</div>"
     )
 
@@ -533,9 +554,9 @@ def build_literature_paper_card_view(
     paper_additives: Sequence[Any],
 ) -> PaperCardView:
     """Build escaped HTML card & derived metadata for a Tab 2 mined literature paper."""
-    authors_str = ", ".join(paper.authors) if getattr(paper, "authors", None) else "Unknown Authors"
-    venue_str = getattr(paper, "venue", None) or "Peer-Reviewed Academic Publication"
-    year_str = str(paper.year) if getattr(paper, "year", None) else "Recent"
+    authors_str = ", ".join(paper.authors) if getattr(paper, "authors", None) else tr("paper_unknown_authors")
+    venue_str = getattr(paper, "venue", None) or tr("paper_default_venue")
+    year_str = str(paper.year) if getattr(paper, "year", None) else tr("paper_year_recent")
     is_oa = bool(getattr(paper, "open_access_pdf_url", None))
     doi_val = getattr(paper, "doi", None) or ""
     valid_doi = validate_doi(doi_val)
@@ -549,7 +570,7 @@ def build_literature_paper_card_view(
     )
     clean_title = (
         clean_scientific_text(getattr(paper, "title", None))
-        or str(getattr(paper, "title", None) or "Untitled Paper")
+        or str(getattr(paper, "title", None) or tr("paper_untitled"))
     )
     raw_abstract = getattr(paper, "abstract", None)
     clean_abstract = (
@@ -592,7 +613,11 @@ def _build_suggested_analogue_html(sugg: Any) -> str:
     if sugg is None:
         return ""
     sugg_formula = format_chem_formula(get_chemical_formula(sugg.smiles, sugg.name))
-    source_label = "PubChem Live" if "PubChem" in (sugg.similarity_metric or "") else "Curated Database"
+    source_label = (
+        tr("badge_source_pubchem_live")
+        if "PubChem" in (sugg.similarity_metric or "")
+        else tr("badge_source_curated_db")
+    )
     source_badge = render_badge_html(source_label, "teal")
     sugg_esol_ok, _ = is_esol_applicable(sugg.smiles, sugg.logs) if sugg.smiles else (False, "")
     sugg_logs_disp = f"{sugg.logs:.2f}" if (sugg.logs is not None and sugg_esol_ok) else "N/A"
@@ -762,7 +787,7 @@ def build_active_formulation_transfer_html(
         f'color: #2ca02c;">{escape_html(tr("target_electrolyte_label"))}</div>'
         '<div style="font-size: 0.95rem; font-weight: 700; white-space: nowrap; color: #2ca02c;">'
         f'{safe_target} <span style="font-size: 0.80rem; font-weight: 600; color: #2ca02c;">'
-        f"(Factor: {scaling_factor:.2f}x)</span>"
+        f"{escape_html(tr('transfer_factor_badge', factor=scaling_factor))}</span>"
         "</div>"
         "</div>"
         "</div>"
@@ -787,7 +812,7 @@ def build_doe_rationale_card_html(
         'align-items: center; justify-content: space-between;">'
         f'<span>💡 {escape_html(tr("sec_doe_rationale_title"))}</span>'
         '<span class="badge-tag badge-blue" style="font-size: 0.70rem; font-weight: 600; '
-        f'text-transform: uppercase;">{safe_method_badge} Design</span>'
+        f'text-transform: uppercase;">{escape_html(tr("doe_design_badge", method=method.upper()))}</span>'
         "</div>"
         '<div style="margin-bottom: 5px;">'
         f'<strong>🎯 {escape_html(tr("doe_rationale_anchor_label"))}:</strong> {anchor_desc_html}'
@@ -819,9 +844,11 @@ def build_tech_file_banner_html(
         '<div class="tech-file-banner">'
         f'<span style="font-weight: 600; color: #0284c7;">📊 {escape_html(tech_display_name)}</span>'
         '<span class="banner-sep">|</span>'
-        f'<span class="banner-text">File: <code class="banner-code">{escape_html(file_source)}</code></span>'
+        f'<span class="banner-text">{escape_html(tr("banner_file_label"))}: '
+        f'<code class="banner-code">{escape_html(file_source)}</code></span>'
         '<span class="banner-sep">|</span>'
-        f'<span class="banner-text">Data Points: <b class="banner-metric">{points_count:,}</b></span>'
+        f'<span class="banner-text">{escape_html(tr("banner_data_points_label"))}: '
+        f'<b class="banner-metric">{points_count:,}</b></span>'
         '<span class="banner-sep">|</span>'
         f'<span class="banner-text">{escape_html(dur_label)}: '
         f'<b class="banner-metric">{escape_html(dur_display)}</b></span>'
@@ -885,11 +912,7 @@ def render_ot2_download_buttons(
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         key=f"{key_prefix}_btn_dl_dispensing_xlsx",
-        help=(
-            "Microsoft Excel spreadsheet of Opentrons OT-2 robotic dispensing schedule."
-            if compact_help
-            else "Formatted Microsoft Excel workbook with well coordinates, liquid volumes, and robotic pipetting parameters."
-        ),
+        help=tr("help_dl_dispensing_xlsx_compact" if compact_help else "help_dl_dispensing_xlsx"),
     )
     st.download_button(
         tr("btn_dl_dispensing_docx"),
@@ -898,11 +921,7 @@ def render_ot2_download_buttons(
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         width="stretch",
         key=f"{key_prefix}_btn_dl_dispensing_docx",
-        help=(
-            "Microsoft Word lab protocol for Opentrons OT-2 robot execution."
-            if compact_help
-            else "Formal Microsoft Word protocol document editable for standard laboratory operation."
-        ),
+        help=tr("help_dl_dispensing_docx_compact" if compact_help else "help_dl_dispensing_docx"),
     )
     st.download_button(
         tr("btn_dl_dispensing_txt"),
@@ -911,11 +930,7 @@ def render_ot2_download_buttons(
         mime="text/plain",
         width="stretch",
         key=f"{key_prefix}_btn_dl_dispensing_txt",
-        help=(
-            "Plain text robotic dispensing schedule."
-            if compact_help
-            else "Human-readable plain text protocol format editable in Notepad, Microsoft Word, or any text editor."
-        ),
+        help=tr("help_dl_dispensing_txt_compact" if compact_help else "help_dl_dispensing_txt"),
     )
     st.download_button(
         tr("btn_dl_dispensing"),
@@ -924,7 +939,7 @@ def render_ot2_download_buttons(
         mime="application/json",
         width="stretch",
         key=f"{key_prefix}_btn_dl_dispensing_json",
-        help="Standard JSON file for automated OT-2 robot execution.",
+        help=tr("help_dl_dispensing_json"),
     )
 
 
@@ -942,11 +957,7 @@ def render_doe_download_buttons(
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         key=f"{key_prefix}_btn_dl_doe_xlsx",
-        help=(
-            "Microsoft Excel spreadsheet of formulation DoE design points."
-            if compact_help
-            else "Formatted Microsoft Excel workbook with formulation matrix and concentration parameters."
-        ),
+        help=tr("help_dl_doe_xlsx_compact" if compact_help else "help_dl_doe_xlsx"),
     )
     st.download_button(
         tr("btn_dl_doe_docx"),
@@ -955,11 +966,7 @@ def render_doe_download_buttons(
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         width="stretch",
         key=f"{key_prefix}_btn_dl_doe_docx",
-        help=(
-            "Microsoft Word document of formulation DoE plan."
-            if compact_help
-            else "Formal Microsoft Word experimental design document with Delaney ESOL limits and scaling rationale."
-        ),
+        help=tr("help_dl_doe_docx_compact" if compact_help else "help_dl_doe_docx"),
     )
     st.download_button(
         tr("btn_dl_doe_txt"),
@@ -968,11 +975,7 @@ def render_doe_download_buttons(
         mime="text/plain",
         width="stretch",
         key=f"{key_prefix}_btn_dl_doe_txt",
-        help=(
-            "Plain text formulation DoE plan."
-            if compact_help
-            else "Human-readable plain text formulation table editable in Notepad, Microsoft Word, or any text editor."
-        ),
+        help=tr("help_dl_doe_txt_compact" if compact_help else "help_dl_doe_txt"),
     )
     st.download_button(
         tr("btn_dl_doe"),
@@ -981,11 +984,7 @@ def render_doe_download_buttons(
         mime="application/json",
         width="stretch",
         key=f"{key_prefix}_btn_dl_doe_json",
-        help=(
-            "Machine JSON data of formulation DoE plan."
-            if compact_help
-            else "Standard JSON file for optimization algorithms and pipeline reproduction."
-        ),
+        help=tr("help_dl_doe_json_compact" if compact_help else "help_dl_doe_json"),
     )
 
 
