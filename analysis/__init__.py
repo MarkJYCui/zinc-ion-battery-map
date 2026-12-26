@@ -24,7 +24,6 @@ from .techniques import (
     AsymmetricCellAnalyzer,
     FullCellAnalyzer,
     LSVAnalyzer,
-    EISAnalyzer,
     CVAnalyzer,
 )
 from .visualization import ElectrochemicalPlotEngine
@@ -52,7 +51,6 @@ __all__ = [
     "AsymmetricCellAnalyzer",
     "FullCellAnalyzer",
     "LSVAnalyzer",
-    "EISAnalyzer",
     "CVAnalyzer",
     "ElectrochemicalPlotEngine",
     "CyclerWatchdog",

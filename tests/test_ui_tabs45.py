@@ -225,10 +225,9 @@ def test_tabs45_static_hygiene_and_helper_contracts():
     assert obs_uncens.status == "viable"
     assert obs_uncens.is_censored is False
 
-    # 1d. Asymmetric -log10(1 - CE/100) preview & EIS data-point counting
+    # 1d. Asymmetric -log10(1 - CE/100) preview & data-point counting
     from models import (
         AsymmetricHalfCellAnalysis,
-        EISAnalysis,
         ElectrochemicalAnalysisReport,
         ElectrochemicalTechnique,
         ElectrodeGeometry,
@@ -253,29 +252,10 @@ def test_tabs45_static_hygiene_and_helper_contracts():
     )
     prev_asym = _extract_tell_preview_from_report(rep_asym)
     assert prev_asym["extra_metrics"]["neg_log10_ce_loss"] == pytest.approx(2.0, abs=1e-3)
-
-    rep_eis = ElectrochemicalAnalysisReport(
-        sample_id="EIS_01",
-        file_source="EIS_01.mpt",
-        technique=ElectrochemicalTechnique.EIS,
-        geometry=ElectrodeGeometry(area_cm2=1.13),
-        processed_data=NormalizedElectrochemicalData(
-            metadata={
-                "z_real_ohm": [5.0, 10.0, 20.0, 30.0],
-                "z_imag_ohm": [0.0, -7.0, -3.0, -15.0],
-                "frequency_hz": [10000.0, 1000.0, 100.0, 1.0],
-            }
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=15.0,
-            characteristic_frequency_hz=0.0,
-        ),
-    )
-    pts_eis, dur_lbl_eis, dur_val_eis = _count_report_data_points(rep_eis)
-    assert pts_eis == 4
-    assert dur_lbl_eis == "Freq Span"
-    assert "Hz" in dur_val_eis
+    pts_asym, dur_lbl_asym, dur_val_asym = _count_report_data_points(rep_asym)
+    assert pts_asym == 2
+    assert dur_lbl_asym == "Duration"
+    assert dur_val_asym == "1.0 h"
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +269,6 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
     from models import (
         ActiveCyclingMetrics,
         CVAnalysis,
-        EISAnalysis,
         ElectrochemicalAnalysisReport,
         ElectrochemicalTechnique,
         ElectrodeGeometry,
@@ -428,11 +407,6 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
                     "frequency_hz": [10000.0, 1200.0, 150.0, 20.0, 0.5],
                 }
             ),
-            eis=EISAnalysis(
-                solution_resistance_rs_ohm=4.5,
-                charge_transfer_resistance_rct_ohm=18.0,
-                characteristic_frequency_hz=0.0,
-            ),
         )
         captured_figs.clear()
         at.session_state["custom_analysis_report"] = rep_eis
@@ -443,14 +417,11 @@ def test_tab4_none_metric_safety_zero_failure_xss_and_factory_delegation():
         assert any("BO Studio" in str(i.value) and "R_ct" in str(i.value) for i in at.info)
         assert not any(b.key == "btn_tab4_tell_commit_single" for b in at.button)
 
-        # Also guard reports with technique == "eis" even when report.eis is None
-        rep_eis_marker_only = ElectrochemicalAnalysisReport(
-            sample_id="EIS_marker_only",
-            file_source="EIS_marker_only.dta",
-            technique=ElectrochemicalTechnique.EIS,
-            geometry=ElectrodeGeometry(area_cm2=1.13),
-            processed_data=NormalizedElectrochemicalData(),
-            eis=None,
+        # Legacy deserialized EIS report (with removed 'eis' payload ignored by Pydantic) also triggers guard
+        rep_eis_marker_only = ElectrochemicalAnalysisReport.model_validate_json(
+            '{"sample_id": "EIS_marker_only", "file_source": "EIS_marker_only.dta", '
+            '"technique": "eis", "geometry": {"area_cm2": 1.13}, "processed_data": {}, '
+            '"eis": {"solution_resistance_rs_ohm": 4.5, "charge_transfer_resistance_rct_ohm": 18.0}}'
         )
         captured_figs.clear()
         at.session_state["custom_analysis_report"] = rep_eis_marker_only

@@ -417,8 +417,6 @@ def compute_cell_performance_score(
     - Asymmetric (`Zn||Cu`): `round(ce_clamped / (1 + max(0, nuc) / 100), 3)`.
     - Full Cell: retention weighted by canonical EE (`average_energy_efficiency_percent` or fallback
       `energy_efficiency_percent`), or retention alone if EE is absent.
-    - EIS: area-specific resistance merit `round(1000 / (1 + asr_rct + asr_rs), 3)` matching
-      `TECHNIQUE_OBJECTIVE_PRESETS["EIS"]` (`asr = R * area_cm2`).
     - LSV: `round((esw * 50) / (1 + jcorr), 3)`.
     - CV: `round(100 / (1 + max(0, nuc_or_delta_ep) / 50), 3)`.
     """
@@ -450,18 +448,6 @@ def compute_cell_performance_score(
             return 0.0
         ee = resolve_full_cell_ee(fc)
         return _score_full_cell(ret, ee)
-
-    if report.eis is not None:
-        eis = report.eis
-        rct = _safe_finite_float(eis.charge_transfer_resistance_rct_ohm)
-        if rct is None:
-            return None
-        rs = _safe_finite_float(eis.solution_resistance_rs_ohm)
-        area_raw = _safe_finite_float(getattr(report.geometry, "area_cm2", None))
-        area = area_raw if (area_raw is not None and area_raw > 0.0) else 1.0
-        asr_rct = max(0.0, rct) * area
-        asr_rs = (max(0.0, rs) * area) if rs is not None else 0.0
-        return _score_eis(asr_rct, asr_rs)
 
     if report.lsv is not None:
         lsv = report.lsv
@@ -619,25 +605,6 @@ def extract_pareto_vector(
         if ee is not None and ee >= 0.0:
             return True, (ret, ee)
         return True, (ret,)
-
-    if report.eis is not None:
-        rct = _lookup_metric(
-            obs.objectives,
-            obs.extra_metrics,
-            "asr_rct_ohm_cm2",
-            "charge_transfer_resistance_rct_ohm",
-        )
-        rs = _lookup_metric(
-            obs.objectives,
-            obs.extra_metrics,
-            "asr_rs_ohm_cm2",
-            "solution_resistance_rs_ohm",
-        )
-        if rct is None or rct < 0.0:
-            return False, None
-        if rs is not None and rs >= 0.0:
-            return True, (-rct, -rs)
-        return True, (-rct,)
 
     if report.lsv is not None:
         esw = _safe_finite_float(obs.objectives.get("electrochemical_stability_window_v"))

@@ -30,7 +30,6 @@ from models import (
     CampaignResult,
     Concentration,
     DispensingSchedule,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrodeGeometry,
     ExtractedAdditive,
@@ -1226,13 +1225,6 @@ def test_ui_tab4_first_class_cv_lsv_eis_guard_fullcell_dqdv_and_trilingual():
                 "z_imag_ohm": [0.0, -2.5, -6.5, -9.0, -5.2, 0.0],
                 "frequency_hz": [100000, 10000, 1000, 100, 10, 1],
             },
-        ),
-        eis=EISAnalysis(
-            technique="eis",
-            solution_resistance_rs_ohm=2.25,
-            charge_transfer_resistance_rct_ohm=26.25,
-            characteristic_frequency_hz=150.0,
-            equivalent_circuit="R_s + R_ct // CPE",
         ),
     )
     at.session_state["custom_analysis_report"] = eis_report

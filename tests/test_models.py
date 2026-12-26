@@ -25,7 +25,6 @@ from models import (
     CyclerRawData,
     DoEParameter,
     DoEPlan,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -587,28 +586,26 @@ class TestBOSchemas:
         assert obs_asym_bad.is_viable is False
         assert obs_asym_bad.failure_mode == "anomalous_ce"
 
+        # Legacy serialized EIS report deserializes safely via extra='ignore' and is treated as unsupported
+        legacy_eis_report = ElectrochemicalAnalysisReport.model_validate_json(
+            '{"sample_id": "S06", "file_source": "eis.csv", "technique": "eis", '
+            '"geometry": {"area_cm2": 1.0}, "processed_data": {}, '
+            '"eis": {"technique": "eis", "solution_resistance_rs_ohm": 2.5, '
+            '"charge_transfer_resistance_rct_ohm": 38.0, "characteristic_frequency_hz": 120.0}}'
+        )
+        assert legacy_eis_report.technique == ElectrochemicalTechnique.EIS
         obs_eis = OptimizationObservation.from_cell_result(
             FormulatedCellResult(
                 sample_id="S06",
                 vial_id="A6",
                 additive_conc_mM=5.0,
                 salt_conc_M=2.0,
-                analysis_report=ElectrochemicalAnalysisReport(
-                    sample_id="S06",
-                    file_source="eis.csv",
-                    technique="eis",
-                    geometry=ElectrodeGeometry(area_cm2=1.0),
-                    processed_data=NormalizedElectrochemicalData(),
-                    eis=EISAnalysis(
-                        solution_resistance_rs_ohm=2.5,
-                        charge_transfer_resistance_rct_ohm=38.0,
-                        characteristic_frequency_hz=120.0,
-                    ),
-                ),
+                analysis_report=legacy_eis_report,
             )
         )
-        assert obs_eis.objectives["charge_transfer_resistance_rct_ohm"] == 38.0
-        assert obs_eis.extra_metrics["asr_rct_ohm_cm2"] == 38.0
+        assert obs_eis.is_viable is False
+        assert obs_eis.failure_mode == "unrecognized_technique"
+        assert obs_eis.objectives == {}
 
         obs_fc = OptimizationObservation.from_cell_result(
             FormulatedCellResult(

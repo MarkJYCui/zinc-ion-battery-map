@@ -1137,24 +1137,10 @@ def _parse_cycler_bytes_in_temp(
 
 
 def _count_report_data_points(report: ElectrochemicalAnalysisReport) -> Tuple[int, str, str]:
-    """Compute `(pts_count, duration_label, duration_value_str)` safely across all techniques."""
+    """Compute `(pts_count, duration_label, duration_value_str)` safely across supported techniques."""
     d = report.processed_data
     if d is None:
         return 0, "Duration", "N/A"
-    meta = d.metadata if isinstance(getattr(d, "metadata", None), dict) else {}
-    zr = meta.get("z_real_ohm") or []
-    freq = meta.get("frequency_hz") or []
-    is_eis = bool(report.eis is not None or (len(d.voltage_v or []) == 0 and len(zr) > 0))
-    if is_eis:
-        pts_count = len(zr)
-        fin_f = [float(f) for f in freq if _safe_float_or_none(f) is not None and float(f) > 0.0]
-        if fin_f:
-            return pts_count, "Freq Span", f"{min(fin_f):.2g}–{max(fin_f):.2g} Hz"
-        fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
-        if fin_t:
-            return pts_count, "Duration", f"{max(fin_t):.1f} {d.time_unit or 'h'}"
-        return pts_count, "Duration", "N/A"
-
     pts_count = len(d.voltage_v or [])
     fin_t = [float(t) for t in (d.display_time or []) if _safe_float_or_none(t) is not None]
     max_dur = max(fin_t) if fin_t else 0.0
@@ -1295,15 +1281,6 @@ def _format_tell_preview_summary(
             ("Average CE", _fmt_metric(extra.get("average_coulombic_efficiency_percent"), ".2f", " %")),
             ("Cycles", str(report.full_cell.total_cycles)),
         ]
-    if report.eis is not None:
-        p = _fmt_metric(objs.get("charge_transfer_resistance_rct_ohm"), ".2f", " Ω")
-        s = _fmt_metric(objs.get("solution_resistance_rs_ohm"), ".2f", " Ω")
-        return p, s, [
-            ("R_ct", p),
-            ("R_s", s),
-            ("ASR R_ct·A", _fmt_metric(objs.get("asr_rct_ohm_cm2"), ".2f", " Ω·cm²")),
-            ("f_apex", _fmt_metric(extra.get("characteristic_frequency_hz"), ".1f", " Hz")),
-        ]
     if report.lsv is not None:
         p = _fmt_metric(objs.get("electrochemical_stability_window_v"), ".3f", " V")
         s = _fmt_metric(objs.get("corrosion_current_jcorr_ma_cm2"), ".4f", " mA/cm²")
@@ -1379,7 +1356,7 @@ def _build_slim_observation_from_report(
     merged_extra: Dict[str, Optional[float]] = dict(existing_obs.extra_metrics) if existing_obs is not None else {}
 
     sugg_prof = str(prev["suggested_profile"])
-    if sugg_prof in ("EIS", "LSV", "CV") and sugg_prof != active_bo_profile:
+    if sugg_prof in ("LSV", "CV") and sugg_prof != active_bo_profile:
         for k, v in prev["objectives"].items():
             if v is not None:
                 merged_extra[k] = v

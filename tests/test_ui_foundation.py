@@ -329,31 +329,31 @@ def test_app_core_no_importlib_reload_and_inmemory_html_cache():
         ElectrochemicalAnalysisReport,
         ElectrochemicalTechnique,
         ElectrodeGeometry,
+        LSVAnalysis,
         NormalizedElectrochemicalData,
-        EISAnalysis,
     )
 
     rep1 = ElectrochemicalAnalysisReport(
-        sample_id="EIS_A",
-        file_source="eis_a.mpt",
-        technique=ElectrochemicalTechnique.EIS,
+        sample_id="LSV_A",
+        file_source="lsv_a.mpt",
+        technique=ElectrochemicalTechnique.LSV,
         geometry=ElectrodeGeometry(area_cm2=1.13),
         processed_data=NormalizedElectrochemicalData(
-            time_hours=[0.0, 0.1],
-            voltage_v=[0.0, 0.0],
-            current_ma=[0.0, 0.0],
-            metadata={"z_real_ohm": [5.0, 20.0], "z_imag_ohm": [0.0, -10.0], "frequency_hz": [10000.0, 100.0]},
+            time_s=[0.0, 10.0],
+            display_time=[0.0, 10.0],
+            voltage_v=[-0.3, 0.2],
+            current_ma=[-1.5, 0.5],
+            current_density_ma_cm2=[-1.33, 0.44],
+            metadata={"scan_rate_mv_s": 1.0},
         ),
-        eis=EISAnalysis(solution_resistance_rs_ohm=5.0, charge_transfer_resistance_rct_ohm=15.0),
+        lsv=LSVAnalysis(electrochemical_stability_window_v=2.2, corrosion_current_jcorr_ma_cm2=0.08),
     )
     rep2 = rep1.model_copy(
         update={
             "processed_data": rep1.processed_data.model_copy(
-                update={
-                    "metadata": {"z_real_ohm": [5.0, 45.0], "z_imag_ohm": [0.0, -22.0], "frequency_hz": [10000.0, 100.0]}
-                }
+                update={"metadata": {"scan_rate_mv_s": 5.0}}
             ),
-            "eis": EISAnalysis(solution_resistance_rs_ohm=5.0, charge_transfer_resistance_rct_ohm=40.0),
+            "lsv": LSVAnalysis(electrochemical_stability_window_v=2.6, corrosion_current_jcorr_ma_cm2=0.03),
         }
     )
     html_out = ElectrochemicalPlotEngine().render_html(rep1)
@@ -361,11 +361,11 @@ def test_app_core_no_importlib_reload_and_inmemory_html_cache():
     post_existing = set(reports_dir.glob("*")) if reports_dir.exists() else set()
     assert post_existing == pre_existing, "In-memory render_html must not leak files to ./reports/"
 
-    # Verify _hash_analysis_report distinguishes EIS metadata & sub-model differences
+    # Verify _hash_analysis_report distinguishes technique metadata & sub-model differences
     h1 = _hash_analysis_report(rep1)
     h2 = _hash_analysis_report(rep2)
     assert isinstance(hash(h1), int) and isinstance(hash(h2), int)
-    assert h1 != h2, "_hash_analysis_report must distinguish EIS metadata/model changes"
+    assert h1 != h2, "_hash_analysis_report must distinguish technique metadata/model changes"
 
 
 # ---------------------------------------------------------------------------

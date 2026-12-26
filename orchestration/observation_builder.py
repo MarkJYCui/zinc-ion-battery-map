@@ -242,64 +242,6 @@ def _extract_full_cell_fields(
     )
 
 
-def _extract_eis_fields(
-    report: ElectrochemicalAnalysisReport,
-    tech_str: str,
-) -> ReportObservationFields:
-    eis = report.eis
-    assert eis is not None
-    area_raw = _safe_finite_float(getattr(report.geometry, "area_cm2", None))
-    area = area_raw if (area_raw is not None and area_raw > 0.0) else 1.13097
-
-    rct = _safe_finite_float(eis.charge_transfer_resistance_rct_ohm)
-    rs = _safe_finite_float(eis.solution_resistance_rs_ohm)
-    f_apex = _safe_finite_float(eis.characteristic_frequency_hz)
-    asr_rct = _finite_product(rct, area)
-    asr_rs = _finite_product(rs, area)
-
-    objectives: Dict[str, Optional[float]] = {
-        "asr_rct_ohm_cm2": asr_rct,
-        "asr_rs_ohm_cm2": asr_rs,
-        "charge_transfer_resistance_rct_ohm": rct,
-        "solution_resistance_rs_ohm": rs,
-    }
-    extra_metrics: Dict[str, Optional[float]] = {
-        "asr_rct_ohm_cm2": asr_rct,
-        "asr_rs_ohm_cm2": asr_rs,
-        "charge_transfer_resistance_rct_ohm": rct,
-        "solution_resistance_rs_ohm": rs,
-        "characteristic_frequency_hz": f_apex,
-    }
-
-    is_viable = True
-    status: ObservationStatus = "viable"
-    failure_mode = "none"
-    qa_warnings: List[str] = []
-
-    if rct is None:
-        qa_warnings.append("Missing R_ct (None)")
-    if rs is None:
-        qa_warnings.append("Missing R_s (None)")
-    if rct is None and rs is None:
-        is_viable = False
-        status = "failed"
-        failure_mode = "missing_metrics"
-
-    return ReportObservationFields(
-        technique=tech_str,
-        suggested_profile="EIS",
-        objectives=objectives,
-        extra_metrics=extra_metrics,
-        status=status,
-        failure_mode=failure_mode,
-        is_viable=is_viable,
-        is_censored=False,
-        censor_bound_hours=None,
-        overpotential_masked=False,
-        qa_warnings=qa_warnings,
-    )
-
-
 def _extract_lsv_fields(
     report: ElectrochemicalAnalysisReport,
     tech_str: str,
@@ -421,8 +363,6 @@ def extract_report_observation_fields(
         return _extract_asymmetric_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
     if report.full_cell is not None:
         return _extract_full_cell_fields(report, tech_str, min_viable_cycles=min_viable_cycles)
-    if report.eis is not None:
-        return _extract_eis_fields(report, tech_str)
     if report.lsv is not None:
         return _extract_lsv_fields(report, tech_str)
     if report.cv is not None:

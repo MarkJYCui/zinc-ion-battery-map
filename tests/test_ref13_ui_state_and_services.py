@@ -28,12 +28,12 @@ from models import (
     ConcentrationAnchor,
     DispensingSchedule,
     DoEPlan,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
     FormulatedCellResult,
     FormulationPoint,
+    LSVAnalysis,
     NormalizedElectrochemicalData,
     RoboticVial,
     SymmetricCellAnalysis,
@@ -684,7 +684,7 @@ def test_ref13_tell_preview_snapshot_restore_and_custom_dossier_builder():
     assert merged_plan is not None and len(merged_plan.formulations) == 4
     assert merged_sched is not None and merged_sched.total_vials == 4
 
-    # Tell preview + slim observation (symmetric survivor + auxiliary EIS merge into extra_metrics)
+    # Tell preview + slim observation (symmetric survivor + auxiliary LSV merge into extra_metrics)
     rep_surv = _make_symmetric_report("S01", lifespan_h=150.0, overpot_mv=24.0, shorted=False)
     prev_surv = _extract_tell_preview_from_report(rep_surv)
     assert prev_surv["suggested_profile"] == "Zn||Zn" and prev_surv["is_viable"] is True
@@ -703,42 +703,40 @@ def test_ref13_tell_preview_snapshot_restore_and_custom_dossier_builder():
     )
     assert obs_surv.status == "censored" and obs_surv.is_censored is True and obs_surv.censor_bound_hours == pytest.approx(150.0)
 
-    # Auxiliary EIS measurement on the same cell merges into extra_metrics without clobbering Zn||Zn objectives
-    rep_eis = ElectrochemicalAnalysisReport(
+    # Auxiliary LSV measurement on the same cell merges into extra_metrics without clobbering Zn||Zn objectives
+    rep_lsv = ElectrochemicalAnalysisReport(
         sample_id="S01",
-        file_source="S01_eis.csv",
-        technique=ElectrochemicalTechnique.EIS,
+        file_source="S01_lsv.csv",
+        technique=ElectrochemicalTechnique.LSV,
         geometry=ElectrodeGeometry(area_cm2=1.13),
         processed_data=NormalizedElectrochemicalData(
-            time_s=[],
-            display_time=[],
-            voltage_v=[],
-            current_ma=[],
-            metadata={"z_real_ohm": [5.0, 25.0], "z_imag_ohm": [-1.0, -12.0], "frequency_hz": [1e4, 1.0]},
+            time_s=[0.0, 10.0],
+            display_time=[0.0, 10.0],
+            voltage_v=[-0.2, 0.2],
+            current_ma=[-1.0, 1.0],
         ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=20.0,
-            asr_rs_ohm_cm2=5.65,
-            asr_rct_ohm_cm2=22.6,
-            characteristic_frequency_hz=120.0,
+        lsv=LSVAnalysis(
+            electrochemical_stability_window_v=2.45,
+            corrosion_current_jcorr_ma_cm2=0.045,
+            her_onset_potential_v=-0.19,
         ),
     )
-    obs_merged_eis = _build_slim_observation_from_report(
-        report=rep_eis,
+    obs_merged_lsv = _build_slim_observation_from_report(
+        report=rep_lsv,
         sample_id="S01",
         vial_id="A1",
         iteration_round=0,
         additive_conc_mM=5.0,
         salt_conc_M=1.5,
         right_censored=False,
-        source_filename="S01_eis.csv",
+        source_filename="S01_lsv.csv",
         source_sha256="b" * 64,
         active_bo_profile="Zn||Zn",
         existing_obs=obs_surv,
     )
-    assert obs_merged_eis.objectives["active_lifespan_hours"] == pytest.approx(150.0)
-    assert obs_merged_eis.extra_metrics["asr_rct_ohm_cm2"] == pytest.approx(22.6)
+    assert obs_merged_lsv.objectives["active_lifespan_hours"] == pytest.approx(150.0)
+    assert obs_merged_lsv.extra_metrics["electrochemical_stability_window_v"] == pytest.approx(2.45)
+    assert obs_merged_lsv.extra_metrics["corrosion_current_jcorr_ma_cm2"] == pytest.approx(0.045)
 
     rep_c1 = _make_symmetric_report("S02", lifespan_h=0.5, overpot_mv=2.0, shorted=True, failure_cycle=1)
     obs_c1 = _build_slim_observation_from_report(

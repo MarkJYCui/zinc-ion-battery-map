@@ -56,7 +56,6 @@ def _hash_analysis_report(report: ElectrochemicalAnalysisReport) -> Tuple[Any, .
         report.asymmetric_cell.model_dump_json() if report.asymmetric_cell is not None else None,
         report.full_cell.model_dump_json() if report.full_cell is not None else None,
         report.lsv.model_dump_json() if report.lsv is not None else None,
-        report.eis.model_dump_json() if report.eis is not None else None,
         report.cv.model_dump_json() if report.cv is not None else None,
     )
     return (

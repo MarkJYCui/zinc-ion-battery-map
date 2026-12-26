@@ -72,7 +72,7 @@ def _sample_anchor() -> models.ConcentrationAnchor:
 def test_models_facade_reexport_parity_and_submodule_identities():
     """Every public & compat symbol in `schemas` is re-exported identically from `models`."""
     assert set(models.__all__) == set(schemas.__all__)
-    assert len(models.__all__) == 40
+    assert len(models.__all__) == 39
 
     for name in schemas.__all__:
         assert hasattr(models, name), f"models missing re-export '{name}'"
@@ -95,7 +95,21 @@ def test_unused_schema_symbols_cleaned_and_referenced_fields_preserved():
     """Zero-ref symbols removed while test/LLM-referenced fields stay intact."""
     assert not hasattr(models, "ElectrolyteCompatibility")
     assert not hasattr(schemas, "ElectrolyteCompatibility")
+    assert not hasattr(models, "EISAnalysis")
+    assert not hasattr(schemas, "EISAnalysis")
+    assert "eis" not in models.ElectrochemicalAnalysisReport.model_fields
+    assert models.ElectrochemicalTechnique.EIS.value == "eis"
     assert "allow_stock_resize" not in models.FormulationConstraints.model_fields
+
+    # Legacy serialized EIS analysis report JSON still deserializes cleanly (extra='ignore')
+    legacy_eis_rep = models.ElectrochemicalAnalysisReport.model_validate_json(
+        '{"sample_id": "LEGACY_EIS", "file_source": "legacy.mpr", "technique": "eis", '
+        '"geometry": {"area_cm2": 1.13}, "processed_data": {}, '
+        '"eis": {"technique": "eis", "solution_resistance_rs_ohm": 4.2, '
+        '"charge_transfer_resistance_rct_ohm": 19.5}}'
+    )
+    assert legacy_eis_rep.technique == models.ElectrochemicalTechnique.EIS
+    assert not hasattr(legacy_eis_rep, "eis")
 
     # Legacy serialized JSON containing removed field still deserializes cleanly (extra='ignore')
     fc_legacy = models.FormulationConstraints.model_validate(
@@ -372,7 +386,6 @@ def test_observation_builder_nonfinite_and_all_none_across_all_six_techniques():
         asymmetric_cell=None,
         full_cell=None,
         lsv=None,
-        eis=None,
         cv=None,
         summary_metrics={},
         active_cycling_metrics=None,
@@ -473,50 +486,19 @@ def test_observation_builder_nonfinite_and_all_none_across_all_six_techniques():
     assert obs_fc_fb.is_viable is True
     assert obs_fc_fb.objectives["average_energy_efficiency_percent"] == pytest.approx(82.5)
 
-    # 4. EIS: NaN/Inf & all-None -> non-viable; overflow ASR product guarded
-    rep_eis_nan = models.ElectrochemicalAnalysisReport(
-        sample_id="S_EIS_NAN",
-        file_source="eis_nan.mpt",
+    # 4. EIS auto-detect marker report: unsupported for automated extraction -> non-viable
+    rep_eis_marker = models.ElectrochemicalAnalysisReport(
+        sample_id="S_EIS_MARKER",
+        file_source="eis_marker.mpt",
         technique=models.ElectrochemicalTechnique.EIS,
         geometry=models.ElectrodeGeometry(area_cm2=2.0),
         processed_data=_blank_norm(),
-        eis=models.EISAnalysis(
-            solution_resistance_rs_ohm=nan,
-            charge_transfer_resistance_rct_ohm=inf,
-            characteristic_frequency_hz=nan,
-        ),
     )
-    obs_eis_nan = models.OptimizationObservation.from_cell_result(_wrap_cell("S_EIS_NAN", rep_eis_nan))
-    assert obs_eis_nan.is_viable is False
-    assert obs_eis_nan.status == "failed"
-    assert obs_eis_nan.failure_mode == "missing_metrics"
-    assert obs_eis_nan.objectives["charge_transfer_resistance_rct_ohm"] is None
-    assert obs_eis_nan.objectives["asr_rct_ohm_cm2"] is None
-
-    rep_eis_none = models.ElectrochemicalAnalysisReport(
-        sample_id="S_EIS_NONE",
-        file_source="eis_none.mpt",
-        technique=models.ElectrochemicalTechnique.EIS,
-        geometry=models.ElectrodeGeometry(area_cm2=2.0),
-        processed_data=_blank_norm(),
-        eis=models.EISAnalysis(),
-    )
-    obs_eis_none = models.OptimizationObservation.from_cell_result(_wrap_cell("S_EIS_NONE", rep_eis_none))
-    assert obs_eis_none.is_viable is False
-    assert obs_eis_none.status == "failed"
-
-    rep_eis_overflow = models.ElectrochemicalAnalysisReport(
-        sample_id="S_EIS_OVF",
-        file_source="eis_ovf.mpt",
-        technique=models.ElectrochemicalTechnique.EIS,
-        geometry=models.ElectrodeGeometry(area_cm2=10.0),
-        processed_data=_blank_norm(),
-        eis=models.EISAnalysis(charge_transfer_resistance_rct_ohm=1e308, solution_resistance_rs_ohm=5.0),
-    )
-    obs_eis_ovf = models.OptimizationObservation.from_cell_result(_wrap_cell("S_EIS_OVF", rep_eis_overflow))
-    assert obs_eis_ovf.is_viable is True
-    assert obs_eis_ovf.objectives["asr_rct_ohm_cm2"] is None
-    assert obs_eis_ovf.objectives["asr_rs_ohm_cm2"] == pytest.approx(50.0)
+    obs_eis_marker = models.OptimizationObservation.from_cell_result(_wrap_cell("S_EIS_MARKER", rep_eis_marker))
+    assert obs_eis_marker.is_viable is False
+    assert obs_eis_marker.status == "failed"
+    assert obs_eis_marker.failure_mode == "unrecognized_technique"
+    assert obs_eis_marker.objectives == {}
 
     # 5. LSV: NaN/Inf & all-None -> non-viable; cathodic-only HER onset remains viable
     rep_lsv_nan = models.ElectrochemicalAnalysisReport(
@@ -694,26 +676,13 @@ def test_observation_builder_parity_with_app_tell_preview_across_all_techniques(
                 total_cycles=100,
             ),
         ),
-        # EIS viable + all-None failed
+        # EIS lightweight marker report (unsupported for automated Tell extraction)
         models.ElectrochemicalAnalysisReport(
-            sample_id="P_EIS_OK",
-            file_source="eis_ok.mpt",
+            sample_id="P_EIS_MARKER",
+            file_source="eis_marker.mpt",
             technique=models.ElectrochemicalTechnique.EIS,
             geometry=models.ElectrodeGeometry(area_cm2=2.0),
             processed_data=_blank_norm(),
-            eis=models.EISAnalysis(
-                solution_resistance_rs_ohm=4.0,
-                charge_transfer_resistance_rct_ohm=18.5,
-                characteristic_frequency_hz=125.0,
-            ),
-        ),
-        models.ElectrochemicalAnalysisReport(
-            sample_id="P_EIS_NONE",
-            file_source="eis_none.mpt",
-            technique=models.ElectrochemicalTechnique.EIS,
-            geometry=models.ElectrodeGeometry(area_cm2=2.0),
-            processed_data=_blank_norm(),
-            eis=models.EISAnalysis(),
         ),
         # LSV viable + NaN failed
         models.ElectrochemicalAnalysisReport(

@@ -15,7 +15,6 @@ from exports.campaign import (
     generate_campaign_summary_xlsx,
 )
 from exports.electrochemistry import (
-    _build_eis_spectrum_rows as _build_eis_spectrum_rows,
     _build_timeseries_rows as _build_timeseries_rows,
     generate_electrochemical_dataset_csv,
     generate_electrochemical_dataset_xlsx,

@@ -548,10 +548,6 @@ def extract_cell_summary_columns(c: FormulatedCellResult) -> Tuple[Any, Any, str
         act_h = f"{fc.total_cycles} cycles"
         overpot = fmt_num(fc.capacity_retention_percent, ".1f", "% ret")
         fail_mode = "Anomalous CE" if getattr(fc, "anomalous_ce_detected", False) else "None"
-    elif rep.eis is not None:
-        act_h = fmt_num(rep.eis.solution_resistance_rs_ohm, ".2f", " Ω Rs")
-        overpot = fmt_num(rep.eis.charge_transfer_resistance_rct_ohm, ".2f", " Ω Rct")
-        fail_mode = "None"
     elif rep.lsv is not None:
         act_h = fmt_num(rep.lsv.electrochemical_stability_window_v, ".2f", " V ESW")
         overpot = fmt_num(rep.lsv.corrosion_current_jcorr_ma_cm2, ".4f", " mA/cm²")

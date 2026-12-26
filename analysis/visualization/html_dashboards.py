@@ -1,7 +1,7 @@
 """Standalone interactive HTML dashboard renderer (`ElectrochemicalPlotEngine`).
 
 Delegates trace/annotation/vline construction directly to `technique_figures` and `bo_figures`,
-aligning `_render_{cv,lsv,eis}_dashboard` with `create_{cv,lsv,eis}_figure(s)` (fixing
+aligning `_render_{cv,lsv}_dashboard` with `create_{cv,lsv}_figure(s)` (fixing
 previously missing CV onset vlines, LSV `E_corr`/HER vlines, and hardcoded template drift).
 """
 
@@ -30,7 +30,6 @@ from analysis.visualization.technique_figures import (
     create_cv_figure,
     create_doe_design_figure,
     create_dqdv_figure,
-    create_eis_figure,
     create_full_cell_figures,
     create_generic_figures,
     create_lsv_figures,
@@ -66,7 +65,10 @@ class ElectrochemicalPlotEngine:
         if tech == ElectrochemicalTechnique.LSV:
             return self._render_lsv_dashboard(report)
         if tech == ElectrochemicalTechnique.EIS:
-            return self._render_eis_dashboard(report)
+            raise ValueError(
+                "Automated raw EIS Nyquist dashboard rendering is not supported. "
+                "Fit impedance spectra in dedicated software such as ZView or RelaxIS."
+            )
         if tech == ElectrochemicalTechnique.CV:
             return self._render_cv_dashboard(report)
         return self._render_generic_dashboard(report)
@@ -285,23 +287,6 @@ class ElectrochemicalPlotEngine:
         """
         return self._generate_html_container(report, summary_html, plots)
 
-    def _render_eis_dashboard(self, report: ElectrochemicalAnalysisReport) -> str:
-        eis = report.eis
-        fig_nyquist = create_eis_figure(report, title="Nyquist Impedance Spectrum")
-        plots = [figure_to_dashboard_spec("plot_nyquist", fig_nyquist)]
-
-        eq_circuit = eis.equivalent_circuit if (eis and eis.equivalent_circuit) else "R_s + R_ct // CPE"
-        summary_html = f"""
-        <div class="metrics-card">
-            <h3>Impedance Spectroscopy Equivalent Circuit</h3>
-            <p><strong>Equivalent Circuit:</strong> {esc(eq_circuit)}</p>
-            <p><strong>Solution Resistance (R_s):</strong> {esc(fmt_num(eis.solution_resistance_rs_ohm if eis else None, '.3f', ' Ω'))}</p>
-            <p><strong>Charge-Transfer Resistance (R_ct):</strong> {esc(fmt_num(eis.charge_transfer_resistance_rct_ohm if eis else None, '.3f', ' Ω'))}</p>
-            <p><strong>Characteristic Frequency:</strong> {esc(fmt_num(eis.characteristic_frequency_hz if eis else None, '.2f', ' Hz'))}</p>
-        </div>
-        """
-        return self._generate_html_container(report, summary_html, plots)
-
     def _render_cv_dashboard(self, report: ElectrochemicalAnalysisReport) -> str:
         cv = report.cv
         fig_cv = create_cv_figure(report, title="Zinc Cyclic Voltammetry (CV) Curve", trace_color="#ff7f0e")
@@ -343,7 +328,6 @@ class ElectrochemicalPlotEngine:
     # Static figure-factory aliases preserving 100% class-level API parity
     create_cv_figure = staticmethod(create_cv_figure)
     create_lsv_figures = staticmethod(create_lsv_figures)
-    create_eis_figure = staticmethod(create_eis_figure)
     create_dqdv_figure = staticmethod(create_dqdv_figure)
     create_bo_surface_figure = staticmethod(create_bo_surface_figure)
     create_bo_convergence_figure = staticmethod(create_bo_convergence_figure)

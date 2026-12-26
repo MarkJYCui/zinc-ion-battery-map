@@ -213,14 +213,6 @@ class LSVAnalysis(BaseModel):
     electrochemical_stability_window_v: Optional[float] = None
 
 
-class EISAnalysis(BaseModel):
-    technique: str = "eis"
-    solution_resistance_rs_ohm: Optional[float] = None
-    charge_transfer_resistance_rct_ohm: Optional[float] = None
-    characteristic_frequency_hz: Optional[float] = None
-    equivalent_circuit: str = "R(RQ)"
-
-
 class CVAnalysis(BaseModel):
     technique: str = "cv"
     anodic_peak_potential_epa_v: Optional[float] = None
@@ -244,7 +236,6 @@ class ElectrochemicalAnalysisReport(BaseModel):
     asymmetric_cell: Optional[AsymmetricHalfCellAnalysis] = None
     full_cell: Optional[FullCellAnalysis] = None
     lsv: Optional[LSVAnalysis] = None
-    eis: Optional[EISAnalysis] = None
     cv: Optional[CVAnalysis] = None
     summary_metrics: Dict[str, Any] = Field(default_factory=dict)
     active_cycling_metrics: Optional[ActiveCyclingMetrics] = None
@@ -274,7 +265,6 @@ __all__ = [
     "AsymmetricHalfCellCycleMetric",
     "CVAnalysis",
     "CyclerRawData",
-    "EISAnalysis",
     "ElectrochemicalAnalysisReport",
     "ElectrochemicalTechnique",
     "ElectrodeGeometry",

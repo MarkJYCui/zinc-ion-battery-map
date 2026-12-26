@@ -23,7 +23,6 @@ from analysis.ingestion.watchdog import CyclerWatchdog
 from analysis.parsers import parse_cycler_file
 from analysis.processing.normalizer import ElectrochemicalNormalizer
 from analysis.techniques.cv import CVAnalyzer
-from analysis.techniques.eis import EISAnalyzer
 from analysis.techniques.galvanostatic import (
     AsymmetricCellAnalyzer,
     FullCellAnalyzer,
@@ -36,7 +35,6 @@ from models import (
     AsymmetricHalfCellAnalysis,
     CVAnalysis,
     CyclerRawData,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -100,7 +98,6 @@ class _TechniqueDispatchResult:
     asymmetric_cell: Optional[AsymmetricHalfCellAnalysis] = None
     full_cell: Optional[FullCellAnalysis] = None
     lsv: Optional[LSVAnalysis] = None
-    eis: Optional[EISAnalysis] = None
     cv: Optional[CVAnalysis] = None
     summary_metrics: Dict[str, Any] = field(default_factory=dict)
     truncated_json_data: Optional[NormalizedElectrochemicalData] = None
@@ -455,15 +452,8 @@ def _dispatch_technique_analysis(
         )
 
     if technique == ElectrochemicalTechnique.EIS:
-        eis_res = EISAnalyzer().analyze(raw_data)
-        return _TechniqueDispatchResult(
-            eis=eis_res,
-            summary_metrics={
-                "solution_resistance_rs_ohm": eis_res.solution_resistance_rs_ohm,
-                "charge_transfer_resistance_rct_ohm": eis_res.charge_transfer_resistance_rct_ohm,
-                "f_apex_hz": eis_res.characteristic_frequency_hz,
-            },
-        )
+        # Lightweight Auto-Detect marker only; raw EIS fitting is intentionally unsupported.
+        return _TechniqueDispatchResult(summary_metrics={})
 
     if technique == ElectrochemicalTechnique.CV:
         cv_res = CVAnalyzer().analyze(normalized_data)
@@ -536,15 +526,29 @@ def run_analysis(
             file_source=file_source,
         )
 
+    req_technique = str(opts.technique_str or "auto").strip().lower()
+    if req_technique == "eis":
+        raise ValueError(
+            "Automated raw EIS Nyquist analysis is not supported. "
+            "Fit impedance spectra in dedicated software such as ZView or RelaxIS, "
+            "then enter the fitted R_ct and R_s values in Tab 3 BO Studio under the 'EIS' objective profile."
+        )
+
     path = Path(filepath)
     logger.info("Ingesting cycler file: %s", path.name)
     raw_data = parse_cycler_file(path)
 
     technique = (
         detect_technique(raw_data)
-        if opts.technique_str.lower() == "auto"
-        else ElectrochemicalTechnique(opts.technique_str.lower())
+        if req_technique == "auto"
+        else ElectrochemicalTechnique(req_technique)
     )
+    if technique == ElectrochemicalTechnique.EIS:
+        logger.warning(
+            "Auto-detected EIS dataset '%s': automated raw EIS Nyquist fitting is not supported. "
+            "Fit equivalent circuits in ZView or RelaxIS and enter fitted R_ct/R_s in Tab 3 BO Studio.",
+            path.name,
+        )
 
     is_potentiodynamic_or_eis = technique in {
         ElectrochemicalTechnique.LSV,
@@ -599,7 +603,6 @@ def run_analysis(
         asymmetric_cell=dispatched.asymmetric_cell,
         full_cell=dispatched.full_cell,
         lsv=dispatched.lsv,
-        eis=dispatched.eis,
         cv=dispatched.cv,
         summary_metrics=dispatched.summary_metrics,
         active_cycling_metrics=(
@@ -611,7 +614,7 @@ def run_analysis(
         created_at=datetime.now(timezone.utc).isoformat(),
     )
 
-    if not opts.no_html:
+    if not opts.no_html and technique != ElectrochemicalTechnique.EIS:
         plot_engine = (
             ElectrochemicalPlotEngine(output_dir=opts.output_dir)
             if opts.output_dir
@@ -665,9 +668,17 @@ def add_analysis_arguments(
     parser.add_argument(
         "--technique",
         "-t",
-        type=str,
+        type=lambda s: str(s).strip().lower(),
+        choices=(
+            "auto",
+            "galvanostatic_symmetric",
+            "galvanostatic_asymmetric",
+            "galvanostatic_full_cell",
+            "lsv",
+            "cv",
+        ),
         default="auto",
-        help="Electrochemical technique: auto, galvanostatic_symmetric, galvanostatic_asymmetric, galvanostatic_full_cell, lsv, eis, cv.",
+        help="Electrochemical technique: auto, galvanostatic_symmetric, galvanostatic_asymmetric, galvanostatic_full_cell, lsv, cv.",
     )
     parser.add_argument(
         "--area-cm2",
@@ -836,8 +847,14 @@ def main() -> None:
     print(f"Source File:      {report.file_source}")
     print(f"Electrode Area:   {report.geometry.area_cm2:.4f} cm^2")
     print("\nKey Analytical Metrics:")
-    for k, v in report.summary_metrics.items():
-        print(f"  * {k}: {v}")
+    if report.technique == ElectrochemicalTechnique.EIS:
+        print(
+            "  * Notice: Automated raw EIS Nyquist analysis is not supported. "
+            "Fit spectra in ZView or RelaxIS and enter fitted R_ct/R_s in Tab 3 BO Studio."
+        )
+    else:
+        for k, v in report.summary_metrics.items():
+            print(f"  * {k}: {v}")
 
     if report.visualization_html_path:
         print(f"\nInteractive HTML: file:///{Path(report.visualization_html_path).resolve().as_posix()}")

@@ -3,7 +3,7 @@ Unit and Integration Tests for Phase 3: Electrochemical Analysis & Ingestion Eng
 Covers:
 1. Parsers (ASCII BioLogic/Landt/Arbin, Excel, MPR binary, format detection).
 2. Processing (TimeScaler, RestDetector, MathEngine, ElectrochemicalNormalizer).
-3. Electrochemical Techniques (CV, LSV, EIS, Asymmetric Half-Cell, Full Cell).
+3. Electrochemical Techniques (CV, LSV, Asymmetric Half-Cell, Full Cell; plus Auto-Detect EIS guard).
 4. Adaptive Failure-Aware Cycling Windowing & Dual-Tier Metric Aggregation (Symmetric Cells).
 5. Interactive Dual-Range Visualization (Approach C in Plotly Dashboard: range slider, buttons, failure line).
 6. Manual Windowing & CLI Overrides (--max-time-hours, --max-cycles, --time-window, --trim-post-failure).
@@ -24,7 +24,6 @@ from models import (
     AsymmetricHalfCellAnalysis,
     FullCellAnalysis,
     LSVAnalysis,
-    EISAnalysis,
     CVAnalysis,
     ElectrochemicalAnalysisReport,
     SymmetricCellCycleMetric,
@@ -45,7 +44,6 @@ from analysis.techniques.galvanostatic import (
     FullCellAnalyzer,
 )
 from analysis.techniques.lsv import LSVAnalyzer
-from analysis.techniques.eis import EISAnalyzer
 from analysis.techniques.cv import CVAnalyzer
 from analysis.visualization.plot_engine import ElectrochemicalPlotEngine
 from analysis.analyzer_cli import (
@@ -459,19 +457,48 @@ def test_lsv_electrochemical_stability_window():
     assert lsv_res.electrochemical_stability_window_v >= 2.0
 
 
-def test_eis_analyzer():
-    freqs = [100000.0, 10000.0, 1000.0, 100.0, 10.0, 1.0, 0.1]
-    z_real = [2.0, 3.0, 6.0, 10.0, 12.0, 15.0, 20.0]
-    z_imag = [0.0, 1.5, 4.0, 5.0, 4.0, 1.0, 0.5]
-    raw = CyclerRawData(
-        frequency_hz=freqs,
-        z_real_ohm=z_real,
-        z_imag_ohm=z_imag,
+def test_automated_eis_backend_removed_and_auto_detect_guard_preserved(tmp_path):
+    """FIX-02 (Choice E1): Automated EIS analyzer/Nyquist backend removed; Auto-Detect guard & CLI rejection verified."""
+    import analysis
+    import analysis.techniques as techniques_pkg
+    import analysis.visualization as viz_pkg
+    import analysis.visualization.plot_engine as plot_engine_mod
+
+    repo_root = Path(__file__).resolve().parent.parent
+    assert not (repo_root / "analysis" / "techniques" / "eis.py").exists()
+    assert not hasattr(analysis, "EISAnalyzer")
+    assert not hasattr(techniques_pkg, "EISAnalyzer")
+    assert not hasattr(viz_pkg, "create_eis_figure")
+    assert not hasattr(plot_engine_mod, "create_eis_figure")
+    assert not hasattr(ElectrochemicalPlotEngine, "create_eis_figure")
+
+    eis_csv = tmp_path / "sample_eis.csv"
+    eis_csv.write_text(
+        "freq/Hz,Re(Z)/Ohm,-Im(Z)/Ohm\n"
+        "100000,2.5,0.1\n"
+        "1000,12.0,9.5\n"
+        "1,28.0,0.4\n",
+        encoding="utf-8",
     )
-    eis_res = EISAnalyzer().analyze_raw(raw)
-    assert eis_res.solution_resistance_rs_ohm > 0
-    assert eis_res.charge_transfer_resistance_rct_ohm > 0
-    assert eis_res.equivalent_circuit == "R_s + R_ct // CPE"
+
+    # Explicit technique_str="eis" raises clear ValueError directing users to ZView/RelaxIS
+    with pytest.raises(ValueError, match=r"ZView.*RelaxIS"):
+        run_analysis(eis_csv, technique_str="eis", no_html=True)
+
+    # CLI --technique eis is rejected by parser
+    with pytest.raises(SystemExit):
+        parse_args(["--file", str(eis_csv), "--technique", "eis"])
+
+    # Auto-Detect still recognizes EIS files as lightweight guard marker (no HTML dashboard, no misclassification)
+    rep = run_analysis(eis_csv, technique_str="auto", no_html=False)
+    assert rep.technique == ElectrochemicalTechnique.EIS
+    assert rep.symmetric_cell is None
+    assert rep.asymmetric_cell is None
+    assert rep.full_cell is None
+    assert rep.lsv is None
+    assert rep.cv is None
+    assert rep.summary_metrics == {}
+    assert rep.visualization_html_path is None
 
 
 def test_asymmetric_cell_analyzer():
@@ -1752,48 +1779,6 @@ def test_plot_engine_create_lsv_figures():
     assert "Tafel Slope Kinetics" in fig_tafel.layout.title.text
 
 
-def test_plot_engine_create_eis_figure():
-    """
-    Verifies ElectrochemicalPlotEngine.create_eis_figure renders Nyquist plot
-    with strict 1:1 aspect ratio (scaleanchor='x', scaleratio=1) and Rs / apex annotations.
-    """
-    from analysis.visualization.plot_engine import create_eis_figure
-
-    zr = [2.5, 5.0, 10.0, 18.0, 25.0, 30.0]
-    zi = [0.0, -3.0, -8.0, -10.0, -6.0, 0.0]
-    norm_data = NormalizedElectrochemicalData(
-        time_s=list(range(6)),
-        display_time=[0.0] * 6,
-        voltage_v=[0.0] * 6,
-        current_ma=[0.0] * 6,
-        current_density_ma_cm2=[0.0] * 6,
-        capacity_mah=[0.0] * 6,
-        areal_capacity_mah_cm2=[0.0] * 6,
-        metadata={"z_real_ohm": zr, "z_imag_ohm": zi, "frequency_hz": [100000, 10000, 1000, 100, 10, 1]},
-    )
-    eis_res = EISAnalysis(
-        technique="eis",
-        solution_resistance_rs_ohm=2.5,
-        charge_transfer_resistance_rct_ohm=27.5,
-        characteristic_frequency_hz=100.0,
-        equivalent_circuit="R_s + R_ct // CPE",
-    )
-    report = ElectrochemicalAnalysisReport(
-        sample_id="EIS_Test_Sample",
-        file_source="eis_spec.dta",
-        technique="eis",
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=norm_data,
-        eis=eis_res,
-    )
-
-    fig = create_eis_figure(report)
-    assert fig is not None
-    assert "Nyquist Impedance Spectrum" in fig.layout.title.text
-    assert fig.layout.yaxis.scaleanchor == "x"
-    assert fig.layout.yaxis.scaleratio == 1
-
-
 def test_plot_engine_create_dqdv_figure():
     """
     Verifies ElectrochemicalPlotEngine.create_dqdv_figure creates differential
@@ -1858,36 +1843,6 @@ def test_lsv_pre_sweep_settling_trimming():
     assert res.corrosion_potential_ecorr_v is not None
     assert abs(res.corrosion_potential_ecorr_v - (-0.1)) < 0.05
     assert res.her_onset_potential_v is not None
-
-
-def test_eis_analyzer_local_minimum_rct():
-    """
-    Verifies that EISAnalyzer identifies high-frequency solution resistance (R_s)
-    and charge-transfer resistance (R_ct) from the first local minimum after the apex.
-    """
-    # Synthetic Nyquist semicircle (Rs = 5 Ohm, Rct = 50 Ohm, apex = 25 Ohm) followed by Warburg tail
-    zr = [5.0, 6.0, 10.0, 20.0, 30.0, 45.0, 55.0, 58.0, 65.0, 80.0]
-    zi = [0.2, 5.0, 15.0, 25.0, 20.0, 10.0, 2.0, 4.0, 12.0, 25.0]
-    freq = [100000.0, 50000.0, 10000.0, 1000.0, 500.0, 100.0, 10.0, 5.0, 1.0, 0.1]
-
-    raw = CyclerRawData(
-        time_s=list(range(len(zr))),
-        voltage_v=[0.0] * len(zr),
-        current_ma=[0.0] * len(zr),
-        frequency_hz=freq,
-        z_real_ohm=zr,
-        z_imag_ohm=zi,
-        metadata={"source_file": "sample_eis.mpr"},
-    )
-
-    analyzer = EISAnalyzer()
-    res = analyzer.analyze(raw)
-
-    assert res.solution_resistance_rs_ohm == 5.0
-    # Apex is at zr=20, zi=25; first local min after apex is at index 6 (zr=55, zi=2)
-    # R_ct = 55 - 5 = 50 Ohm
-    assert res.charge_transfer_resistance_rct_ohm == 50.0
-    assert res.characteristic_frequency_hz == 1000.0
 
 
 def test_detect_technique_improved():
@@ -2194,31 +2149,6 @@ def test_generate_electrochemical_dataset_xlsx_all_techniques():
         s3 = z.read("xl/worksheets/sheet3.xml").decode("utf-8")
         assert "Corrosion Potential" in s3
         assert "Cathodic Tafel Slope" in s3
-
-    # 4. EIS
-    eis_report = ElectrochemicalAnalysisReport(
-        sample_id="EIS_01",
-        file_source="eis.mpr",
-        technique="eis",
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[0.0, 10.0],
-            voltage_v=[0.0, 0.0],
-            current_ma=[0.0, 0.0],
-            current_density_ma_cm2=[0.0, 0.0],
-            capacity_mah=[0.0, 0.0],
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=4.5,
-            charge_transfer_resistance_rct_ohm=42.0,
-            characteristic_frequency_hz=1250.0,
-        ),
-    )
-    eis_xlsx = generate_electrochemical_dataset_xlsx(eis_report)
-    with zipfile.ZipFile(io.BytesIO(eis_xlsx)) as z:
-        s3 = z.read("xl/worksheets/sheet3.xml").decode("utf-8")
-        assert "Solution Resistance" in s3
-        assert "Charge Transfer Resistance" in s3
 
 
 # ==============================================================================
@@ -2650,33 +2580,6 @@ def test_generate_campaign_summary_xlsx_adaptive_techniques():
         s5 = z.read("xl/worksheets/sheet5.xml").decode("utf-8")
         assert "Peak Potential Separation" in s5
         assert "270" in s5
-
-    # 3. EIS
-    eis_report = ElectrochemicalAnalysisReport(
-        sample_id="EIS_01",
-        file_source="eis.mpr",
-        technique="eis",
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[0.0, 10.0],
-            voltage_v=[0.0, 0.0],
-            current_ma=[0.0, 0.0],
-            current_density_ma_cm2=[0.0, 0.0],
-            capacity_mah=[0.0, 0.0],
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=3.8,
-            charge_transfer_resistance_rct_ohm=35.2,
-            characteristic_frequency_hz=1450.0,
-        ),
-    )
-    cand.sample_id = "EIS_01"
-    cand.analysis_report = eis_report
-    xlsx_bytes_eis = generate_campaign_summary_xlsx(campaign)
-    with zipfile.ZipFile(io.BytesIO(xlsx_bytes_eis)) as z:
-        s5 = z.read("xl/worksheets/sheet5.xml").decode("utf-8")
-        assert "Solution Resistance" in s5
-        assert "Charge Transfer Resistance" in s5
 
 
 def test_generate_campaign_summary_empty_and_none_safe():
@@ -3691,57 +3594,6 @@ def test_a5_04_lsv_outward_esw_and_no_fabricated_tafel_or_her():
     assert res_oer.electrochemical_stability_window_v is None
     assert res_oer.tafel_slope_cathodic_mv_per_dec is None
     assert res_oer.tafel_slope_anodic_mv_per_dec is None  # flat near E_corr, never fabricated 60.0
-
-
-def test_a5_04_eis_warburg_tail_inductive_loop_and_cpe_circle_fit():
-    """
-    A5-04 (EIS): Recovers true R_s, R_ct, and f_apex under tall Warburg diffusion tails,
-    depressed CPE arcs (n < 1), high-frequency inductive loops, and explicit Im(Z) sign metadata.
-    """
-    freq = np.logspace(5, -2, 60)
-    w = 2.0 * np.pi * freq
-    rs_true, rct_true, f_apex_true = 5.0, 50.0, 1000.0
-    tau = 1.0 / (2.0 * np.pi * f_apex_true)
-    sigma_w = 70.0 * np.sqrt(2.0 * np.pi * 0.01)
-
-    # 1. Randles + tall Warburg tail (70 Ohm at 0.01 Hz > 25 Ohm semicircle apex)
-    z_warb = rs_true + rct_true / (1.0 + 1j * w * tau) + sigma_w / np.sqrt(w) * (1.0 - 1j)
-    raw_warb = CyclerRawData(
-        frequency_hz=freq.tolist(),
-        z_real_ohm=z_warb.real.tolist(),
-        z_imag_ohm=z_warb.imag.tolist(),
-        metadata={"z_imag_sign_convention": "positive_imag"},
-    )
-    res_warb = EISAnalyzer().analyze(raw_warb)
-    assert res_warb.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.5)
-    assert res_warb.charge_transfer_resistance_rct_ohm == pytest.approx(50.0, abs=3.0)
-    assert 700.0 <= res_warb.characteristic_frequency_hz <= 1300.0
-
-    # 2. Depressed CPE semicircle (n = 0.75): Taubin circle chord recovers true R_ct = 50 Ohm
-    z_cpe = rs_true + rct_true / (1.0 + (1j * w * tau) ** 0.75)
-    raw_cpe = CyclerRawData(
-        frequency_hz=freq.tolist(),
-        z_real_ohm=z_cpe.real.tolist(),
-        z_imag_ohm=(-z_cpe.imag).tolist(),
-        metadata={"z_imag_sign_convention": "negative_imag"},
-    )
-    res_cpe = EISAnalyzer().analyze(raw_cpe)
-    assert res_cpe.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.5)
-    assert res_cpe.charge_transfer_resistance_rct_ohm == pytest.approx(50.0, abs=1.5)
-
-    # 3. High-frequency inductive loop (-Im(Z) < 0 crossing zero at Zr = 5.0 Ohm)
-    zr_ind = [4.0, 4.5, 5.5, 10.0, 20.0, 30.0, 40.0, 50.0, 55.0]
-    neg_zi_ind = [-3.0, -1.0, 1.0, 12.0, 22.9, 25.0, 22.9, 15.0, 0.5]
-    freq_ind = [1e5, 5e4, 2e4, 5e3, 2e3, 1e3, 5e2, 1e2, 10.0]
-    raw_ind = CyclerRawData(
-        frequency_hz=freq_ind,
-        z_real_ohm=zr_ind,
-        z_imag_ohm=neg_zi_ind,
-        metadata={"z_imag_sign_convention": "negative_imag"},
-    )
-    res_ind = EISAnalyzer().analyze(raw_ind)
-    # Linear crossing between (4.5, -1.0) and (5.5, +1.0) -> exact 5.0 Ohm (not 4.0 Ohm!)
-    assert res_ind.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.05)
 
 
 def test_a5_04_cv_reverse_crossover_nop_multicycle_and_zero_ipc():

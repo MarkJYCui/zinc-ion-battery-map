@@ -10,7 +10,6 @@ from exports.campaign import (
 )
 from exports.electrochemistry import (
     build_cycle_summary_rows,
-    build_eis_spectrum_rows,
     build_timeseries_rows,
     extract_technique_diagnostic_rows,
     generate_electrochemical_dataset_csv,
@@ -51,7 +50,6 @@ from exports.openxml import (
 __all__ = [
     "analyze_schedule_safety",
     "build_cycle_summary_rows",
-    "build_eis_spectrum_rows",
     "build_timeseries_rows",
     "extract_bo_trace_data",
     "extract_cell_summary_columns",

@@ -24,7 +24,6 @@ from analysis.visualization.plot_engine import (
     create_bo_convergence_figure,
     create_bo_surface_figure,
     create_dqdv_figure,
-    create_eis_figure,
     create_lsv_figures,
 )
 from export_engine import (
@@ -56,7 +55,6 @@ from models import (
     CVAnalysis,
     DispensingSchedule,
     DoEPlan,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -169,32 +167,16 @@ def test_plot_engine_xss_escaping_and_script_json_sanitization():
     assert "&lt;img src=x onerror=alert(2)&gt;" in html_out
     assert "&lt;img src=x onerror=alert(3)&gt;" in html_out
 
-    # EIS equivalent_circuit XSS + </script> inside JSON spec
+    # Unsupported EIS marker report must raise ValueError instead of rendering a Nyquist/generic dashboard
     eis_report = ElectrochemicalAnalysisReport(
-        sample_id="EIS_XSS",
+        sample_id="EIS_UNSUPPORTED",
         file_source="</script><script>alert(6)</script>.mpr",
         technique=ElectrochemicalTechnique.EIS,
         geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[0.0, 1.0],
-            display_time=[0.0, 1.0],
-            voltage_v=[0.0, 0.0],
-            current_ma=[0.0, 0.0],
-            current_density_ma_cm2=[0.0, 0.0],
-            capacity_mah=[0.0, 0.0],
-            areal_capacity_mah_cm2=[0.0, 0.0],
-            metadata={"z_real_ohm": [5.0, 10.0], "z_imag_ohm": [-1.0, -5.0]},
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=10.0,
-            equivalent_circuit='</b><script>alert(4)</script>',
-        ),
+        processed_data=NormalizedElectrochemicalData(),
     )
-    eis_html = engine.render_html(eis_report)
-    assert "<script>alert(4)</script>" not in eis_html
-    assert "<script>alert(6)</script>" not in eis_html
-    assert "&lt;/b&gt;&lt;script&gt;alert(4)&lt;/script&gt;" in eis_html
+    with pytest.raises(ValueError, match=r"ZView.*RelaxIS"):
+        engine.render_html(eis_report)
 
 
 def test_plot_engine_path_traversal_blocked_and_lazy_mkdir(tmp_path):
@@ -294,10 +276,9 @@ def test_plot_engine_none_metrics_all_techniques_no_literal_none():
     assert "None%" not in html_fc
     assert "N/A" in html_fc
 
-    # 3. LSV / EIS / CV with all Optional fields None
+    # 3. LSV / CV with all Optional fields None
     for tech, kwargs in [
         (ElectrochemicalTechnique.LSV, {"lsv": LSVAnalysis()}),
-        (ElectrochemicalTechnique.EIS, {"eis": EISAnalysis()}),
         (ElectrochemicalTechnique.CV, {"cv": CVAnalysis()}),
     ]:
         rep = ElectrochemicalAnalysisReport(
@@ -610,56 +591,6 @@ def test_symmetric_dashboard_time_unit_status_active_metrics_and_healthy_toolbar
     assert "Full Test (Auto)" in html_ok
 
 
-def test_eis_nyquist_positive_neg_zi_and_semicircle_apex_not_warburg():
-    # Raw EIS with negative capacitive Z'' AND a tall low-frequency Warburg tail (120, -70)
-    zr = [5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 55.0, 75.0, 95.0, 120.0]
-    zi_raw = [0.0, -10.0, -21.0, -25.0, -21.0, -10.0, -5.0, -22.0, -45.0, -70.0]
-    freq = [100000.0, 30000.0, 5000.0, 1000.0, 300.0, 80.0, 20.0, 5.0, 1.0, 0.1]
-
-    rep = ElectrochemicalAnalysisReport(
-        sample_id="EIS_WARBURG",
-        file_source="eis_warburg.mpr",
-        technique=ElectrochemicalTechnique.EIS,
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[0.0] * len(zr),
-            display_time=[0.0] * len(zr),
-            voltage_v=[0.0] * len(zr),
-            current_ma=[0.0] * len(zr),
-            current_density_ma_cm2=[0.0] * len(zr),
-            capacity_mah=[0.0] * len(zr),
-            areal_capacity_mah_cm2=[0.0] * len(zr),
-            metadata={
-                "z_real_ohm": zr,
-                "z_imag_ohm": zi_raw,
-                "frequency_hz": freq,
-                "z_imag_sign_convention": "positive_imag",
-            },
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=50.0,
-            characteristic_frequency_hz=1000.0,
-        ),
-    )
-
-    # 1. Plotly Figure factory
-    fig = create_eis_figure(rep)
-    y_vals = list(fig.data[0].y)
-    assert max(y_vals) == pytest.approx(70.0)
-    assert min(y_vals) >= 0.0  # Positive -Z'' (not upside-down!)
-    apex_ann = [a for a in fig.layout.annotations if "f_apex" in (a.text or "")][0]
-    assert apex_ann.x == pytest.approx(30.0)
-    assert apex_ann.y == pytest.approx(25.0)  # Semicircle apex, NOT Warburg (120, 70)!
-
-    # 2. HTML dashboard also normalizes -Z'' upward and anchors apex to (30, 25)
-    engine = ElectrochemicalPlotEngine(output_dir="unused")
-    html_eis = engine.render_html(rep)
-    assert "-70.0" not in html_eis
-    assert '"y": [0.0, 10.0, 21.0, 25.0' in html_eis
-    assert '"x": 30.0, "y": 25.0' in html_eis
-
-
 def test_lsv_legend_unit_and_no_50pt_slice_truncation():
     # Start with slight noise at index 10 so naive argmin[:50] would drop 10 valid points
     v = np.linspace(-0.4, 0.2, 100)
@@ -797,45 +728,8 @@ def test_decimation_60k_preserves_spikes_with_nan_and_switches_to_webgl():
 #    full-cell capacities/EE, dispensing warnings, DOI, numeric 0, CSV injection)
 # -----------------------------------------------------------------------------
 
-def test_export_engine_eis_asymmetric_full_cell_and_dispensing_warnings():
-    # 1. EIS exports real spectrum rows (never empty header-only CSV/XLSX!)
-    eis_rep = ElectrochemicalAnalysisReport(
-        sample_id="EIS_EXP",
-        file_source="eis.mpr",
-        technique=ElectrochemicalTechnique.EIS,
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[],
-            display_time=[],
-            voltage_v=[],
-            current_ma=[],
-            current_density_ma_cm2=[],
-            capacity_mah=[],
-            areal_capacity_mah_cm2=[],
-            metadata={
-                "frequency_hz": [10000.0, 1000.0, 100.0],
-                "z_real_ohm": [5.0, 20.0, 45.0],
-                "z_imag_ohm": [-1.0, -15.0, -3.0],
-                "z_imag_sign_convention": "positive_imag",
-            },
-        ),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=40.0,
-            characteristic_frequency_hz=1000.0,
-        ),
-    )
-    eis_csv = list(csv.reader(io.StringIO(generate_electrochemical_dataset_csv(eis_rep))))
-    assert len(eis_csv) == 4  # header + 3 frequency points
-    assert eis_csv[0] == ["Frequency (Hz)", "Z' (Ω)", "Z'' (Ω)", "-Z'' (Ω)", "|Z| (Ω)", "Phase (deg)"]
-    assert float(eis_csv[2][3]) == pytest.approx(15.0)  # -Z'' positive
-
-    wb_eis = _assert_valid_xlsx_zero_warnings(generate_electrochemical_dataset_xlsx(eis_rep))
-    ts_rows = list(wb_eis["Timeseries_Data"].iter_rows(values_only=True))
-    assert len(ts_rows) == 4
-    assert ts_rows[0][0] == "Frequency (Hz)"
-
-    # 2. Asymmetric Cycle_Summary labels Nucleation Overpotential correctly (NOT Voltage Hysteresis!)
+def test_export_engine_asymmetric_full_cell_and_dispensing_warnings():
+    # 1. Asymmetric Cycle_Summary labels Nucleation Overpotential correctly (NOT Voltage Hysteresis!)
     asym_rep = ElectrochemicalAnalysisReport(
         sample_id="ASYM_EXP",
         file_source="asym.csv",

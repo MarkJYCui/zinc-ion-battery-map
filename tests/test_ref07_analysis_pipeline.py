@@ -7,10 +7,10 @@ Covers:
 - CQ3-04: `analysis/techniques/galvanostatic/` package split, shared `compute_current_threshold`,
   `segment_polarity_half_cycles`, aligned `resolve_electrode_area`, `normalize_ce_series`, and
   `FullCellAnalyzer` summary/timeseries split.
-- CQ3-05: Reusable EIS apex/array helpers, CV/LSV decomposition, `ElectrochemicalNormalizer` summary
+- CQ3-05: CV/LSV decomposition, `ElectrochemicalNormalizer` summary
   unit hygiene (`specific_capacity_mah_g is None` when unnormalized without mass), and `MathEngine`
   unified `dQ/dV` + `segment_half_cycle_bounds`.
-- CQ3-06: `AnalysisOptions` parity, `EISAnalyzer.analyze()` dispatch in `analyzer_cli`, and full CLI
+- CQ3-06: `AnalysisOptions` parity, Choice E1 EIS rejection/auto-detect guard in `analyzer_cli`, and full CLI
   flag alignment between `analysis/analyzer_cli.py` and `main.py run-analysis`.
 - CQ3-07/CQ3-08: Shared waveform generator in `template_generators.py` (using `exports.openxml`) and
   collision-safe archiving in `CyclerWatchdog`.
@@ -50,11 +50,6 @@ from analysis.parsers.tabular import (
 from analysis.parsers import template_generators
 from analysis.processing.math_engine import MathEngine
 from analysis.processing.normalizer import ElectrochemicalNormalizer
-from analysis.techniques.eis import (
-    EISAnalyzer,
-    find_eis_semicircle_apex_index,
-    normalize_eis_arrays,
-)
 from analysis.techniques.galvanostatic import (
     AsymmetricCellAnalyzer,
     FullCellAnalyzer,
@@ -282,37 +277,8 @@ def test_ref07_galvanostatic_shared_helpers_and_aligned_area_validation():
 
 
 # ---------------------------------------------------------------------------
-# CQ3-05: EIS apex helper, Normalizer summary hygiene, MathEngine dQ/dV
+# CQ3-05: Normalizer summary hygiene, MathEngine dQ/dV
 # ---------------------------------------------------------------------------
-
-def test_ref07_eis_reusable_apex_helper_and_analyze_raw_parity():
-    # Semicircle (R_s=5, R_ct=20) + tall low-frequency Warburg tail
-    freqs = np.logspace(5, -1, 40)
-    omega = 2.0 * np.pi * freqs
-    rs, rct, cdl, sigma = 5.0, 20.0, 1e-5, 15.0
-    z_warburg = sigma * (1.0 - 1.0j) / np.sqrt(omega)
-    z_total = rs + (rct + z_warburg) / (1.0 + 1.0j * omega * cdl * (rct + z_warburg))
-
-    raw = CyclerRawData(
-        frequency_hz=freqs.tolist(),
-        z_real_ohm=np.real(z_total).tolist(),
-        z_imag_ohm=np.imag(z_total).tolist(),
-        metadata={"z_imag_sign_convention": "positive_imag"},
-    )
-    zr, neg_zi, freq_sorted, has_freq = normalize_eis_arrays(
-        raw.frequency_hz, raw.z_real_ohm, raw.z_imag_ohm, sign_convention="positive_imag"
-    )
-    assert has_freq is True
-    assert freq_sorted[0] > freq_sorted[-1]
-    apex_idx = find_eis_semicircle_apex_index(neg_zi)
-    # Semicircle apex is in HF/mid-frequency region, NOT at the end of the tall Warburg tail
-    assert 0 < apex_idx < len(zr) - 5
-
-    analyzer = EISAnalyzer()
-    res_analyze = analyzer.analyze(raw)
-    res_raw = analyzer.analyze_raw(raw)
-    assert res_analyze == res_raw
-    assert res_analyze.solution_resistance_rs_ohm == pytest.approx(5.0, abs=0.8)
 
 
 def test_ref07_normalizer_summary_without_mass_does_not_mislabel_specific_capacity():
@@ -355,7 +321,7 @@ def test_ref07_math_engine_half_cycle_bounds_and_unified_dq_dv():
 
 
 # ---------------------------------------------------------------------------
-# CQ3-06: AnalysisOptions parity, EISAnalyzer.analyze dispatch, & CLI flag alignment
+# CQ3-06: AnalysisOptions parity, Choice E1 EIS guard, & CLI flag alignment
 # ---------------------------------------------------------------------------
 
 def test_ref07_analysis_options_parity_and_cli_flag_alignment(tmp_path):
@@ -428,7 +394,13 @@ def test_ref07_analysis_options_parity_and_cli_flag_alignment(tmp_path):
     assert watch_sub.watch_dir == watch_top.watch_dir == str(tmp_path)
 
 
-def test_ref07_analyzer_cli_uses_eis_analyze_not_analyze_raw(tmp_path, monkeypatch):
+def test_ref07_analyzer_cli_rejects_explicit_eis_and_keeps_auto_detect_guard(tmp_path):
+    import importlib
+    from models import ElectrochemicalTechnique
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("analysis.techniques.eis")
+
     eis_csv = tmp_path / "sample_eis.csv"
     freqs = np.logspace(5, 0, 20)
     omega = 2.0 * np.pi * freqs
@@ -438,21 +410,15 @@ def test_ref07_analyzer_cli_uses_eis_analyze_not_analyze_raw(tmp_path, monkeypat
     ]
     eis_csv.write_text("".join(lines), encoding="utf-8")
 
-    analyze_called = False
-    orig_analyze = EISAnalyzer.analyze
+    with pytest.raises(ValueError, match=r"ZView.*RelaxIS"):
+        run_analysis(eis_csv, technique_str="eis", no_html=True)
 
-    def _spy_analyze(self, data):
-        nonlocal analyze_called
-        analyze_called = True
-        return orig_analyze(self, data)
+    with pytest.raises(SystemExit):
+        parse_analyzer_args(["--file", str(eis_csv), "--technique", "eis"])
+    with pytest.raises(SystemExit):
+        top_cli.build_parser().parse_args(["run-analysis", "--file", str(eis_csv), "--technique", "eis"])
 
-    def _forbid_analyze_raw(self, raw_data):
-        raise AssertionError("analyzer_cli should dispatch to EISAnalyzer.analyze(), not analyze_raw()")
-
-    monkeypatch.setattr(EISAnalyzer, "analyze", _spy_analyze)
-    monkeypatch.setattr(EISAnalyzer, "analyze_raw", _forbid_analyze_raw)
-
-    report = run_analysis(eis_csv, technique_str="eis", no_html=True)
-    assert analyze_called is True
-    assert report.eis is not None
-    assert report.eis.solution_resistance_rs_ohm == pytest.approx(4.0, abs=0.6)
+    report = run_analysis(eis_csv, technique_str="auto", no_html=False)
+    assert report.technique == ElectrochemicalTechnique.EIS
+    assert report.summary_metrics == {}
+    assert report.visualization_html_path is None

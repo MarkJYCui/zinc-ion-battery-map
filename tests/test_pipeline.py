@@ -1393,8 +1393,9 @@ def test_t14_solubility_capping_enforced_inside_3round_adaptive_bo_loop(tmp_path
 
 def test_t14_all_six_electrochemical_techniques_end_to_end(tmp_path):
     """
-    Verify MAPOrchestrator.run_analysis end-to-end across ALL 6 supported techniques:
-    Symmetric, Asymmetric (Zn||Cu), Full Cell, LSV, EIS, and CV (with no_html=True).
+    Verify MAPOrchestrator.run_analysis end-to-end across all 5 automated analysis techniques
+    (Symmetric, Asymmetric Zn||Cu, Full Cell, LSV, CV) plus the Choice E1 EIS guard (explicit
+    technique="eis" rejected with ZView/RelaxIS error; auto-detected EIS returns lightweight marker).
     """
     orchestrator = MAPOrchestrator(output_dir=tmp_path / "all_6_techs")
 
@@ -1479,10 +1480,12 @@ def test_t14_all_six_electrochemical_techniques_end_to_end(tmp_path):
         )
     eis_dta = tmp_path / "eis_randles.dta"
     eis_dta.write_text("\n".join(eis_lines) + "\n", encoding="utf-8")
-    rep_eis = orchestrator.run_analysis(eis_dta, technique="eis", sample_id="T_EIS", no_html=True)
-    assert rep_eis.eis is not None
-    assert rep_eis.eis.solution_resistance_rs_ohm == pytest.approx(rs, abs=1.0)
-    assert rep_eis.eis.charge_transfer_resistance_rct_ohm == pytest.approx(rct, abs=3.0)
+    with pytest.raises(ValueError, match=r"ZView.*RelaxIS"):
+        orchestrator.run_analysis(eis_dta, technique="eis", sample_id="T_EIS", no_html=True)
+    rep_eis = orchestrator.run_analysis(eis_dta, technique="auto", sample_id="T_EIS", no_html=False)
+    assert rep_eis.technique.value == "eis"
+    assert rep_eis.summary_metrics == {}
+    assert rep_eis.visualization_html_path is None
 
     # 6. Cyclic Voltammetry (CV)
     v_fwd = np.linspace(0.45, -0.25, 60)

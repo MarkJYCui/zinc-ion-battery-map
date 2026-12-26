@@ -38,7 +38,6 @@ from models import (
     ActiveCyclingMetrics,
     AsymmetricHalfCellAnalysis,
     CVAnalysis,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -240,32 +239,32 @@ def test_scoring_parity_across_all_six_techniques_and_facades():
     assert compute_observation_score("Full Cell", obs_fc.objectives, obs_fc.is_viable, obs_fc.status) == sc_fc
     assert score_observation(obs_fc) == sc_fc
 
-    # 4. EIS (canonical ASR = R * area_cm2 eliminates raw-ohm vs ASR drift)
-    rep_eis = ElectrochemicalAnalysisReport(
-        sample_id="S_EIS",
+    # 4. EIS BO profile (externally fitted ZView/RelaxIS ASR observations; raw report scoring removed)
+    rep_eis_marker = ElectrochemicalAnalysisReport(
+        sample_id="S_EIS_MARKER",
         file_source="eis.csv",
         technique=ElectrochemicalTechnique.EIS,
         geometry=ElectrodeGeometry(area_cm2=2.0),
         processed_data=_blank_norm(),
-        eis=EISAnalysis(
-            solution_resistance_rs_ohm=5.0,
-            charge_transfer_resistance_rct_ohm=20.0,
-            characteristic_frequency_hz=150.0,
-        ),
     )
-    obs_eis = OptimizationObservation.from_cell_result(
-        FormulatedCellResult(
-            sample_id="S_EIS",
-            vial_id="A5",
-            additive_conc_mM=10.0,
-            salt_conc_M=2.0,
-            analysis_report=rep_eis,
-            status="completed",
-        )
+    assert compute_cell_performance_score(rep_eis_marker) is None
+
+    obs_eis = OptimizationObservation(
+        sample_id="S_EIS",
+        vial_id="A5",
+        additive_conc_mM=10.0,
+        salt_conc_M=2.0,
+        objectives={
+            "asr_rct_ohm_cm2": 40.0,
+            "asr_rs_ohm_cm2": 10.0,
+            "charge_transfer_resistance_rct_ohm": 20.0,
+            "solution_resistance_rs_ohm": 5.0,
+        },
+        status="viable",
+        is_viable=True,
     )
-    # asr_rct = 20 * 2 = 40, asr_rs = 5 * 2 = 10 -> 1000 / (1 + 40 + 10) = 19.608
-    sc_eis = compute_cell_performance_score(rep_eis)
-    assert sc_eis == pytest.approx(round(1000.0 / 51.0, 3))
+    # asr_rct = 40, asr_rs = 10 -> 1000 / (1 + 40 + 10) = 19.608
+    expected_eis_score = round(1000.0 / 51.0, 3)
     assert (
         compute_observation_score(
             "EIS",
@@ -274,9 +273,9 @@ def test_scoring_parity_across_all_six_techniques_and_facades():
             obs_eis.status,
             extra_metrics=obs_eis.extra_metrics,
         )
-        == sc_eis
+        == pytest.approx(expected_eis_score)
     )
-    assert score_observation(obs_eis) == sc_eis
+    assert score_observation(obs_eis) == pytest.approx(expected_eis_score)
 
     # 5. LSV
     rep_lsv = ElectrochemicalAnalysisReport(
@@ -458,32 +457,24 @@ def test_pareto_and_clamped_hypervolume_parity_across_orchestrator_bo_and_plot()
     hv_trace_hi = next(t for t in fig_hi.data if "Hypervolume" in (t.name or ""))
     assert hv_trace_hi.y[0] == pytest.approx(hv_canon)
 
-    # Case C: Cell-level Pareto handles EIS ASR properly & excludes non-viable cells
-    def _eis_cell(sid: str, rct: float, rs: float, area: float = 2.0) -> FormulatedCellResult:
-        rep = ElectrochemicalAnalysisReport(
-            sample_id=sid,
-            file_source=f"{sid}.csv",
-            technique=ElectrochemicalTechnique.EIS,
-            geometry=ElectrodeGeometry(area_cm2=area),
-            processed_data=_blank_norm(),
-            eis=EISAnalysis(solution_resistance_rs_ohm=rs, charge_transfer_resistance_rct_ohm=rct),
-        )
-        return FormulatedCellResult(
+    # Case C: Observation-level Pareto handles externally fitted EIS ASR properly & excludes non-viable rows
+    def _eis_obs(sid: str, asr_rct: float, asr_rs: float, viable: bool = True) -> OptimizationObservation:
+        return OptimizationObservation(
             sample_id=sid,
             vial_id=sid,
             additive_conc_mM=10.0,
             salt_conc_M=2.0,
-            analysis_report=rep,
-            performance_score=compute_cell_performance_score(rep),
-            status="completed",
+            objectives={"asr_rct_ohm_cm2": asr_rct, "asr_rs_ohm_cm2": asr_rs},
+            status="viable" if viable else "failed",
+            is_viable=viable,
         )
 
-    c_best = _eis_cell("E1", rct=10.0, rs=2.0, area=1.0)     # ASR = (10, 2)
-    c_trade = _eis_cell("E2", rct=15.0, rs=1.0, area=1.0)    # ASR = (15, 1)
-    c_dom = _eis_cell("E3", rct=12.0, rs=2.0, area=2.0)      # ASR = (24, 4) -> dominated!
-    front_cells, champ = compute_pareto_frontier_cells([c_best, c_trade, c_dom])
-    assert {c.sample_id for c in front_cells} == {"E1", "E2"}
-    assert champ is not None and champ.sample_id == "E1"
+    o_best = _eis_obs("E1", asr_rct=10.0, asr_rs=2.0)
+    o_trade = _eis_obs("E2", asr_rct=15.0, asr_rs=1.0)
+    o_dom = _eis_obs("E3", asr_rct=24.0, asr_rs=4.0)
+    o_fail = _eis_obs("E4", asr_rct=1.0, asr_rs=0.5, viable=False)
+    pareto_ids = compute_pareto_observation_ids([o_best, o_trade, o_dom, o_fail], profile="EIS")
+    assert pareto_ids == {"E1", "E2"}
 
 
 # =====================================================================

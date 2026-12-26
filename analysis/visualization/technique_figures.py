@@ -1,9 +1,9 @@
-"""Theme-agnostic, decimated & WebGL-enabled Plotly figure builders for all electrochemical
-techniques (`CV`, `LSV`, `EIS`, `dQ/dV`, `Symmetric`, `Asymmetric`, `Full Cell`, `Generic`)
+"""Theme-agnostic, decimated & WebGL-enabled Plotly figure builders for electrochemical
+techniques (`CV`, `LSV`, `dQ/dV`, `Symmetric`, `Asymmetric`, `Full Cell`, `Generic`)
 and Tab 3/4 experimental design charts (`DoE Design`, `OT-2 Deck Heatmap`, `Pareto Frontier`).
 
 Reuses:
-- `analysis.visualization.common.{decimate_xy_minmax,extract_normalized_eis_arrays,resolve_eis_apex_index}`
+- `analysis.visualization.common.decimate_xy_minmax`
 - `analysis.processing.math_engine.MathEngine.segment_half_cycle_bounds`
 - `orchestration.scoring.{resolve_active_symmetric_metric,resolve_full_cell_ee}`
 """
@@ -22,12 +22,10 @@ from analysis.visualization.common import (
     apply_theme_agnostic_layout,
     decimate_xy_minmax,
     esc,
-    extract_normalized_eis_arrays,
     fmt_num,
     format_failure_mode_label,
     hours_to_time_unit,
     is_finite_num,
-    resolve_eis_apex_index,
 )
 from models import (
     DispensingSchedule,
@@ -39,7 +37,7 @@ from orchestration.scoring import resolve_active_symmetric_metric
 
 
 # -----------------------------------------------------------------------------
-# Core Technique Plotly Builders (CV, LSV, EIS, dQ/dV)
+# Core Technique Plotly Builders (CV, LSV, dQ/dV)
 # -----------------------------------------------------------------------------
 
 def create_cv_figure(
@@ -185,85 +183,6 @@ def create_lsv_figures(
         margin=dict(l=55, r=25, t=55, b=60),
     )
     return fig_lsv, fig_tafel
-
-
-def create_eis_figure(
-    report: ElectrochemicalAnalysisReport,
-    *,
-    title: Optional[str] = None,
-    height: int = 480,
-) -> go.Figure:
-    """Create theme-agnostic Nyquist plot with 1:1 aspect ratio and semicircle-apex anchor."""
-    eis = report.eis
-    zr, neg_zi, freq = extract_normalized_eis_arrays(report)
-
-    fig = go.Figure()
-    if zr and neg_zi:
-        hover_text = [
-            f"f = {f_val:.2f} Hz" if f_val < 1000 else f"f = {f_val / 1000.0:.2f} kHz"
-            for f_val in freq
-        ] if len(freq) == len(zr) else None
-        fig.add_trace(go.Scatter(
-            x=zr,
-            y=neg_zi,
-            mode="lines+markers",
-            name="Nyquist (-Z'' vs Z')",
-            text=hover_text,
-            line=dict(color="#1f77b4", width=2),
-            marker=dict(size=7, color="#1f77b4"),
-        ))
-
-        if eis is not None and is_finite_num(eis.solution_resistance_rs_ohm):
-            fig.add_annotation(
-                x=float(eis.solution_resistance_rs_ohm),
-                y=0.0,
-                text=f"R_s ({float(eis.solution_resistance_rs_ohm):.1f} Ω)",
-                showarrow=True,
-                arrowhead=2,
-                arrowcolor="#2ca02c",
-                ax=0,
-                ay=-30,
-                font=dict(color="#2ca02c", size=11),
-            )
-
-        if eis is not None and is_finite_num(eis.charge_transfer_resistance_rct_ohm):
-            apex_idx = resolve_eis_apex_index(zr, neg_zi, freq, eis)
-            if apex_idx is not None and apex_idx < len(zr):
-                freq_text = (
-                    f"f_apex: {float(eis.characteristic_frequency_hz):.1f} Hz"
-                    if is_finite_num(eis.characteristic_frequency_hz)
-                    else "Semicircle Apex"
-                )
-                fig.add_annotation(
-                    x=zr[apex_idx],
-                    y=neg_zi[apex_idx],
-                    text=freq_text,
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowcolor="#d62728",
-                    ax=30,
-                    ay=-25,
-                    font=dict(color="#d62728", size=11),
-                )
-    else:
-        fig.add_annotation(
-            text="Warning: Raw impedance spectrum arrays (z_real_ohm, z_imag_ohm) are missing.",
-            xref="paper",
-            yref="paper",
-            x=0.5,
-            y=0.5,
-            showarrow=False,
-            font=dict(color="#d62728", size=13),
-        )
-
-    return apply_theme_agnostic_layout(
-        fig,
-        title=title or f"Nyquist Impedance Spectrum ({esc(report.file_source)})",
-        xaxis=dict(title="Z' (Ω)", automargin=True),
-        yaxis=dict(title="-Z'' (Ω)", scaleanchor="x", scaleratio=1, automargin=True),
-        height=height,
-        margin=dict(l=55, r=25, t=55, b=60),
-    )
 
 
 def create_dqdv_figure(
@@ -1392,7 +1311,6 @@ __all__ = [
     "create_cv_figure",
     "create_doe_design_figure",
     "create_dqdv_figure",
-    "create_eis_figure",
     "create_full_cell_figures",
     "create_generic_figures",
     "create_lsv_figures",

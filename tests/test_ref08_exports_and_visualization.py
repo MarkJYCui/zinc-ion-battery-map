@@ -3,9 +3,8 @@
 Verifies:
 - Thin facade parity for `export_engine.py` (all 15 public exports) and `plot_engine.py`
 - `CQ3-01`: aligned optional `Temperature (°C)` across DoE & dispensing `.xlsx`/`.docx`/`.txt`,
-  descending-frequency EIS spectrum normalization reusing `analysis.techniques.eis`,
-  unified 6-technique diagnostic row extractor, and unified dict/object literature extraction
-- `CQ3-02`: aligned CV/LSV/EIS HTML dashboards (onset, `E_corr`, HER vlines), shared
+  unified diagnostic row extractor, and unified dict/object literature extraction
+- `CQ3-02`: aligned CV/LSV HTML dashboards (onset, `E_corr`, HER vlines), shared
   `MathEngine.segment_half_cycle_bounds` in `create_dqdv_figure`, and all 7 new theme-agnostic
   decimated Tab 3/4 Plotly figure builders
 - `CQ3-08`: narrowed & logged polytope overlay exception handling in `bo_figures.py`
@@ -32,7 +31,6 @@ import analysis.visualization.plot_engine as plot_engine
 import export_engine
 import exports
 from exports.electrochemistry import (
-    build_eis_spectrum_rows,
     extract_technique_diagnostic_rows,
 )
 from models import (
@@ -42,7 +40,6 @@ from models import (
     CVAnalysis,
     DispensingSchedule,
     DoEPlan,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -143,7 +140,6 @@ def test_ref08_facades_thin_and_reexport_all_public_symbols():
         "ElectrochemicalPlotEngine",
         "create_cv_figure",
         "create_lsv_figures",
-        "create_eis_figure",
         "create_dqdv_figure",
         "create_bo_surface_figure",
         "create_bo_convergence_figure",
@@ -158,6 +154,10 @@ def test_ref08_facades_thin_and_reexport_all_public_symbols():
     for name in viz_names:
         assert hasattr(plot_engine, name)
         assert getattr(plot_engine, name) is getattr(viz_pkg, name)
+    assert not hasattr(plot_engine, "create_eis_figure")
+    assert not hasattr(viz_pkg, "create_eis_figure")
+    assert not hasattr(exports, "build_eis_spectrum_rows")
+    assert not hasattr(export_engine, "_build_eis_spectrum_rows")
     assert callable(plot_engine._decimate_xy_minmax)
     assert callable(plot_engine.ElectrochemicalPlotEngine._render_full_cell_dashboard)
 
@@ -226,44 +226,6 @@ def test_ref08_doe_and_dispensing_align_optional_temperature_across_all_formats(
     )
     assert "Temperature (°C)" in _docx_text(export_engine.generate_dispensing_schedule_docx(sched))
     assert "Temperature (°C)" in export_engine.generate_dispensing_schedule_txt(sched)
-
-
-def test_ref08_eis_spectrum_rows_sort_descending_frequency_and_normalize_sign():
-    # Supply ascending frequencies with negative Z'' (positive_imag convention)
-    eis_rep = ElectrochemicalAnalysisReport(
-        sample_id="EIS_ASC",
-        file_source="eis_asc.dta",
-        technique=ElectrochemicalTechnique.EIS,
-        geometry=ElectrodeGeometry(area_cm2=1.0),
-        processed_data=NormalizedElectrochemicalData(
-            time_s=[],
-            display_time=[],
-            voltage_v=[],
-            current_ma=[],
-            current_density_ma_cm2=[],
-            capacity_mah=[],
-            areal_capacity_mah_cm2=[],
-            metadata={
-                "frequency_hz": [1.0, 100.0, 10000.0],
-                "z_real_ohm": [50.0, 20.0, 5.0],
-                "z_imag_ohm": [-5.0, -18.0, -1.0],
-                "z_imag_sign_convention": "positive_imag",
-            },
-        ),
-        eis=EISAnalysis(solution_resistance_rs_ohm=5.0, charge_transfer_resistance_rct_ohm=45.0),
-    )
-
-    rows = build_eis_spectrum_rows(eis_rep)
-    assert rows is not None and len(rows) == 4
-    freqs = [rows[1][0], rows[2][0], rows[3][0]]
-    assert freqs == [10000.0, 100.0, 1.0]
-    # -Z'' (column 3) is positive capacitive; Z'' (column 2) is negative
-    assert rows[1][3] == pytest.approx(1.0)
-    assert rows[2][3] == pytest.approx(18.0)
-    assert rows[2][2] == pytest.approx(-18.0)
-
-    csv_rows = list(csv.reader(io.StringIO(export_engine.generate_electrochemical_dataset_csv(eis_rep))))
-    assert [float(r[0]) for r in csv_rows[1:]] == [10000.0, 100.0, 1.0]
 
 
 def test_ref08_unified_diagnostic_extractor_covers_all_modes_and_ee_fallback():

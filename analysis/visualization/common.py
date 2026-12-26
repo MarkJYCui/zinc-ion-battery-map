@@ -1,4 +1,4 @@
-"""Shared security, JSON sanitization, unit-conversion, decimation, EIS normalization,
+"""Shared security, JSON sanitization, unit-conversion, decimation,
 and theme-agnostic Plotly layout helpers for `analysis/visualization/*`.
 """
 
@@ -14,12 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeGuard, Union
 import numpy as np
 import plotly.graph_objects as go
 
-from analysis.techniques.eis import (
-    find_eis_semicircle_apex_index,
-    normalize_eis_arrays as _eis_normalize_arrays,
-)
 from exports.formatting import format_failure_mode as format_failure_mode_label
-from models import ElectrochemicalAnalysisReport
 
 MAX_PLOT_POINTS = 10000
 _MAX_PLOT_POINTS = MAX_PLOT_POINTS
@@ -194,71 +189,6 @@ def decimate_xy_minmax(
     return [float(v) for v in x_fin[sel].tolist()], [float(v) for v in y_fin[sel].tolist()], True
 
 
-def extract_normalized_eis_arrays(
-    report: ElectrochemicalAnalysisReport,
-) -> Tuple[List[float], List[float], List[float]]:
-    """
-    Extract and normalize EIS Nyquist arrays `(Z', -Z'', freq_hz)` by delegating directly
-    to `analysis.techniques.eis.normalize_eis_arrays(..., min_points=1)`.
-    """
-    d = report.processed_data
-    meta = d.metadata if (hasattr(d, "metadata") and isinstance(d.metadata, dict)) else {}
-    zr_raw = meta.get("z_real_ohm") or []
-    zi_raw = meta.get("z_imag_ohm") or []
-    freq_raw = meta.get("frequency_hz") or []
-    if not zr_raw or not zi_raw:
-        return [], [], []
-
-    n = min(len(zr_raw), len(zi_raw))
-    freq_slice: Optional[Sequence[Any]] = freq_raw[:n] if len(freq_raw) >= n else None
-    zr, neg_zi, freq, has_freq = _eis_normalize_arrays(
-        freq_slice,
-        zr_raw[:n],
-        zi_raw[:n],
-        sign_convention=meta.get("z_imag_sign_convention"),
-        min_points=1,
-    )
-    if len(zr) == 0:
-        return [], [], []
-    return (
-        [float(v) for v in zr.tolist()],
-        [float(v) for v in neg_zi.tolist()],
-        [float(v) for v in freq.tolist()] if has_freq else [],
-    )
-
-
-def resolve_eis_apex_index(
-    zr: Sequence[float],
-    neg_zi: Sequence[float],
-    freq: Sequence[float],
-    eis: Any,
-) -> Optional[int]:
-    """
-    Locate the high/mid-frequency semicircle apex index, preferring exact match to
-    `eis.characteristic_frequency_hz` and delegating peak detection to
-    `analysis.techniques.eis.find_eis_semicircle_apex_index`.
-    """
-    n = len(zr)
-    if n == 0 or len(neg_zi) != n:
-        return None
-
-    if (
-        eis is not None
-        and is_finite_num(getattr(eis, "characteristic_frequency_hz", None))
-        and float(eis.characteristic_frequency_hz) > 0.0
-        and len(freq) == n
-    ):
-        f_arr = np.asarray(freq, dtype=float)
-        pos_mask = f_arr > 0.0
-        if np.any(pos_mask):
-            target_log_f = math.log10(float(eis.characteristic_frequency_hz))
-            diffs = np.full(n, np.inf, dtype=float)
-            diffs[pos_mask] = np.abs(np.log10(f_arr[pos_mask]) - target_log_f)
-            return int(np.argmin(diffs))
-
-    return find_eis_semicircle_apex_index(neg_zi)
-
-
 def apply_theme_agnostic_layout(
     fig: go.Figure,
     *,
@@ -317,35 +247,29 @@ _safe_json_for_script = safe_json_for_script
 _hours_to_time_unit = hours_to_time_unit
 _decimate_xy_minmax = decimate_xy_minmax
 _format_failure_mode_label = format_failure_mode_label
-_normalize_eis_arrays = extract_normalized_eis_arrays
-_find_eis_semicircle_apex_index = resolve_eis_apex_index
 
 __all__ = [
     "MAX_PLOT_POINTS",
     "apply_theme_agnostic_layout",
     "decimate_xy_minmax",
     "esc",
-    "extract_normalized_eis_arrays",
     "figure_to_dashboard_spec",
     "fmt_int",
     "fmt_num",
     "format_failure_mode_label",
     "hours_to_time_unit",
     "is_finite_num",
-    "resolve_eis_apex_index",
     "safe_json_for_script",
     "sanitize_filename_stem",
     "sanitize_json_payload",
     "_MAX_PLOT_POINTS",
     "_decimate_xy_minmax",
     "_esc",
-    "_find_eis_semicircle_apex_index",
     "_fmt_int",
     "_fmt_num",
     "_format_failure_mode_label",
     "_hours_to_time_unit",
     "_is_finite_num",
-    "_normalize_eis_arrays",
     "_safe_json_for_script",
     "_sanitize_filename_stem",
     "_sanitize_json_payload",

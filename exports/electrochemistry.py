@@ -1,7 +1,6 @@
-"""Electrochemical dataset exporters (`.csv`, `.xlsx`) and unified 6-technique diagnostic extractors.
+"""Electrochemical dataset exporters (`.csv`, `.xlsx`) and unified diagnostic extractors.
 
-Reuses `analysis.techniques.eis.normalize_eis_arrays` for canonical descending-frequency
-EIS sign normalization and `orchestration.scoring.{resolve_active_symmetric_metric,resolve_full_cell_ee}`
+Reuses `orchestration.scoring.{resolve_active_symmetric_metric,resolve_full_cell_ee}`
 across dataset exports and campaign dossiers.
 """
 
@@ -10,10 +9,8 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 import io
-import math
-from typing import Any, List, Literal, Optional, Sequence, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
-from analysis.techniques.eis import normalize_eis_arrays
 from exports.formatting import (
     fmt_num,
     format_failure_mode,
@@ -22,7 +19,7 @@ from exports.formatting import (
     round_or_na,
 )
 from exports.openxml import make_multi_sheet_xlsx
-from models import ElectrochemicalAnalysisReport, ElectrochemicalTechnique
+from models import ElectrochemicalAnalysisReport
 from orchestration.scoring import (
     resolve_active_symmetric_metric,
     resolve_full_cell_ee,
@@ -30,7 +27,7 @@ from orchestration.scoring import (
 
 
 # -----------------------------------------------------------------------------
-# Unified 6-Technique Diagnostic Row Extractor
+# Unified 5-Technique Diagnostic Row Extractor
 # -----------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -55,7 +52,7 @@ class _DiagField:
 def _collect_technique_diagnostic_fields(
     report: ElectrochemicalAnalysisReport,
 ) -> Tuple[List[_DiagField], set[str]]:
-    """Extract canonical diagnostic metrics across all 6 techniques once."""
+    """Extract canonical diagnostic metrics across supported cycling/voltammetric techniques once."""
     fields: List[_DiagField] = []
     covered_keys: set[str] = set()
 
@@ -401,50 +398,6 @@ def _collect_technique_diagnostic_fields(
             "electrochemical_stability_window_v", "esw_v",
         })
 
-    if report.eis is not None:
-        eis = report.eis
-        fields.extend([
-            _DiagField(
-                "Solution Resistance (Rs)",
-                eis.solution_resistance_rs_ohm,
-                "Ω",
-                "Ohmic electrolyte and hardware bulk resistance",
-                decimals=3,
-                docx_decimals=2,
-                skip_none_in_docx=True,
-            ),
-            _DiagField(
-                "Charge Transfer Resistance (Rct)",
-                eis.charge_transfer_resistance_rct_ohm,
-                "Ω",
-                "Interfacial electrochemical charge transfer resistance",
-                decimals=3,
-                docx_decimals=2,
-                skip_none_in_docx=True,
-            ),
-            _DiagField(
-                "Characteristic Frequency (f0)",
-                eis.characteristic_frequency_hz,
-                "Hz",
-                "Apex relaxation frequency of high-frequency semicircle",
-                decimals=2,
-                dataset_label="Characteristic Frequency (f_apex)",
-                in_campaign_docx=False,
-            ),
-            _DiagField(
-                "Equivalent Circuit Model",
-                eis.equivalent_circuit or "R(RQ)",
-                "",
-                "Fitted Randles equivalent electrical circuit",
-                dataset_unit="-",
-                in_campaign_docx=False,
-            ),
-        ])
-        covered_keys.update({
-            "rs_ohm", "rct_ohm", "solution_resistance_rs_ohm", "charge_transfer_resistance_rct_ohm",
-            "characteristic_frequency_hz", "equivalent_circuit",
-        })
-
     return fields, covered_keys
 
 
@@ -454,7 +407,7 @@ def extract_technique_diagnostic_rows(
     mode: Literal["campaign_xlsx", "campaign_docx", "dataset_xlsx"],
 ) -> Tuple[List[List[Any]], set[str]]:
     """
-    Format unified 6-technique diagnostic metric rows for Campaign XLSX/DOCX
+    Format unified diagnostic metric rows for Campaign XLSX/DOCX
     or Clean Dataset XLSX exports.
     """
     fields, covered_keys = _collect_technique_diagnostic_fields(report)
@@ -490,61 +443,8 @@ def extract_technique_diagnostic_rows(
 # Clean Electrochemical Dataset Builders (OriginLab / GraphPad Prism)
 # -----------------------------------------------------------------------------
 
-def build_eis_spectrum_rows(report: ElectrochemicalAnalysisReport) -> Optional[List[List[Any]]]:
-    """
-    Build technique-native EIS frequency-domain spectrum table sorted by descending frequency
-    and normalized via `analysis.techniques.eis.normalize_eis_arrays`.
-    """
-    pdata = report.processed_data
-    meta = pdata.metadata if (hasattr(pdata, "metadata") and isinstance(pdata.metadata, dict)) else {}
-    zr_raw = meta.get("z_real_ohm") or []
-    zi_raw = meta.get("z_imag_ohm") or []
-    freq_raw = meta.get("frequency_hz") or []
-    if not zr_raw or not zi_raw:
-        return None
-
-    n = min(len(zr_raw), len(zi_raw))
-    freq_slice: Optional[Sequence[Any]] = freq_raw[:n] if len(freq_raw) >= n else None
-    zr, neg_zi, freq, has_freq = normalize_eis_arrays(
-        freq_slice,
-        zr_raw[:n],
-        zi_raw[:n],
-        sign_convention=meta.get("z_imag_sign_convention"),
-        min_points=1,
-    )
-    if len(zr) == 0:
-        return None
-
-    headers: List[Any] = ["Frequency (Hz)", "Z' (Ω)", "Z'' (Ω)", "-Z'' (Ω)", "|Z| (Ω)", "Phase (deg)"]
-    rows: List[List[Any]] = [headers]
-    for i in range(len(zr)):
-        f_val: Any = round_or_na(float(freq[i]), 5) if (has_freq and i < len(freq)) else "N/A"
-        zr_v = float(zr[i])
-        neg_zi_v = float(neg_zi[i])
-        pos_zi_v = -neg_zi_v if neg_zi_v != 0.0 else 0.0
-        z_mag = math.hypot(zr_v, pos_zi_v)
-        phase_deg = math.degrees(math.atan2(pos_zi_v, zr_v))
-        rows.append([
-            f_val,
-            round(zr_v, 5),
-            round(pos_zi_v, 5),
-            round(neg_zi_v, 5),
-            round(z_mag, 5),
-            round(phase_deg, 3),
-        ])
-    return rows
-
-
 def build_timeseries_rows(report: ElectrochemicalAnalysisReport) -> List[List[Any]]:
-    """Build technique-adaptive primary data rows for CSV & Excel Sheet 1 (`Timeseries_Data`)."""
-    tech_val = report.technique.value if hasattr(report.technique, "value") else str(report.technique)
-    if tech_val == ElectrochemicalTechnique.EIS.value or (
-        report.eis is not None and not report.symmetric_cell and not report.asymmetric_cell and not report.full_cell
-    ):
-        eis_rows = build_eis_spectrum_rows(report)
-        if eis_rows is not None:
-            return eis_rows
-
+    """Build primary time-series data rows for CSV & Excel Sheet 1 (`Timeseries_Data`)."""
     pdata = report.processed_data
     n_pts = len(pdata.voltage_v) if pdata.voltage_v else len(pdata.time_s)
     area = (
@@ -669,18 +569,6 @@ def build_cycle_summary_rows(report: ElectrochemicalAnalysisReport) -> List[List
             rows.append([c_num, cap_v, ce_v, ee_v])
         return rows
 
-    if report.eis is not None:
-        eis_r = report.eis
-        return [
-            ["Equivalent Circuit", "Solution Resistance Rs (Ω)", "Charge Transfer Resistance Rct (Ω)", "Characteristic Frequency f_apex (Hz)"],
-            [
-                eis_r.equivalent_circuit or "R(RQ)",
-                round_or_na(eis_r.solution_resistance_rs_ohm, 3),
-                round_or_na(eis_r.charge_transfer_resistance_rct_ohm, 3),
-                round_or_na(eis_r.characteristic_frequency_hz, 2),
-            ],
-        ]
-
     if pdata.cycle_number and pdata.coulombic_efficiency:
         rows = [["Cycle Number", "Coulombic Efficiency (%)"]]
         seen_cycles: set[int] = set()
@@ -703,8 +591,8 @@ def build_cycle_summary_rows(report: ElectrochemicalAnalysisReport) -> List[List
 def generate_electrochemical_dataset_csv(report: ElectrochemicalAnalysisReport) -> str:
     """
     Generate clean, OriginLab / GraphPad Prism compatible CSV dataset.
-    Exports EIS spectra for EIS reports and time-series (plus optional cycle/capacity/dQ/dV
-    columns when present) for galvanostatic/CV/LSV reports, with CSV injection protection.
+    Exports time-series (plus optional cycle/capacity/dQ/dV columns when present)
+    for galvanostatic/CV/LSV reports, with CSV injection protection.
     """
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
@@ -720,7 +608,7 @@ def generate_electrochemical_dataset_xlsx(report: ElectrochemicalAnalysisReport)
     """
     Generate multi-sheet Microsoft Excel workbook (.xlsx) with clean, publication-ready
     electrochemical datasets structured for OriginLab / GraphPad Prism:
-    - Sheet 1 (Timeseries_Data): Technique-adaptive primary data (EIS spectra or Time-Series).
+    - Sheet 1 (Timeseries_Data): Primary time-series data.
     - Sheet 2 (Cycle_Summary): Technique-adaptive cycle/summary metrics.
     - Sheet 3 (Technique_Diagnostics): Deduplicated, None-safe extracted technique metrics.
     """
@@ -764,16 +652,13 @@ def generate_electrochemical_dataset_xlsx(report: ElectrochemicalAnalysisReport)
     })
 
 
-_build_eis_spectrum_rows = build_eis_spectrum_rows
 _build_timeseries_rows = build_timeseries_rows
 
 __all__ = [
     "build_cycle_summary_rows",
-    "build_eis_spectrum_rows",
     "build_timeseries_rows",
     "extract_technique_diagnostic_rows",
     "generate_electrochemical_dataset_csv",
     "generate_electrochemical_dataset_xlsx",
-    "_build_eis_spectrum_rows",
     "_build_timeseries_rows",
 ]

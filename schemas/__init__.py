@@ -3,7 +3,7 @@
 Organized by workflow phase:
 - `schemas.common`: numeric coercion & lightweight dict-compat base model
 - `schemas.discovery`: Phase 1 literature extraction & candidate molecules
-- `schemas.electrochemistry`: Phase 3 cycler traces & 6-technique analysis reports
+- `schemas.electrochemistry`: Phase 3 cycler traces & electrochemical technique analysis reports
 - `schemas.formulation`: Phase 2 concentration anchor, DoE/BO plans, observations & OT-2 schedules
 - `schemas.campaign`: end-to-end cell results, campaign dossiers & wet-lab snapshots
 """
@@ -28,7 +28,6 @@ from schemas.electrochemistry import (
     AsymmetricHalfCellCycleMetric,
     CVAnalysis,
     CyclerRawData,
-    EISAnalysis,
     ElectrochemicalAnalysisReport,
     ElectrochemicalTechnique,
     ElectrodeGeometry,
@@ -74,7 +73,6 @@ __all__ = [
     "DispensingSchedule",
     "DoEParameter",
     "DoEPlan",
-    "EISAnalysis",
     "ElectrochemicalAnalysisReport",
     "ElectrochemicalTechnique",
     "ElectrodeGeometry",

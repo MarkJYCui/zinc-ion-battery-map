@@ -485,3 +485,136 @@ def test_tab3_wetlab_ledger_suggest_next_batch_bo_and_snapshot_roundtrip():
 
     post_rep, post_camp = _snapshot_output_dirs()
     assert post_rep == pre_rep and post_camp == pre_camp
+
+
+@pytest.mark.unit
+def test_tab3_zview_eis_bo_profile_manual_csv_xlsx_suggestion_and_snapshot_roundtrip():
+    """FIX-02 (Choice E1): Externally fitted ZView/RelaxIS EIS BO workflow stays fully operational."""
+    from map_orchestrator import MAPOrchestrator
+    from optimization.bo_engine import get_default_objectives
+    from ui.services.bo_ledger import (
+        BO_PROFILE_COLUMN_SPECS,
+        _build_custom_bo_campaign_result,
+        _build_observation_from_row_fields,
+        _build_tab3_active_constraints,
+        _compute_wetlab_bo_surface,
+        _import_lab_results_to_ledger,
+        _ledger_to_editor_dataframe,
+        _restore_wetlab_snapshot_to_session,
+        _seed_pending_observations_from_schedule,
+    )
+
+    assert "EIS" in BO_PROFILE_COLUMN_SPECS
+    orch = MAPOrchestrator()
+    plan_r0, sched_r0 = orch.run_formulation(
+        extraction={
+            "name": "Succinic acid",
+            "published_concentration": 15.0,
+            "published_unit": "mM",
+            "parent_electrolyte": "2 M ZnSO4",
+            "smiles": "O=C(O)CCC(=O)O",
+        },
+        target_salt="Zn(OTf)2",
+        method="lhs",
+        num_samples=4,
+        rack_format="24-vial rack",
+        total_volume_uL=2000.0,
+        seed=42,
+    )
+    ledger = _seed_pending_observations_from_schedule(plan_r0, sched_r0)
+
+    # 1. Manual ZView-fitted entry for S01
+    obs_manual, masked = _build_observation_from_row_fields(
+        sample_id=ledger[0].sample_id,
+        vial_id=ledger[0].vial_id,
+        iteration_round=0,
+        additive_conc_mM=ledger[0].additive_conc_mM,
+        salt_conc_M=ledger[0].salt_conc_M,
+        obj1_val=24.5,
+        obj2_val=4.2,
+        ui_status="viable",
+        profile="EIS",
+        base_obs=ledger[0],
+    )
+    assert masked is False
+    assert obs_manual.is_viable is True
+    assert obs_manual.objectives["asr_rct_ohm_cm2"] == pytest.approx(24.5)
+    assert obs_manual.objectives["asr_rs_ohm_cm2"] == pytest.approx(4.2)
+    assert obs_manual.performance_score is not None and obs_manual.performance_score > 0.0
+    ledger[0] = obs_manual
+
+    # 2. CSV import of ZView-fitted R_ct·A and R_s·A for S02 & S03
+    csv_bytes = (
+        f"sample_id,asr_rct_ohm_cm2,asr_rs_ohm_cm2,status\n"
+        f"{ledger[1].sample_id},18.2,3.6,viable\n"
+        f"{ledger[2].sample_id},31.0,5.1,viable\n"
+    ).encode("utf-8")
+    ledger, n_csv, _ = _import_lab_results_to_ledger(csv_bytes, "zview_fits.csv", ledger, profile="EIS")
+    assert n_csv == 2
+
+    # 3. XLSX import for S04
+    buf = io.BytesIO()
+    pd.DataFrame(
+        [
+            {
+                "sample_id": ledger[3].sample_id,
+                "Rct·A (Ω·cm²)": 14.8,
+                "Rs·A (Ω·cm²)": 3.1,
+                "status": "viable",
+            }
+        ]
+    ).to_excel(buf, index=False)
+    ledger, n_xlsx, _ = _import_lab_results_to_ledger(buf.getvalue(), "relax_fits.xlsx", ledger, profile="EIS")
+    assert n_xlsx == 1
+
+    ed_df = _ledger_to_editor_dataframe(ledger, profile="EIS")
+    assert "Rct·A (Ω·cm²)" in ed_df.columns and "Rs·A (Ω·cm²)" in ed_df.columns
+    assert ed_df["Rct·A (Ω·cm²)"].notna().all()
+
+    # 4. BO suggestion + 2D surrogate surface under "EIS" objective profile
+    constraints = _build_tab3_active_constraints(plan_r0, sched_r0, True, True)
+    objectives = get_default_objectives("EIS")
+    next_plan, next_sched, diag = orch.suggest_next_batch(
+        anchor=plan_r0.anchor,
+        observations=ledger,
+        constraints=constraints,
+        objectives=objectives,
+        batch_size=2,
+        al_strategy="balanced",
+        iteration_round=1,
+        existing_vials=sched_r0.vials,
+        rack_format=sched_r0.rack_format,
+        total_volume_uL=sched_r0.total_volume_per_vial_uL,
+        additive_stock_conc_mM=sched_r0.additive_stock_conc_mM,
+        salt_stock_conc_M=sched_r0.salt_stock_conc_M,
+        seed=42,
+    )
+    assert len(next_plan.formulations) == 2
+    assert len(next_sched.vials) == 2
+    assert set(diag.active_objectives) == {"asr_rct_ohm_cm2", "asr_rs_ohm_cm2"}
+
+    surf = _compute_wetlab_bo_surface(ledger, constraints, profile="EIS", strategy="balanced", grid_size=12)
+    assert "asr_rct_ohm_cm2" in surf["mu"]
+
+    # 5. Snapshot export & restore round-trip + custom campaign dossier summary
+    snap_dict = orch.export_campaign_snapshot(
+        anchor=plan_r0.anchor,
+        observations=ledger,
+        constraints=constraints,
+        round_plans=[plan_r0, next_plan],
+        round_schedules=[sched_r0, next_sched],
+        target_salt="Zn(OTf)2",
+        objectives=objectives,
+        al_strategy="balanced",
+        metadata={"bo_objective_profile": "EIS"},
+    )
+    restored_ss: dict[str, Any] = {}
+    restored_snap = _restore_wetlab_snapshot_to_session(json.dumps(snap_dict), restored_ss)
+    assert restored_snap.metadata.get("bo_objective_profile") == "EIS"
+    assert restored_ss["bo_objective_profile"] == "EIS"
+    assert len(restored_ss["bo_campaign_ledger"]) == 4
+
+    custom_camp = _build_custom_bo_campaign_result(restored_ss)
+    assert custom_camp is not None
+    assert custom_camp.best_candidate is not None
+    assert custom_camp.best_candidate.sample_id == ledger[3].sample_id
