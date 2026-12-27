@@ -34,7 +34,7 @@ from ui.helpers import (
     persistent_expander,
     safe_float_or_none as _safe_float_or_none,
 )
-from ui.i18n import format_failure_mode, get_current_lang, tr
+from ui.i18n import format_failure_mode, get_current_lang, get_text, tr
 from ui.services.bo_ledger import (
     _build_slim_observation_from_report,
     _coerce_ledger_observations,
@@ -67,6 +67,8 @@ _TECHNIQUE_KEYS: Tuple[str, ...] = (
     "cv",
     "lsv",
 )
+
+_BENCHMARK_SCENARIO_KEYS: Tuple[str, ...] = ("stable", "short_60h")
 
 
 def _get_technique_labels() -> Dict[str, str]:
@@ -145,7 +147,7 @@ def _render_tab4_batch_tell_section(
             "Right-Censored": st.column_config.CheckboxColumn(tr("bo_col_right_censored")),
             "QA Flags": st.column_config.TextColumn(tr("bo_col_qa_flags")),
         },
-        alt="Multi-file batch QA review table mapping uploaded cycler files to formulation samples and vials for BO ledger commit",
+        alt=tr("alt_tab4_batch_tell_editor"),
     )
 
     selected_indices = [idx for idx, row in edited_batch_df.iterrows() if bool(row.get("Commit", False))]
@@ -191,7 +193,12 @@ def _render_tab4_batch_tell_section(
         obs_n = sum(1 for o in updated_ledger if o.status != "pending_cycling")
         viab_n = sum(1 for o in updated_ledger if o.status != "pending_cycling" and o.is_viable)
         st.toast(
-            f"Committed {len(new_obs_batch)} cell(s) to BO Ledger ({obs_n} observed / {viab_n} viable).",
+            tr(
+                "tab4_tell_batch_committed_toast",
+                count=len(new_obs_batch),
+                observed=obs_n,
+                viable=viab_n,
+            ),
             icon="📦",
         )
         st.rerun()
@@ -236,19 +243,40 @@ def _render_tab4_tell_inputs_and_preview(
     """Render Tab 4 Tell sample/concentration inputs, extracted KPI preview, QA flags, & censor toggle."""
     c_o1, c_o2, c_o3, c_o4, c_o5 = st.columns([1.2, 0.9, 1.1, 1.0, 0.7])
     with c_o1:
-        tell_sid = str(st.text_input("Sample ID", key="tab4_tell_sample_id") or "").strip()
+        tell_sid = str(st.text_input(tr("bo_col_sample_id"), key="tab4_tell_sample_id") or "").strip()
     with c_o2:
-        tell_vid = str(st.text_input("Vial ID", key="tab4_tell_vial_id", placeholder="e.g. A1") or "").strip()
+        tell_vid = str(
+            st.text_input(
+                tr("bo_col_vial_id"),
+                key="tab4_tell_vial_id",
+                placeholder=tr("tab4_tell_vial_placeholder"),
+            )
+            or ""
+        ).strip()
     with c_o3:
         tell_add_c = float(
-            st.number_input("Additive (mM)", min_value=0.0, step=0.5, format="%.3f", key="tab4_tell_add_conc")
+            st.number_input(
+                tr("bo_col_additive_mm"),
+                min_value=0.0,
+                step=0.5,
+                format="%.3f",
+                key="tab4_tell_add_conc",
+            )
         )
     with c_o4:
         tell_salt_c = float(
-            st.number_input("Salt (M)", min_value=0.0, step=0.1, format="%.3f", key="tab4_tell_salt_conc")
+            st.number_input(
+                tr("bo_col_salt_m"),
+                min_value=0.0,
+                step=0.1,
+                format="%.3f",
+                key="tab4_tell_salt_conc",
+            )
         )
     with c_o5:
-        tell_round = int(st.number_input("Round", min_value=0, max_value=50, step=1, key="tab4_tell_round"))
+        tell_round = int(
+            st.number_input(tr("bo_col_round"), min_value=0, max_value=50, step=1, key="tab4_tell_round")
+        )
 
     p_items = preview["preview_items"]
     if p_items:
@@ -268,7 +296,7 @@ def _render_tab4_tell_inputs_and_preview(
         else:
             st.warning(f"⚠️ {tr('tab4_cycle1_short_masked_note')}")
     elif preview["qa_warnings"]:
-        st.warning("⚠️ **QA Review Flags:** " + " • ".join(preview["qa_warnings"]))
+        st.warning(f"⚠️ **{tr('tab4_qa_review_flags_label')}:** " + " • ".join(preview["qa_warnings"]))
 
     right_censored_flag = False
     if preview["suggested_profile"] == "Zn||Zn" and preview["is_viable"] and preview["failure_mode"] == "none":
@@ -381,7 +409,7 @@ def _render_tab4_bo_tell_panel(
                 tr("tab4_tell_match_label"),
                 options=choice_labels,
                 key="tab4_tell_vial_match_select",
-                help="Auto-matched by filename token (e.g., S01, A1) against pending vials in Tab 3, or choose manual override.",
+                help=tr("tab4_tell_match_help"),
             )
             or default_choice_label
         )
@@ -431,8 +459,13 @@ def _render_tab4_bo_tell_panel(
         obs_cnt = sum(1 for o in ledger if o.status != "pending_cycling")
         viab_cnt = sum(1 for o in ledger if o.status != "pending_cycling" and o.is_viable)
         st.caption(
-            f"**{tr('bo_viable_count_label')}:** {viab_cnt} viable / {obs_cnt} observed "
-            f"(Provenance SHA-256: `{active_sha256[:12]}…`)"
+            tr(
+                "tab4_tell_provenance_caption",
+                label=tr("bo_viable_count_label"),
+                viable=viab_cnt,
+                observed=obs_cnt,
+                sha=active_sha256[:12],
+            )
         )
 
         valid_batch = [
@@ -546,7 +579,7 @@ def _ingest_uploaded_cycler_files(
         st.session_state["tab4_active_batch_idx"] = new_batch.index(first_valid)
         if len(new_batch) == 1:
             if first_supported is not None:
-                st.success(f"Successfully parsed and analyzed {first_valid['filename']}!")
+                st.success(tr("tab4_parse_single_success", filename=first_valid["filename"]))
         else:
             n_ok = sum(
                 1
@@ -554,12 +587,12 @@ def _ingest_uploaded_cycler_files(
                 if it.get("report") is not None and not _is_unsupported_eis_report(it.get("report"))
             )
             if n_ok > 0:
-                st.success(f"Successfully parsed {n_ok}/{len(new_batch)} cycler files for batch QA review.")
+                st.success(tr("tab4_parse_batch_success", ok=n_ok, total=len(new_batch)))
     else:
         st.session_state["custom_analysis_report"] = None
 
     for err_line in parse_errors:
-        st.error(f"Error parsing uploaded file — {err_line}")
+        st.error(tr("tab4_parse_error", detail=err_line))
 
     return new_batch
 
@@ -569,23 +602,25 @@ def _build_batch_qa_rows(
     qa_ledger: List[OptimizationObservation],
     qa_plan: Optional[DoEPlan],
     qa_sched: Optional[DispensingSchedule],
+    *,
+    lang: str = "en",
 ) -> List[Dict[str, Any]]:
     """Build QA summary rows mapping each uploaded cycler file to its matched sample and flags."""
     qa_rows: List[Dict[str, Any]] = []
     for item in parsed_batch:
         it_rep = item.get("report")
-        it_prev = item.get("preview")
         it_match = _match_filename_to_vial(str(item["filename"]), qa_ledger, qa_plan, qa_sched)
         if it_rep is None:
+            err_detail = item.get("error") or get_text("tab4_qa_unknown_parse_error", lang=lang)
             qa_rows.append(
                 {
                     "File": item["filename"],
-                    "Technique": "Parse Error",
+                    "Technique": get_text("tab4_qa_parse_error", lang=lang),
                     "Matched Sample": it_match["sample_id"] if it_match else "—",
                     "Vial": it_match["vial_id"] if it_match else "—",
                     "Primary Metric": "N/A",
                     "Secondary Metric": "N/A",
-                    "QA Flags": f"Error: {item.get('error') or 'Unknown parse error'}",
+                    "QA Flags": get_text("tab4_qa_error_prefix", lang=lang, error=err_detail),
                 }
             )
             continue
@@ -599,38 +634,42 @@ def _build_batch_qa_rows(
                     "Vial": it_match["vial_id"] if it_match else "—",
                     "Primary Metric": "N/A",
                     "Secondary Metric": "N/A",
-                    "QA Flags": tr("tab4_eis_unsupported_qa_flag"),
+                    "QA Flags": get_text("tab4_eis_unsupported_qa_flag", lang=lang),
                 }
             )
             continue
 
-        flags_txt = "; ".join(it_prev["qa_warnings"]) if (it_prev and it_prev["qa_warnings"]) else "OK"
+        it_prev = _extract_tell_preview_from_report(it_rep, lang=lang)
+        flags_txt = "; ".join(it_prev["qa_warnings"]) if it_prev["qa_warnings"] else get_text("bo_qa_ok", lang=lang)
         qa_rows.append(
             {
                 "File": item["filename"],
-                "Technique": it_prev["suggested_profile"] if it_prev else str(it_rep.technique),
+                "Technique": it_prev["suggested_profile"],
                 "Matched Sample": it_match["sample_id"] if it_match else it_rep.sample_id,
                 "Vial": it_match["vial_id"] if it_match else "—",
-                "Primary Metric": it_prev["primary_summary"] if it_prev else "N/A",
-                "Secondary Metric": it_prev["secondary_summary"] if it_prev else "N/A",
+                "Primary Metric": it_prev["primary_summary"],
+                "Secondary Metric": it_prev["secondary_summary"],
                 "QA Flags": flags_txt,
             }
         )
     return qa_rows
 
 
-def _format_batch_file_option(item: Dict[str, Any]) -> str:
+def _format_batch_file_option(item: Dict[str, Any], *, lang: Optional[str] = None) -> str:
     """Format an uploaded batch file entry for Tab 4's active-file inspection selectbox."""
+    eff_lang = lang or get_current_lang()
     fname = str(item["filename"])
     if _is_unsupported_eis_report(item.get("report")):
-        return f"{fname} (EIS — {tr('tab4_eis_unsupported_title')})"
+        return f"{fname} (EIS — {get_text('tab4_eis_unsupported_title', lang=eff_lang)})"
     prev = item.get("preview")
-    profile = prev["suggested_profile"] if prev else "Parsed"
+    profile = prev["suggested_profile"] if prev else get_text("tab4_batch_option_parsed", lang=eff_lang)
     return f"{fname} ({profile})"
 
 
 def _render_batch_qa_summary(
     parsed_batch: List[Dict[str, Any]],
+    *,
+    cur_lang: str = "en",
 ) -> Tuple[Optional[ElectrochemicalAnalysisReport], str, str]:
     """Render multi-file QA review summary & active file selector; return active report metadata."""
     if len(parsed_batch) == 1 and parsed_batch[0].get("report") is not None:
@@ -656,13 +695,25 @@ def _render_batch_qa_summary(
     active_sha256 = ""
 
     with st.container(border=True):
-        st.markdown(f"**🔍 {escape_html(tr('tab4_batch_qa_title'))}** ({len(parsed_batch)} files)")
-        qa_rows = _build_batch_qa_rows(parsed_batch, qa_ledger, qa_plan, qa_sched)
+        st.markdown(
+            f"**🔍 {escape_html(tr('tab4_batch_qa_title'))}** "
+            f"({tr('tab4_batch_files_count', count=len(parsed_batch))})"
+        )
+        qa_rows = _build_batch_qa_rows(parsed_batch, qa_ledger, qa_plan, qa_sched, lang=cur_lang)
         st.dataframe(
             pd.DataFrame(qa_rows),
             hide_index=True,
             width="stretch",
-            alt="Batch cycler ingestion QA review table flagging Cycle-1 shorts, missing metrics, and CE anomalies",
+            column_config={
+                "File": st.column_config.TextColumn(tr("tab4_qa_col_file")),
+                "Technique": st.column_config.TextColumn(tr("bo_col_technique")),
+                "Matched Sample": st.column_config.TextColumn(tr("tab4_qa_col_matched_sample")),
+                "Vial": st.column_config.TextColumn(tr("bo_col_vial")),
+                "Primary Metric": st.column_config.TextColumn(tr("tab4_qa_col_primary_metric")),
+                "Secondary Metric": st.column_config.TextColumn(tr("tab4_qa_col_secondary_metric")),
+                "QA Flags": st.column_config.TextColumn(tr("bo_col_qa_flags")),
+            },
+            alt=tr("alt_tab4_batch_qa_table"),
         )
         valid_indices = [idx for idx, it in enumerate(parsed_batch) if it.get("report") is not None]
         if valid_indices:
@@ -671,10 +722,10 @@ def _render_batch_qa_summary(
                 cur_idx = valid_indices[0]
             sel_idx = int(
                 st.selectbox(
-                    "Inspect Analyzed File",
+                    tr("tab4_inspect_analyzed_file_label"),
                     options=valid_indices,
                     index=valid_indices.index(cur_idx),
-                    format_func=lambda idx: _format_batch_file_option(parsed_batch[idx]),
+                    format_func=lambda idx: _format_batch_file_option(parsed_batch[idx], lang=cur_lang),
                     key="tab4_active_batch_file_select",
                 )
             )
@@ -714,6 +765,16 @@ def _resolve_active_report(
 
 def _render_demo_benchmark_switcher() -> None:
     """Render Demo Mode symmetric benchmark loader controls."""
+    if "benchmark_scenario_step3" not in st.session_state:
+        st.session_state["benchmark_scenario_step3"] = "short_60h"
+    elif st.session_state["benchmark_scenario_step3"] not in _BENCHMARK_SCENARIO_KEYS:
+        legacy_val = str(st.session_state["benchmark_scenario_step3"] or "")
+        st.session_state["benchmark_scenario_step3"] = "short_60h" if "60 h" in legacy_val else "stable"
+
+    scenario_labels = {
+        "stable": tr("tab4_benchmark_stable"),
+        "short_60h": tr("tab4_benchmark_short_60h"),
+    }
     col_bench_act, col_bench_choice = st.columns([1, 2.2], vertical_alignment="center")
     with col_bench_act:
         load_benchmark_btn = st.button(
@@ -724,20 +785,20 @@ def _render_demo_benchmark_switcher() -> None:
     with col_bench_choice:
         benchmark_choice = str(
             st.radio(
-                "Benchmark Scenario",
-                ["Stable Reversible Cycling (Benchmark)", "Dendrite Short-Circuit Failure at 60 h"],
-                index=1,
+                tr("tab4_benchmark_scenario_label"),
+                options=list(_BENCHMARK_SCENARIO_KEYS),
+                format_func=lambda k: scenario_labels.get(k, k),
                 horizontal=True,
                 label_visibility="collapsed",
                 key="benchmark_scenario_step3",
             )
-            or ""
+            or "short_60h"
         )
 
     if not load_benchmark_btn:
         return
 
-    new_rep = _load_demo_60h_short_benchmark() if "60 h" in benchmark_choice else _load_demo_stable_benchmark()
+    new_rep = _load_demo_60h_short_benchmark() if benchmark_choice == "short_60h" else _load_demo_stable_benchmark()
     if new_rep is not None:
         st.session_state["benchmark_analysis_report"] = new_rep
         st.session_state["custom_analysis_report"] = None
@@ -789,24 +850,30 @@ def _render_symmetric_panel(
         render_stage_metric_card(1, tr("stage1_header"), tr("stage1_desc"))
         t1_c1, t1_c2 = st.columns(2)
         with t1_c1:
-            st.metric("Stable Lifespan", _fmt_metric(m["act_lifespan"], ".1f", " h"))
+            st.metric(tr("tab4_metric_stable_lifespan"), _fmt_metric(m["act_lifespan"], ".1f", " h"))
             st.metric(
-                "Active Cycles",
+                tr("tab4_metric_active_cycles"),
                 str(int(m["act_cycles"])) if _safe_float_or_none(m["act_cycles"]) is not None else "N/A",
             )
         with t1_c2:
-            st.metric("Mean Overpotential (η)", _fmt_metric(m["act_overpot"], ".1f", " mV"))
-            st.metric("Mean Hysteresis (ΔV)", _fmt_metric(m["act_hyst"], ".1f", " mV"))
+            st.metric(tr("tab4_metric_mean_overpotential"), _fmt_metric(m["act_overpot"], ".1f", " mV"))
+            st.metric(tr("tab4_metric_mean_hysteresis"), _fmt_metric(m["act_hyst"], ".1f", " mV"))
 
     with col_m2:
         render_stage_metric_card(2, tr("stage2_header"), tr("stage2_desc"))
         t2_c1, t2_c2 = st.columns(2)
         with t2_c1:
-            st.metric("Total Test Duration", _fmt_metric(m["tot_dur"], ".1f", " h"))
-            st.metric("Failure Mode", format_failure_mode(m["fail_mode_raw"]))
+            st.metric(tr("tab4_metric_total_duration"), _fmt_metric(m["tot_dur"], ".1f", " h"))
+            st.metric(tr("tab4_metric_failure_mode"), format_failure_mode(m["fail_mode_raw"]))
         with t2_c2:
-            st.metric("Time of Failure", f"{fail_t_num:.1f} h" if fail_t_num is not None else "None")
-            st.metric("Short-Circuit Detected", str(bool(m["short_det"])))
+            st.metric(
+                tr("tab4_metric_time_of_failure"),
+                f"{fail_t_num:.1f} h" if fail_t_num is not None else tr("tab4_value_none"),
+            )
+            st.metric(
+                tr("tab4_metric_short_detected"),
+                tr("common_yes") if m["short_det"] else tr("common_no"),
+            )
 
     render_section_title(tr("sec_cycling_profiles"))
     if is_demo:
@@ -831,8 +898,18 @@ def _render_symmetric_panel(
 
     t_unit = (d.time_unit or "h") if d is not None else "h"
     if fail_t_num is not None:
-        fail_cyc_str = f" (Cycle {symm.failure_cycle})" if symm.failure_cycle is not None else ""
-        st.error(f"⚠️ Failure Detected at {fail_t_num:.1f} h{fail_cyc_str} — {format_failure_mode(m['fail_mode_raw'])}")
+        fail_mode_txt = format_failure_mode(m["fail_mode_raw"])
+        if symm.failure_cycle is not None:
+            st.error(
+                tr(
+                    "tab4_failure_detected_with_cycle",
+                    time_h=fail_t_num,
+                    cycle=symm.failure_cycle,
+                    mode=fail_mode_txt,
+                )
+            )
+        else:
+            st.error(tr("tab4_failure_detected", time_h=fail_t_num, mode=fail_mode_txt))
 
     cur_lang = get_current_lang()
     fig_v, fig_cyc = create_symmetric_figures(
@@ -961,7 +1038,7 @@ def _render_full_cell_panel(
 
     if d is not None and (not is_summary) and len(d.voltage_v or []) >= 15:
         exp_dqdv = persistent_expander(
-            "📈 Differential Capacity Analysis (dQ/dV)",
+            f"📈 {tr('tab4_dqdv_expander_title')}",
             state_key="tab4_dqdv_exp",
             default_expanded=False,
         )
@@ -1041,10 +1118,13 @@ def _render_cv_panel(
 
     if len(unique_cycs) > 1:
         cyc_opts = ["all"] + [str(c) for c in unique_cycs[:20]]
-        cyc_labels = {"all": tr("view_full_test"), **{str(c): f"Cycle {c}" for c in unique_cycs[:20]}}
+        cyc_labels = {
+            "all": tr("view_full_test"),
+            **{str(c): tr("tab4_cv_cycle_option", cycle=c) for c in unique_cycs[:20]},
+        }
         sel_cyc = str(
             st.selectbox(
-                "Cycle Filter",
+                tr("tab4_cv_cycle_filter_label"),
                 options=cyc_opts,
                 format_func=lambda k: cyc_labels.get(k, k),
                 key="cv_cyc_filter",
@@ -1055,7 +1135,7 @@ def _render_cv_panel(
         sel_cyc = "all"
 
     if d is None:
-        st.warning("Processed cyclic voltammetry trace data is unavailable.")
+        st.warning(tr("tab4_cv_trace_unavailable"))
         return
 
     cv_plot_report = (
@@ -1098,7 +1178,7 @@ def _render_lsv_panel(active_report: ElectrochemicalAnalysisReport) -> None:
         st.metric(tr("lsv_her_onset"), _fmt_metric(lsv.her_onset_potential_v, ".3f", " V"))
 
     if d is None:
-        st.warning("Processed LSV polarization trace data is unavailable.")
+        st.warning(tr("tab4_lsv_trace_unavailable"))
         return
 
     cur_lang = get_current_lang()
@@ -1128,7 +1208,7 @@ def _render_generic_panel(
     """Render fallback general electrochemical potential/current summary & charts."""
     d = active_report.processed_data
     if d is None:
-        st.warning("Processed electrochemical trace data is unavailable.")
+        st.warning(tr("tab4_generic_trace_unavailable"))
         return
 
     fin_v = [float(v) for v in (d.voltage_v or []) if _safe_float_or_none(v) is not None]
@@ -1171,6 +1251,8 @@ def _render_generic_panel(
 
 def _render_tab4_dataset_exports(active_report: ElectrochemicalAnalysisReport) -> None:
     """Render clean OriginLab / GraphPad Prism XLSX and CSV dataset download buttons."""
+    if active_report.processed_data is None:
+        return
     render_section_title(tr("sec_dataset_export"))
     col_dl_ds1, col_dl_ds2 = st.columns(2)
     with col_dl_ds1:
@@ -1218,7 +1300,7 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
             tr("upload_cycler_label"),
             type=["mpr", "mpt", "csv", "xlsx", "xls", "dta", "txt", "dat"],
             accept_multiple_files=True,
-            help="Upload single or multi-channel cycling files from BioLogic (.mpr, .mpt), Landt, Arbin, Gamry (.dta), or Neware.",
+            help=tr("tab4_upload_cycler_help"),
             key="uploader_step3_cycler_file",
         )
     with col_u2:
@@ -1228,7 +1310,7 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
                 options=list(_TECHNIQUE_KEYS),
                 format_func=lambda k: technique_labels.get(k, k),
                 key="step3_technique_selector",
-                help="Auto-detects technique from voltage/current profiles, or select an explicit technique to force specific analysis.",
+                help=tr("tab4_technique_selector_help"),
             )
             or "auto"
         )
@@ -1241,7 +1323,7 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
         uploaded_list = [uploaded_cycler_files]
 
     parsed_batch = _ingest_uploaded_cycler_files(uploaded_list, selected_technique, ctx.cur_lang)
-    active_report, active_filename, active_sha256 = _render_batch_qa_summary(parsed_batch)
+    active_report, active_filename, active_sha256 = _render_batch_qa_summary(parsed_batch, cur_lang=ctx.cur_lang)
     active_report = _resolve_active_report(active_report, is_demo=ctx.is_demo)
 
     if active_report is None:
@@ -1260,7 +1342,10 @@ def render_tab4_analysis(ctx: SidebarContext) -> None:
         ).hexdigest()
 
     tech_str = active_report.technique.value if hasattr(active_report.technique, "value") else str(active_report.technique)
-    tech_display_name = technique_labels.get(tech_str, tech_str.replace("_", " ").title())
+    tech_display_name = technique_labels.get(
+        tech_str,
+        tr("tab4_technique_general") if tech_str in ("unknown", "generic", "") else tech_str.replace("_", " ").title(),
+    )
     pts_count, dur_label, dur_display = _count_report_data_points(active_report, lang=ctx.cur_lang)
     render_tech_file_banner(
         tech_display_name=tech_display_name,

@@ -19,8 +19,8 @@ from ui.helpers import (
     persistent_expander,
     safe_float_or_none as _safe_float_or_none,
 )
-from ui.i18n import get_current_lang, tr
-from ui.services.bo_ledger import _build_custom_bo_campaign_result
+from ui.i18n import get_current_lang, get_text, tr
+from ui.services.bo_ledger import _build_custom_bo_campaign_result, format_bo_status_label
 from ui.state import (
     cached_campaign_summary_json,
     cached_dispensing_schedule_json,
@@ -39,6 +39,57 @@ from ui.tabs.shared import (
     render_ot2_download_buttons,
     render_section_title,
 )
+
+
+def _format_rack_format_label(rack_format: str, *, lang: Optional[str] = None) -> str:
+    """Map canonical OT-2 rack format names to localized display labels."""
+    eff_lang = lang or get_current_lang()
+    norm = str(rack_format or "").strip().lower()
+    if norm == "24-vial rack":
+        return get_text("rack_24", lang=eff_lang)
+    if norm == "96-well plate":
+        return get_text("rack_96", lang=eff_lang)
+    return str(rack_format)
+
+
+def _format_history_rows(
+    history: List[Dict[str, Any]],
+    *,
+    lang: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return a display copy of `campaign.history` with localized strategy, method, and acquisition values."""
+    eff_lang = lang or get_current_lang()
+    strategy_map = {
+        "balanced": get_text("bo_strategy_mode_balanced", lang=eff_lang),
+        "exploration": get_text("bo_strategy_mode_exploration", lang=eff_lang),
+        "exploitation": get_text("bo_strategy_mode_exploitation", lang=eff_lang),
+        "refine": get_text("bo_strategy_mode_exploitation", lang=eff_lang),
+        "refinement": get_text("bo_strategy_mode_exploitation", lang=eff_lang),
+    }
+    method_map = {
+        "bayesian_optimization": get_text("tab5_hist_method_bo", lang=eff_lang),
+        "bo": get_text("tab5_hist_method_bo", lang=eff_lang),
+        "lhs": "LHS",
+        "sobol": "Sobol",
+        "ccd": "CCD",
+        "grid": get_text("tab5_hist_method_grid", lang=eff_lang),
+        "wetlab_bo_ledger": get_text("tab5_hist_method_wetlab", lang=eff_lang),
+    }
+    formatted_rows: List[Dict[str, Any]] = []
+    for entry in history:
+        row = dict(entry)
+        if "al_strategy" in row and row["al_strategy"] is not None:
+            raw_s = str(row["al_strategy"]).strip()
+            row["al_strategy"] = strategy_map.get(raw_s.lower(), raw_s)
+        if "method" in row and row["method"] is not None:
+            raw_m = str(row["method"]).strip()
+            row["method"] = method_map.get(raw_m.lower(), raw_m)
+        if "acquisition_function" in row and row["acquisition_function"] is not None:
+            raw_a = str(row["acquisition_function"]).strip()
+            if raw_a.lower() == "sobol_cold_start":
+                row["acquisition_function"] = get_text("bo_cold_start_sobol_short", lang=eff_lang)
+        formatted_rows.append(row)
+    return formatted_rows
 
 
 def _render_tab5_metadata_and_audit(campaign: CampaignResult) -> None:
@@ -66,48 +117,74 @@ def _render_tab5_metadata_and_audit(campaign: CampaignResult) -> None:
     with summary_col2:
         st.markdown(f"#### **{tr('sec_audit_trail')}**")
         if anchor_c is None or anchor_c.solubility_ceiling_mM is None:
-            esol_status_txt = "Not Applied (Outside ESOL Domain / No SMILES)"
+            esol_status_txt = tr("tab5_esol_not_applied")
         elif anchor_c.is_capped_by_solubility:
-            esol_status_txt = (
-                f"Active (Enforced 80% Saturation Ceiling: {format_solubility_conc(anchor_c.solubility_ceiling_mM)})"
+            esol_status_txt = tr(
+                "tab5_esol_active",
+                ceiling=format_solubility_conc(anchor_c.solubility_ceiling_mM),
             )
         else:
-            esol_status_txt = (
-                f"Uncapped (High Solubility Margin: {format_solubility_conc(anchor_c.solubility_ceiling_mM)})"
+            esol_status_txt = tr(
+                "tab5_esol_uncapped",
+                ceiling=format_solubility_conc(anchor_c.solubility_ceiling_mM),
             )
 
         parent_salt_disp = format_chem_formula(anchor_c.parent_salt) if anchor_c is not None else "N/A"
         scale_disp = f"{anchor_c.scaling_factor:.2f}x" if anchor_c is not None else "1.00x"
+        rack_disp = _format_rack_format_label(campaign.dispensing_schedule.rack_format)
+        baseline_val = tr(
+            "tab5_audit_baseline_val",
+            additive=campaign.formulation_plan.additive_name,
+            salt=parent_salt_disp,
+        )
+        rounds_val = tr("tab5_audit_rounds_val", count=campaign.total_iterations)
+        candidates_val = tr("tab5_audit_candidates_val", count=len(campaign.cell_results))
+        rack_val = tr("tab5_audit_rack_val", rack=rack_disp, count=len(campaign.dispensing_schedule.vials))
+        flow_val = tr(
+            "tab5_audit_flow_rates_val",
+            asp=campaign.dispensing_schedule.default_aspiration_rate_ul_s,
+            disp=campaign.dispensing_schedule.default_dispense_rate_ul_s,
+        )
         st.markdown(
-            f"""
-            - **Reported Literature Baseline:** {campaign.formulation_plan.additive_name} in {parent_salt_disp}
-            - **Target Electrolyte Salt:** {format_chem_formula(campaign.target_salt)}
-            - **Concentration Scaling Factor:** {scale_disp}
-            - **Optimization Rounds Executed:** {campaign.total_iterations} Round(s)
-            - **Total Formulations Evaluated:** {len(campaign.cell_results)} Candidates
-            - **Robotic Rack Format:** {campaign.dispensing_schedule.rack_format} ({len(campaign.dispensing_schedule.vials)} vials allocated)
-            - **Deck Flow Rates:** {campaign.dispensing_schedule.default_aspiration_rate_ul_s} µL/s aspiration, {campaign.dispensing_schedule.default_dispense_rate_ul_s} µL/s dispense
-            - **Delaney ESOL Capping:** {esol_status_txt}
-            """
+            "\n".join(
+                [
+                    f"- **{tr('tab5_audit_baseline_label')}:** {baseline_val}",
+                    f"- **{tr('tab5_audit_target_salt_label')}:** {format_chem_formula(campaign.target_salt)}",
+                    f"- **{tr('tab5_audit_scaling_factor_label')}:** {scale_disp}",
+                    f"- **{tr('tab5_audit_rounds_label')}:** {rounds_val}",
+                    f"- **{tr('tab5_audit_total_formulations_label')}:** {candidates_val}",
+                    f"- **{tr('tab5_audit_rack_format_label')}:** {rack_val}",
+                    f"- **{tr('tab5_audit_flow_rates_label')}:** {flow_val}",
+                    f"- **{tr('tab5_audit_esol_capping_label')}:** {esol_status_txt}",
+                ]
+            )
         )
 
 
 def _render_tab5_history_and_bo_trace(campaign: CampaignResult, *, is_demo: bool) -> None:
     """Render Tab 5's multi-round history table, BO convergence chart, and Custom observations table."""
+    cur_lang = get_current_lang()
     if campaign.history:
         st.markdown(f"#### **{tr('sec_seq_history')}**")
         st.dataframe(
-            pd.DataFrame(campaign.history),
+            pd.DataFrame(_format_history_rows(campaign.history)),
             column_config={
-                "iteration_round": st.column_config.NumberColumn("Iteration Round"),
-                "new_samples": st.column_config.NumberColumn("New Samples"),
-                "total_cells": st.column_config.NumberColumn("Total Cumulative Cells"),
-                "best_sample_id": st.column_config.TextColumn("Champion Sample"),
-                "best_score": st.column_config.NumberColumn("Champion Score", format="%.2f"),
+                "iteration_round": st.column_config.NumberColumn(tr("tab5_hist_col_round")),
+                "method": st.column_config.TextColumn(tr("tab5_hist_col_method")),
+                "al_strategy": st.column_config.TextColumn(tr("tab5_hist_col_al_strategy")),
+                "acquisition_function": st.column_config.TextColumn(tr("tab5_hist_col_acquisition")),
+                "bo_solve_time_ms": st.column_config.NumberColumn(tr("tab5_hist_col_solve_time"), format="%.1f"),
+                "new_samples": st.column_config.NumberColumn(tr("tab5_hist_col_new_samples")),
+                "total_cells": st.column_config.NumberColumn(tr("tab5_hist_col_total_cells")),
+                "n_viable": st.column_config.NumberColumn(tr("tab5_hist_col_viable_cells")),
+                "n_pareto": st.column_config.NumberColumn(tr("tab5_hist_col_pareto_cells")),
+                "pareto_hypervolume": st.column_config.NumberColumn(tr("bo_hypervolume_label"), format="%.4f"),
+                "best_sample_id": st.column_config.TextColumn(tr("tab5_hist_col_champion_sample")),
+                "best_score": st.column_config.NumberColumn(tr("tab5_hist_col_champion_score"), format="%.2f"),
             },
             hide_index=True,
             width="stretch",
-            alt="Multi-round optimization history showing new samples, cumulative cells, and champion merit score per round",
+            alt=tr("alt_tab5_history_table"),
         )
 
     if not (campaign.observations or campaign.history):
@@ -119,7 +196,7 @@ def _render_tab5_history_and_bo_trace(campaign: CampaignResult, *, is_demo: bool
         history=campaign.history,
         title=tr("bo_convergence_title"),
         height=380,
-        lang=get_current_lang(),
+        lang=cur_lang,
     )
     st.plotly_chart(
         fig_tab5_conv,
@@ -128,26 +205,41 @@ def _render_tab5_history_and_bo_trace(campaign: CampaignResult, *, is_demo: bool
     )
 
     if not is_demo and campaign.observations:
+        yes_lbl = tr("common_yes")
+        no_lbl = tr("common_no")
+        manual_lbl = tr("tab5_obs_source_manual")
         obs_rows: List[Dict[str, Any]] = [
             {
-                "Sample ID": o.sample_id,
-                "Vial": o.vial_id or "—",
-                "Round": f"R{o.iteration_round}",
-                "Additive (mM)": round(float(o.additive_conc_mM), 3),
-                "Salt (M)": round(float(o.salt_conc_M), 3),
-                "Status": o.status,
-                "Viable": "Yes" if o.is_viable else "No",
-                "Right-Censored": "Yes" if o.is_censored else "No",
-                "Merit Score": _fmt_metric(o.performance_score, ".2f"),
-                "Source File": o.source_filename or "Manual / Ledger",
+                "sample_id": o.sample_id,
+                "vial_id": o.vial_id or "—",
+                "round": tr("tab5_obs_round_short", round_num=o.iteration_round),
+                "additive_conc_mM": round(float(o.additive_conc_mM), 3),
+                "salt_conc_M": round(float(o.salt_conc_M), 3),
+                "status": format_bo_status_label(o.status, lang=cur_lang),
+                "viable": yes_lbl if o.is_viable else no_lbl,
+                "right_censored": yes_lbl if o.is_censored else no_lbl,
+                "merit_score": _fmt_metric(o.performance_score, ".2f"),
+                "source_file": o.source_filename or manual_lbl,
             }
             for o in campaign.observations
         ]
         st.dataframe(
             pd.DataFrame(obs_rows),
+            column_config={
+                "sample_id": st.column_config.TextColumn(tr("bo_col_sample_id")),
+                "vial_id": st.column_config.TextColumn(tr("bo_col_vial")),
+                "round": st.column_config.TextColumn(tr("bo_col_round")),
+                "additive_conc_mM": st.column_config.NumberColumn(tr("bo_col_additive_mm"), format="%.3f"),
+                "salt_conc_M": st.column_config.NumberColumn(tr("bo_col_salt_m"), format="%.3f"),
+                "status": st.column_config.TextColumn(tr("bo_col_status")),
+                "viable": st.column_config.TextColumn(tr("bo_tell_viable")),
+                "right_censored": st.column_config.TextColumn(tr("bo_col_right_censored")),
+                "merit_score": st.column_config.TextColumn(tr("tab5_obs_col_merit_score")),
+                "source_file": st.column_config.TextColumn(tr("tab5_obs_col_source_file")),
+            },
             hide_index=True,
             width="stretch",
-            alt="Recorded wet-lab BO campaign observations with status, viability, censoring flags, and source file provenance",
+            alt=tr("alt_tab5_custom_observations_table"),
         )
 
 
@@ -200,7 +292,7 @@ def _render_tab5_protocol_column(campaign: CampaignResult) -> None:
         for r_idx, r_sched in enumerate(campaign.dispensing_schedules):
             r_num = int(getattr(r_sched, "iteration_round", r_idx))
             st.download_button(
-                f"💾 Round {r_num} Schedule (.json)",
+                f"💾 {tr('tab5_btn_dl_round_schedule', round_num=r_num)}",
                 data=cached_dispensing_schedule_json(r_sched),
                 file_name=f"Opentrons_OT2_Robotic_Dispensing_Schedule_Round_{r_num}.json",
                 mime="application/json",
@@ -217,7 +309,7 @@ def _render_tab5_formulation_column(campaign: CampaignResult, *, is_demo: bool) 
         for r_idx, r_plan in enumerate(campaign.formulation_plans):
             r_num = int(getattr(r_plan, "iteration_round", r_idx))
             st.download_button(
-                f"💾 Round {r_num} Plan (.json)",
+                f"💾 {tr('tab5_btn_dl_round_plan', round_num=r_num)}",
                 data=cached_doe_plan_json(r_plan),
                 file_name=f"Electrolyte_Formulation_DoE_Plan_Round_{r_num}.json",
                 mime="application/json",
@@ -261,7 +353,7 @@ def _render_tab5_interactive_column(best: Optional[FormulatedCellResult]) -> Non
             mime="text/html",
             width="stretch",
             key="tab5_btn_dl_html_dashboard",
-            help="Interactive Plotly HTML standalone dashboard viewable in any web browser.",
+            help=tr("help_dl_html_dashboard"),
         )
         st.download_button(
             tr("btn_dl_dataset_xlsx"),
@@ -282,10 +374,7 @@ def _render_tab5_interactive_column(best: Optional[FormulatedCellResult]) -> Non
             help=tr("help_dl_dataset_csv"),
         )
     else:
-        st.caption(
-            "Upload and commit a raw cycler file for the champion sample in Tab 4 to enable "
-            "its standalone HTML dashboard and timeseries dataset exports."
-        )
+        st.caption(tr("tab5_no_champion_report_caption"))
 
 
 def _render_tab5_download_center(campaign: CampaignResult, *, is_demo: bool) -> None:
@@ -325,7 +414,7 @@ def render_tab5_summary(ctx: SidebarContext) -> None:
 
     if campaign is None:
         if ctx.is_demo:
-            st.info("Run an automated experiment in Tab 1 to generate executive reports and download artifacts.")
+            st.info(tr("tab5_demo_empty_notice"))
         else:
             st.info(tr("custom_mode_summary_empty_notice"))
         return
@@ -342,7 +431,7 @@ def render_tab5_summary(ctx: SidebarContext) -> None:
             best_report_html,
             height=650,
             width="stretch",
-            alt=f"Interactive standalone electrochemical characterization report for champion sample {best.sample_id}",
+            alt=tr("alt_tab5_html_preview", sample_id=best.sample_id),
         )
 
 

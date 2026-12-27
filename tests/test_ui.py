@@ -1130,7 +1130,7 @@ def test_ui_tab4_cycler_uploads_xlsx_mpr_mpt_and_demo_benchmark():
     next(b for b in at_demo.button if b.key == "btn_load_benchmark_step3").click().run()
     assert len(at_demo.exception) == 0
     bench_radio = next(r for r in at_demo.radio if r.key == "benchmark_scenario_step3")
-    bench_radio.set_value("Stable Reversible Cycling (Benchmark)").run()
+    bench_radio.set_value("stable").run()
     next(b for b in at_demo.button if b.key == "btn_load_benchmark_step3").click().run()
     assert len(at_demo.exception) == 0
 

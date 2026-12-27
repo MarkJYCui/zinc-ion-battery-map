@@ -966,7 +966,7 @@ def test_fix06_d3_07_tab4_soft_short_passivation_and_tab1_canonical_status():
     assert stage_pass["fail_mode_raw"] == "polarization_cut_off"
     assert stage_pass["short_det"] is False
 
-    # 2. Tab 4 AppTest: soft-short displays Short-Circuit Detected=True; C1 passivation emits passivation warning
+    # 2. Tab 4 AppTest: soft-short displays Short-Circuit Detected=Yes; C1 passivation emits passivation warning
     norm_min = NormalizedElectrochemicalData(
         time_s=[0.0, 3600.0, 7200.0, 10800.0],
         display_time=[0.0, 1.0, 2.0, 3.0],
@@ -989,7 +989,7 @@ def test_fix06_d3_07_tab4_soft_short_passivation_and_tab1_canonical_status():
     at.run()
     assert not at.exception, f"Tab 4 soft-short render raised: {at.exception}"
     metrics_soft = {m.label: m.value for m in at.metric}
-    assert metrics_soft["Short-Circuit Detected"] == "True"
+    assert metrics_soft["Short-Circuit Detected"] == "Yes"
     assert "Soft" in metrics_soft["Failure Mode"]
 
     rep_pass_c1 = ElectrochemicalAnalysisReport(
@@ -1007,7 +1007,7 @@ def test_fix06_d3_07_tab4_soft_short_passivation_and_tab1_canonical_status():
     assert any("passivation" in t.lower() for t in warn_texts)
     assert all("instant short" not in t.lower() for t in warn_texts)
     metrics_pass = {m.label: m.value for m in at.metric}
-    assert metrics_pass["Short-Circuit Detected"] == "False"
+    assert metrics_pass["Short-Circuit Detected"] == "No"
 
     # 3. Tab 4 AppTest on 5.98 h benchmark_zn_symmetric_cell.csv: right-censor toggle defaults OFF (D3-08)
     bench_rep = run_analysis(
