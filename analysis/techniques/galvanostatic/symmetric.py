@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, List, Optional, Tuple
 
@@ -23,6 +23,163 @@ from models import (
 
 _DIFF_MAD_SCALE: float = 0.67448975 * math.sqrt(2.0)
 _MAD_NORMAL_SCALE: float = 1.4826
+
+# Dual-baseline & self-normalized flat-curve resistive short constants
+_RESISTIVE_MIN_BASELINE_MV: float = 15.0
+_STANDALONE_COLLAPSE_RATIO: float = 0.40  # >= 60% voltage drop standalone
+_MODERATE_DROP_RATIO: float = 0.80  # >= 20% voltage drop paired with flat ohmic waveform
+_SHARP_LOCAL_TRANSITION_RATIO: float = 0.75  # >= 25% sharp step below local baseline
+_MIN_SHAPE_SAMPLES: int = 8
+_MIN_BASELINE_SHAPE_VAR: float = 0.06  # Healthy baseline must exhibit plating/stripping curvature
+_FLAT_SHAPE_VAR_MAX: float = 0.075  # Absolute ohmic square-wave macro-variation ceiling
+_FLATNESS_SCORE_MIN: float = 0.65  # >= 65% loss of normal waveform curvature vs self baseline
+_TRANSITION_FLATNESS_MIN: float = 0.45  # Partial curvature loss during bridge formation
+_MAX_TRANSITION_HALF_CYCLES: int = 4  # Lookback window (<= 2 cycles) for bridge stabilization
+_POST_COND_MAX_SPAN: float = 0.10  # Max 3-cycle relative span to freeze post-conditioning baseline
+_POST_COND_MAX_DESCENT: float = 0.06  # Prevent freezing while SEI conditioning is actively descending
+
+
+@dataclass(frozen=True)
+class _TraceWindows:
+    """Immutable trace arrays and half-cycle plateau boundaries for one analysis run."""
+
+    v_arr: np.ndarray[Any, Any]
+    i_arr: np.ndarray[Any, Any]
+    t_arr: np.ndarray[Any, Any]
+    t_start: float
+    pols: np.ndarray[Any, Any]
+    starts: np.ndarray[Any, Any]
+    ends: np.ndarray[Any, Any]
+    p_froms: np.ndarray[Any, Any]
+    p_tos: np.ndarray[Any, Any]
+
+
+@dataclass
+class _BaselineState:
+    """Dual-baseline (local rolling + frozen post-conditioning) and failure-run tracker."""
+
+    healthy_flucts_mv: List[float] = field(default_factory=list)
+    healthy_etas_mv: List[float] = field(default_factory=list)
+    initial_healthy_etas_mv: List[float] = field(default_factory=list)
+    post_cond_etas_mv: List[float] = field(default_factory=list)
+    frozen_eta_mv: Optional[float] = None
+    healthy_shapes: List[float] = field(default_factory=list)
+    post_cond_shapes: List[float] = field(default_factory=list)
+    frozen_shape: Optional[float] = None
+    healthy_mids_v: List[float] = field(default_factory=list)
+    healthy_i_ma: Optional[float] = None
+
+    collapsed_half_run: int = 0
+    collapsed_run_onset: Optional[Tuple[int, int, str]] = None
+    flat_half_run: int = 0
+    flat_run_onset: Optional[Tuple[int, int, str]] = None
+    transition_half_run: int = 0
+    transition_run_onset: Optional[Tuple[int, int]] = None
+    runaway_half_run: int = 0
+    runaway_run_onset: Optional[Tuple[int, int, str]] = None
+
+    def reset_rate_dependent(self, new_i_ma: float) -> None:
+        """Reset rate-dependent rolling and frozen baselines on a current-density step change."""
+        self.healthy_etas_mv.clear()
+        self.initial_healthy_etas_mv.clear()
+        self.post_cond_etas_mv.clear()
+        self.frozen_eta_mv = None
+        self.healthy_shapes.clear()
+        self.post_cond_shapes.clear()
+        self.frozen_shape = None
+        self.healthy_flucts_mv.clear()
+        self.collapsed_half_run = 0
+        self.collapsed_run_onset = None
+        self.reset_flat_tracking()
+        self.runaway_half_run = 0
+        self.runaway_run_onset = None
+        self.healthy_i_ma = new_i_ma
+
+    def reset_flat_tracking(self) -> None:
+        self.flat_half_run = 0
+        self.flat_run_onset = None
+        self.transition_half_run = 0
+        self.transition_run_onset = None
+
+    def local_eta_mv(self) -> float:
+        return float(np.median(self.healthy_etas_mv[-5:])) if self.healthy_etas_mv else 0.0
+
+    def dual_ref_eta_mv(self) -> float:
+        local_eta = self.local_eta_mv()
+        if self.frozen_eta_mv is not None:
+            return max(local_eta, self.frozen_eta_mv)
+        return local_eta
+
+    def dual_ref_shape(self) -> float:
+        local_shape = float(np.median(self.healthy_shapes[-5:])) if self.healthy_shapes else 0.0
+        if self.frozen_shape is not None:
+            return max(local_shape, self.frozen_shape)
+        return local_shape
+
+    def update_healthy(
+        self,
+        *,
+        cycle_idx: int,
+        overpotential_mv: float,
+        amp1_mv: float,
+        amp2_mv: float,
+        v_mid_cycle: float,
+        dc_ref_v: float,
+        v_strip_fluct_v: float,
+        v_plate_fluct_v: float,
+        shape1: Optional[float],
+        shape2: Optional[float],
+        cyc_i_med: float,
+        halves_same_j: bool,
+    ) -> None:
+        if self.healthy_i_ma is None and halves_same_j:
+            self.healthy_i_ma = cyc_i_med
+
+        init_ref = min(self.initial_healthy_etas_mv) if self.initial_healthy_etas_mv else overpotential_mv
+        if not self.initial_healthy_etas_mv:
+            # On fast Cycle-1 passivation ramps, anchor to the lower half-cycle amplitude
+            seed_eta = (
+                min(amp1_mv, overpotential_mv)
+                if amp2_mv > 1.3 * max(amp1_mv, 1e-6)
+                else overpotential_mv
+            )
+            self.initial_healthy_etas_mv.append(seed_eta)
+        elif len(self.initial_healthy_etas_mv) < 3 and overpotential_mv <= 1.5 * init_ref:
+            self.initial_healthy_etas_mv.append(overpotential_mv)
+
+        local_eta = self.local_eta_mv()
+        if not self.healthy_etas_mv or (
+            overpotential_mv >= 0.5 * local_eta and overpotential_mv <= 2.5 * init_ref
+        ):
+            self.healthy_etas_mv.append(overpotential_mv)
+        if not self.healthy_mids_v or abs(v_mid_cycle - dc_ref_v) <= max(
+            0.010, 0.35 * (overpotential_mv / 1000.0)
+        ):
+            self.healthy_mids_v.append(v_mid_cycle)
+        if cycle_idx > 3:
+            self.healthy_flucts_mv.append(max(v_strip_fluct_v, v_plate_fluct_v) * 1000.0)
+
+        cyc_shapes = [s for s in (shape1, shape2) if s is not None]
+        if cyc_shapes:
+            cyc_shape = float(np.median(cyc_shapes))
+            self.healthy_shapes.append(cyc_shape)
+            if cycle_idx >= 2:
+                self.post_cond_shapes.append(cyc_shape)
+
+        # Freeze post-conditioning baseline once 3 consecutive clean post-Cycle-1 cycles settle
+        if cycle_idx >= 2:
+            self.post_cond_etas_mv.append(overpotential_mv)
+            if self.frozen_eta_mv is None and len(self.post_cond_etas_mv) >= 3:
+                window = self.post_cond_etas_mv[-3:]
+                w_med = float(np.median(window))
+                if (
+                    w_med > 0.0
+                    and (max(window) - min(window)) / w_med <= _POST_COND_MAX_SPAN
+                    and (window[0] - window[-1]) / w_med <= _POST_COND_MAX_DESCENT
+                ):
+                    self.frozen_eta_mv = w_med
+                    if len(self.post_cond_shapes) >= 3:
+                        self.frozen_shape = float(np.median(self.post_cond_shapes[-3:]))
 
 
 @dataclass
@@ -234,6 +391,39 @@ def _first_exceedance_idx(
     seg = v_arr[start:end]
     hits = np.where(np.isfinite(seg) & (np.abs(seg - dc_offset_v) >= thresh_v))[0]
     return int(start + hits[0]) if len(hits) > 0 else int(start)
+
+
+def _compute_half_cycle_shape_variation(
+    v_arr: np.ndarray[Any, Any],
+    start: int,
+    end: int,
+    dc_offset_v: float = 0.0,
+) -> Optional[float]:
+    """
+    Compute dimensionless macro-waveform shape variation `(p95 - p05) / plateau_median`
+    on 3-point interior-median-filtered `|V - dc_offset_v|`.
+
+    Filtering with a 3-point interior median removes single-sample relay-switch glitches
+    and ADC outliers while preserving multi-sample nucleation peaks and concentration-
+    polarization arches. Returns `None` when fewer than 8 finite points exist or plateau
+    magnitude is near zero.
+    """
+    seg = v_arr[start:end]
+    fin = seg[np.isfinite(seg)]
+    if len(fin) < _MIN_SHAPE_SAMPLES:
+        return None
+    amp = np.abs(fin - dc_offset_v)
+    amp_med = np.median(np.column_stack((amp[:-2], amp[1:-1], amp[2:])), axis=1)
+    m = len(amp_med)
+    p_lo = int(0.2 * m)
+    p_hi = max(int(0.8 * m), p_lo + 1)
+    plat_med = float(np.median(amp_med[p_lo:p_hi]))
+    if plat_med < 1e-6:
+        plat_med = float(np.median(amp_med))
+    if plat_med < 1e-6:
+        return None
+    q05, q95 = np.percentile(amp_med, [5.0, 95.0])
+    return float(max(0.0, (q95 - q05) / plat_med))
 
 
 def _has_sustained_runaway_tail(
@@ -585,6 +775,374 @@ class SymmetricCellAnalyzer:
             )
         return "Stable cycling completed without failure"
 
+    def _resolve_dc_reference(
+        self,
+        tw: _TraceWindows,
+        idx1: int,
+        idx2: int,
+        v_strip_med: float,
+        v_plate_med: float,
+        overpotential_mv: float,
+        v_mid_cycle: float,
+        effective_short_mv: float,
+        short_thresh_v: float,
+        healthy_mids_v: List[float],
+    ) -> float:
+        if healthy_mids_v:
+            return float(np.median(healthy_mids_v[-5:]))
+
+        # Cycle 1 DC-offset guard: suppress single-polarity flat near-0V plateau when
+        # paired opposite-polarity plateau is large and DC-centered amplitude is healthy.
+        if (
+            overpotential_mv >= max(2.0 * effective_short_mv, 10.0)
+            and max(abs(v_strip_med), abs(v_plate_med)) >= 3.0 * short_thresh_v
+        ):
+            mid_drop_1 = self._find_sustained_short_onset(
+                tw.v_arr, int(tw.starts[idx1]), int(tw.p_froms[idx1]),
+                int(tw.p_tos[idx1]), int(tw.ends[idx1]), short_thresh_v, allow_whole_plateau=False,
+            )
+            mid_drop_2 = self._find_sustained_short_onset(
+                tw.v_arr, int(tw.starts[idx2]), int(tw.p_froms[idx2]),
+                int(tw.p_tos[idx2]), int(tw.ends[idx2]), short_thresh_v, allow_whole_plateau=False,
+            )
+            if mid_drop_1 is None and mid_drop_2 is None:
+                return v_mid_cycle
+        return 0.0
+
+    def _detect_hard_short_in_cycle(
+        self,
+        tw: _TraceWindows,
+        idx1: int,
+        idx2: int,
+        overpotential_mv: float,
+        effective_short_mv: float,
+        short_thresh_v: float,
+        dc_ref_v: float,
+    ) -> Optional[int]:
+        for h_idx in (idx1, idx2):
+            onset = self._find_sustained_short_onset(
+                tw.v_arr, int(tw.starts[h_idx]), int(tw.p_froms[h_idx]),
+                int(tw.p_tos[h_idx]), int(tw.ends[h_idx]), short_thresh_v, dc_offset_v=dc_ref_v,
+            )
+            if onset is not None:
+                return onset
+        if overpotential_mv < effective_short_mv:
+            cyc_v = tw.v_arr[int(tw.starts[idx1]) : int(tw.ends[idx2])]
+            low_pts = np.where(np.isfinite(cyc_v) & (np.abs(cyc_v - dc_ref_v) < short_thresh_v))[0]
+            return int(tw.starts[idx1] + low_pts[0]) if len(low_pts) > 0 else int(tw.starts[idx1])
+        return None
+
+    def _find_drop_onset_idx(
+        self, tw: _TraceWindows, h_idx: int, thresh_v: float, dc_ref_v: float
+    ) -> int:
+        drop_idx = self._find_sustained_short_onset(
+            tw.v_arr, int(tw.starts[h_idx]), int(tw.p_froms[h_idx]),
+            int(tw.p_tos[h_idx]), int(tw.ends[h_idx]), thresh_v, dc_offset_v=dc_ref_v,
+        )
+        return int(drop_idx) if drop_idx is not None else int(tw.starts[h_idx])
+
+    def _evaluate_resistive_short_half(
+        self,
+        *,
+        tw: _TraceWindows,
+        cycle_idx: int,
+        h_idx: int,
+        h_amp_mv: float,
+        h_shape: Optional[float],
+        ref_eta_mv: float,
+        local_eta_mv: float,
+        ref_shape: float,
+        state: _BaselineState,
+        dc_ref_v: float,
+    ) -> Tuple[Optional[Tuple[int, int, str]], bool]:
+        """Evaluate one constant-|j| half-cycle for standalone >=60% collapse or flat ohmic short."""
+        is_anomalous = False
+        locked: Optional[Tuple[int, int, str]] = None
+
+        # 1) Standalone >= 60% voltage collapse against dual baseline
+        collapse_thresh_mv = _STANDALONE_COLLAPSE_RATIO * ref_eta_mv
+        if h_amp_mv <= collapse_thresh_mv:
+            is_anomalous = True
+            if state.collapsed_half_run == 0:
+                onset_i = self._find_drop_onset_idx(tw, h_idx, collapse_thresh_mv / 1000.0, dc_ref_v)
+                drop_pct = max(0.0, (1.0 - h_amp_mv / ref_eta_mv) * 100.0)
+                detail_msg = (
+                    f"Overpotential collapsed {drop_pct:.0f}% ({ref_eta_mv:.1f} -> {h_amp_mv:.1f} mV)"
+                )
+                state.collapsed_run_onset = (cycle_idx, onset_i, detail_msg)
+            state.collapsed_half_run += 1
+            if state.collapsed_half_run >= 2 and state.collapsed_run_onset is not None:
+                locked = state.collapsed_run_onset
+        else:
+            state.collapsed_half_run = 0
+            state.collapsed_run_onset = None
+
+        # 2) Moderate voltage drop (>= 20%) + self-normalized flat ohmic square wave
+        mod_thresh_mv = _MODERATE_DROP_RATIO * ref_eta_mv
+        if ref_shape < _MIN_BASELINE_SHAPE_VAR or h_shape is None or h_amp_mv > mod_thresh_mv:
+            state.reset_flat_tracking()
+            return locked, is_anomalous
+
+        flatness = 1.0 - min(1.0, h_shape / ref_shape)
+        is_flat = (h_shape <= _FLAT_SHAPE_VAR_MAX) and (flatness >= _FLATNESS_SCORE_MIN)
+        is_transition = (flatness >= _TRANSITION_FLATNESS_MIN) or (
+            h_amp_mv <= _SHARP_LOCAL_TRANSITION_RATIO * local_eta_mv
+            and (state.frozen_eta_mv is not None or cycle_idx >= 4)
+        )
+
+        if is_flat:
+            is_anomalous = True
+            if state.flat_half_run == 0:
+                drop_pct = max(0.0, (1.0 - h_amp_mv / ref_eta_mv) * 100.0)
+                detail_msg = (
+                    f"Overpotential dropped {drop_pct:.0f}% "
+                    f"({ref_eta_mv:.1f} -> {h_amp_mv:.1f} mV) with flat ohmic square-wave profile "
+                    f"(flatness {flatness * 100.0:.0f}%)"
+                )
+                if (
+                    state.transition_run_onset is not None
+                    and 0 < state.transition_half_run <= _MAX_TRANSITION_HALF_CYCLES
+                ):
+                    onset_cyc, onset_i = state.transition_run_onset
+                else:
+                    onset_cyc = cycle_idx
+                    onset_i = self._find_drop_onset_idx(tw, h_idx, mod_thresh_mv / 1000.0, dc_ref_v)
+                state.flat_run_onset = (onset_cyc, onset_i, detail_msg)
+            state.flat_half_run += 1
+            if locked is None and state.flat_half_run >= 2 and state.flat_run_onset is not None:
+                locked = state.flat_run_onset
+        elif is_transition:
+            state.flat_half_run = 0
+            state.flat_run_onset = None
+            if state.transition_half_run == 0 or state.transition_half_run > _MAX_TRANSITION_HALF_CYCLES:
+                onset_i = self._find_drop_onset_idx(tw, h_idx, mod_thresh_mv / 1000.0, dc_ref_v)
+                state.transition_run_onset = (cycle_idx, onset_i)
+                state.transition_half_run = 1
+            else:
+                state.transition_half_run += 1
+            if (
+                state.transition_half_run <= _MAX_TRANSITION_HALF_CYCLES
+                and (state.frozen_eta_mv is not None or flatness >= _TRANSITION_FLATNESS_MIN)
+            ):
+                is_anomalous = True
+        else:
+            state.reset_flat_tracking()
+
+        return locked, is_anomalous
+
+    def _evaluate_resistive_short_in_cycle(
+        self,
+        *,
+        tw: _TraceWindows,
+        cycle_idx: int,
+        idx1: int,
+        idx2: int,
+        amp1_mv: float,
+        amp2_mv: float,
+        shape1: Optional[float],
+        shape2: Optional[float],
+        same_rate_as_baseline: bool,
+        hard_onset_idx: Optional[int],
+        state: _BaselineState,
+        dc_ref_v: float,
+    ) -> Tuple[int, Optional[int], str, Optional[str], bool]:
+        ref_eta_mv = state.dual_ref_eta_mv()
+        if (
+            hard_onset_idx is not None
+            or not same_rate_as_baseline
+            or len(state.healthy_etas_mv) < 2
+            or ref_eta_mv < _RESISTIVE_MIN_BASELINE_MV
+        ):
+            state.collapsed_half_run = 0
+            state.collapsed_run_onset = None
+            state.reset_flat_tracking()
+            return cycle_idx, hard_onset_idx, "hard_short", None, False
+
+        local_eta_mv = state.local_eta_mv()
+        ref_shape = state.dual_ref_shape()
+        hard_cyc_num = cycle_idx
+        hard_reason = "hard_short"
+        hard_detail: Optional[str] = None
+        is_anomalous = False
+
+        for h_idx, h_amp_mv, h_shape in ((idx1, amp1_mv, shape1), (idx2, amp2_mv, shape2)):
+            locked, half_anomalous = self._evaluate_resistive_short_half(
+                tw=tw, cycle_idx=cycle_idx, h_idx=h_idx, h_amp_mv=h_amp_mv, h_shape=h_shape,
+                ref_eta_mv=ref_eta_mv, local_eta_mv=local_eta_mv, ref_shape=ref_shape,
+                state=state, dc_ref_v=dc_ref_v,
+            )
+            if half_anomalous:
+                is_anomalous = True
+            if locked is not None and hard_onset_idx is None:
+                hard_cyc_num, hard_onset_idx, hard_detail = locked
+                hard_reason = "resistive_short"
+
+        return hard_cyc_num, hard_onset_idx, hard_reason, hard_detail, is_anomalous
+
+    def _evaluate_passivation_in_cycle(
+        self,
+        *,
+        tw: _TraceWindows,
+        cycle_idx: int,
+        idx1: int,
+        idx2: int,
+        amp1_mv: float,
+        amp2_mv: float,
+        same_rate_as_baseline: bool,
+        runaway_abs_mv: float,
+        state: _BaselineState,
+        dc_ref_v: float,
+    ) -> Tuple[int, Optional[int], str, Optional[str], bool]:
+        n_halves = len(tw.pols)
+        pass_cyc_num = cycle_idx
+        pass_reason = "cutoff"
+        pass_detail: Optional[str] = None
+        pass_onset_idx = self._find_passivation_onset(
+            tw.v_arr, int(tw.starts[idx1]), int(tw.ends[idx1]), self.cutoff_v,
+            is_final_segment=(idx1 == n_halves - 1),
+        )
+        if pass_onset_idx is None:
+            pass_onset_idx = self._find_passivation_onset(
+                tw.v_arr, int(tw.starts[idx2]), int(tw.ends[idx2]), self.cutoff_v,
+                is_final_segment=(idx2 == n_halves - 1),
+            )
+
+        if pass_onset_idx is not None or not same_rate_as_baseline or not state.initial_healthy_etas_mv:
+            state.runaway_half_run = 0
+            state.runaway_run_onset = None
+            return pass_cyc_num, pass_onset_idx, pass_reason, pass_detail, False
+
+        is_running_away = False
+        initial_eta_mv = float(min(state.initial_healthy_etas_mv))
+        runaway_thresh_mv = max(runaway_abs_mv, 5.0 * initial_eta_mv)
+        runaway_thresh_v = runaway_thresh_mv / 1000.0
+        for h_idx, h_amp_mv in ((idx1, amp1_mv), (idx2, amp2_mv)):
+            if h_amp_mv >= runaway_thresh_mv:
+                is_running_away = True
+                if state.runaway_half_run == 0:
+                    onset_i = _first_exceedance_idx(
+                        tw.v_arr, int(tw.starts[h_idx]), int(tw.ends[h_idx]), runaway_thresh_v, dc_ref_v
+                    )
+                    growth_x = h_amp_mv / max(initial_eta_mv, 1e-6)
+                    detail_msg = f"Overpotential grew {growth_x:.1f}x ({initial_eta_mv:.1f} -> {h_amp_mv:.1f} mV)"
+                    state.runaway_run_onset = (cycle_idx, onset_i, detail_msg)
+                state.runaway_half_run += 1
+                if state.runaway_half_run >= 2 and pass_onset_idx is None and state.runaway_run_onset is not None:
+                    pass_cyc_num, pass_onset_idx, pass_detail = state.runaway_run_onset
+                    pass_reason = "runaway"
+            elif h_amp_mv >= 0.70 * runaway_thresh_mv and _has_sustained_runaway_tail(
+                tw.v_arr, int(tw.starts[h_idx]), int(tw.ends[h_idx]), runaway_thresh_v, dc_ref_v
+            ):
+                is_running_away = True
+                if state.runaway_half_run == 0:
+                    onset_i = _first_exceedance_idx(
+                        tw.v_arr, int(tw.starts[h_idx]), int(tw.ends[h_idx]), runaway_thresh_v, dc_ref_v
+                    )
+                    growth_x = runaway_thresh_mv / max(initial_eta_mv, 1e-6)
+                    detail_msg = (
+                        f"Overpotential grew >={growth_x:.1f}x ({initial_eta_mv:.1f} -> >={runaway_thresh_mv:.1f} mV)"
+                    )
+                    state.runaway_run_onset = (cycle_idx, onset_i, detail_msg)
+                    state.runaway_half_run = 1
+            else:
+                state.runaway_half_run = 0
+                state.runaway_run_onset = None
+
+        return pass_cyc_num, pass_onset_idx, pass_reason, pass_detail, is_running_away
+
+    def _audit_skipped_half_cycle(
+        self,
+        *,
+        tw: _TraceWindows,
+        cycle_idx: int,
+        h_idx: int,
+        short_thresh_v: float,
+        state: _BaselineState,
+        tracker: _FailureTracker,
+    ) -> None:
+        if tracker.failure_mode is not None:
+            return
+        dc_skip = float(np.median(state.healthy_mids_v[-5:])) if state.healthy_mids_v else 0.0
+        skip_hard = self._find_sustained_short_onset(
+            tw.v_arr, int(tw.starts[h_idx]), int(tw.p_froms[h_idx]),
+            int(tw.p_tos[h_idx]), int(tw.ends[h_idx]), short_thresh_v, dc_offset_v=dc_skip,
+        )
+        skip_pass = self._find_passivation_onset(
+            tw.v_arr, int(tw.starts[h_idx]), int(tw.ends[h_idx]), self.cutoff_v,
+            is_final_segment=(h_idx == len(tw.pols) - 1),
+        )
+        if skip_hard is not None or skip_pass is not None:
+            tracker.record_events(cycle_idx, skip_hard, skip_pass, None, tw.t_arr, tw.t_start)
+
+    def _evaluate_trailing_half_cycle(
+        self,
+        *,
+        tw: _TraceWindows,
+        cycle_idx: int,
+        t_idx: int,
+        short_thresh_v: float,
+        runaway_abs_mv: float,
+        state: _BaselineState,
+        tracker: _FailureTracker,
+    ) -> None:
+        dc_tail = float(np.median(state.healthy_mids_v[-5:])) if state.healthy_mids_v else 0.0
+        t_hard_cyc, t_hard_reason, t_hard_detail = cycle_idx, "hard_short", None
+        hard_onset_idx = self._find_sustained_short_onset(
+            tw.v_arr, int(tw.starts[t_idx]), int(tw.p_froms[t_idx]),
+            int(tw.p_tos[t_idx]), int(tw.ends[t_idx]), short_thresh_v, dc_offset_v=dc_tail,
+        )
+        t_pass_cyc, t_pass_reason, t_pass_detail = cycle_idx, "cutoff", None
+        pass_onset_idx = self._find_passivation_onset(
+            tw.v_arr, int(tw.starts[t_idx]), int(tw.ends[t_idx]), self.cutoff_v, is_final_segment=True
+        )
+
+        tail_stats = _extract_plateau_stats(
+            tw.v_arr, int(tw.p_froms[t_idx]), int(tw.p_tos[t_idx]), int(tw.starts[t_idx]), int(tw.ends[t_idx])
+        )
+        tail_i_med = _segment_median_abs_current(tw.i_arr, int(tw.starts[t_idx]), int(tw.ends[t_idx]))
+        tail_same_rate = (
+            state.healthy_i_ma is not None
+            and state.healthy_i_ma > 0.0
+            and 0.85 <= (tail_i_med / state.healthy_i_ma) <= 1.15
+        )
+        if tail_stats is not None and tail_same_rate:
+            tail_amp_mv = abs(tail_stats[0] - dc_tail) * 1000.0
+            ref_eta_mv = state.dual_ref_eta_mv()
+            if (
+                hard_onset_idx is None
+                and len(state.healthy_etas_mv) >= 2
+                and ref_eta_mv >= _RESISTIVE_MIN_BASELINE_MV
+            ):
+                tail_shape = _compute_half_cycle_shape_variation(
+                    tw.v_arr, int(tw.starts[t_idx]), int(tw.ends[t_idx]), dc_tail
+                )
+                locked, _ = self._evaluate_resistive_short_half(
+                    tw=tw, cycle_idx=cycle_idx, h_idx=t_idx, h_amp_mv=tail_amp_mv, h_shape=tail_shape,
+                    ref_eta_mv=ref_eta_mv, local_eta_mv=state.local_eta_mv(),
+                    ref_shape=state.dual_ref_shape(), state=state, dc_ref_v=dc_tail,
+                )
+                if locked is not None:
+                    t_hard_cyc, hard_onset_idx, t_hard_detail = locked
+                    t_hard_reason = "resistive_short"
+
+            if (
+                pass_onset_idx is None
+                and state.runaway_half_run == 1
+                and state.runaway_run_onset is not None
+                and state.initial_healthy_etas_mv
+            ):
+                runaway_thresh_mv = max(runaway_abs_mv, 5.0 * float(min(state.initial_healthy_etas_mv)))
+                if tail_amp_mv >= runaway_thresh_mv:
+                    t_pass_cyc, pass_onset_idx, t_pass_detail = state.runaway_run_onset
+                    t_pass_reason = "runaway"
+
+        tracker.record_events(
+            cycle_idx, hard_onset_idx, pass_onset_idx, None, tw.t_arr, tw.t_start,
+            hard_cyc_num=t_hard_cyc, pass_cyc_num=t_pass_cyc,
+            hard_reason=t_hard_reason, hard_detail=t_hard_detail,
+            pass_reason=t_pass_reason, pass_detail=t_pass_detail,
+        )
+
     def analyze(self, data: NormalizedElectrochemicalData) -> SymmetricCellAnalysis:
         v_arr = np.asarray(data.voltage_v, dtype=float)
         i_arr = np.asarray(data.current_ma, dtype=float)
@@ -602,10 +1160,10 @@ class SymmetricCellAnalyzer:
         i_thresh = compute_current_threshold(i_arr)
         half_cycles = segment_polarity_half_cycles(i_arr, i_thresh)
         pols, starts, ends, p_froms, p_tos = _compute_plateau_windows(half_cycles)
+        tw = _TraceWindows(v_arr, i_arr, t_arr, t_start, pols, starts, ends, p_froms, p_tos)
 
         # Compute active cycling time bounds strictly excluding leading and trailing OCV rest
-        t_active_start = t_start
-        t_active_end = t_end
+        t_active_start, t_active_end = t_start, t_end
         if len(starts) > 0:
             active_slice = t_arr[int(starts[0]) : int(ends[-1])]
             active_fin_t = active_slice[np.isfinite(active_slice)]
@@ -625,17 +1183,7 @@ class SymmetricCellAnalyzer:
         runaway_abs_mv = min(350.0, 0.5 * self.cutoff_v * 1000.0)
 
         cycle_metrics: List[SymmetricCellCycleMetric] = []
-        healthy_flucts_mv: List[float] = []
-        healthy_etas_mv: List[float] = []
-        initial_healthy_etas_mv: List[float] = []
-        healthy_mids_v: List[float] = []
-        healthy_i_ma: Optional[float] = None
-
-        collapsed_half_run = 0
-        collapsed_run_onset: Optional[Tuple[int, int, str]] = None
-        runaway_half_run = 0
-        runaway_run_onset: Optional[Tuple[int, int, str]] = None
-
+        state = _BaselineState()
         tracker = _FailureTracker()
         n_halves = len(pols)
 
@@ -643,29 +1191,10 @@ class SymmetricCellAnalyzer:
         i_half = 0
         while i_half < n_halves - 1:
             if pols[i_half] == pols[i_half + 1]:
-                # Audit skipped same-polarity sub-segment before advancing so shorts/passivation inside it are never missed
-                if tracker.failure_mode is None:
-                    dc_skip = float(np.median(healthy_mids_v[-5:])) if healthy_mids_v else 0.0
-                    skip_hard = self._find_sustained_short_onset(
-                        v_arr,
-                        int(starts[i_half]),
-                        int(p_froms[i_half]),
-                        int(p_tos[i_half]),
-                        int(ends[i_half]),
-                        short_thresh_v,
-                        dc_offset_v=dc_skip,
-                    )
-                    skip_pass = self._find_passivation_onset(
-                        v_arr,
-                        int(starts[i_half]),
-                        int(ends[i_half]),
-                        self.cutoff_v,
-                        is_final_segment=(i_half == n_halves - 1),
-                    )
-                    if skip_hard is not None or skip_pass is not None:
-                        tracker.record_events(
-                            cycle_idx, skip_hard, skip_pass, None, t_arr, t_start
-                        )
+                self._audit_skipped_half_cycle(
+                    tw=tw, cycle_idx=cycle_idx, h_idx=i_half,
+                    short_thresh_v=short_thresh_v, state=state, tracker=tracker,
+                )
                 i_half += 1
                 continue
 
@@ -714,236 +1243,62 @@ class SymmetricCellAnalyzer:
             i_med2 = _segment_median_abs_current(i_arr, int(starts[idx2]), int(ends[idx2]))
             cyc_i_med = 0.5 * (i_med1 + i_med2)
             halves_same_j = (
-                i_med1 > 0.0
-                and i_med2 > 0.0
-                and abs(i_med1 - i_med2) <= 0.15 * max(i_med1, i_med2)
+                i_med1 > 0.0 and i_med2 > 0.0 and abs(i_med1 - i_med2) <= 0.15 * max(i_med1, i_med2)
             )
             same_rate_as_baseline = (
                 halves_same_j
-                and healthy_i_ma is not None
-                and healthy_i_ma > 0.0
-                and 0.85 <= (cyc_i_med / healthy_i_ma) <= 1.15
+                and state.healthy_i_ma is not None
+                and state.healthy_i_ma > 0.0
+                and 0.85 <= (cyc_i_med / state.healthy_i_ma) <= 1.15
             )
-            if healthy_i_ma is not None and halves_same_j and not same_rate_as_baseline:
-                # Rate-capability step change detected: reset rate-dependent rolling baselines
-                healthy_etas_mv.clear()
-                initial_healthy_etas_mv.clear()
-                healthy_flucts_mv.clear()
-                collapsed_half_run = 0
-                collapsed_run_onset = None
-                runaway_half_run = 0
-                runaway_run_onset = None
-                healthy_i_ma = cyc_i_med
+            if state.healthy_i_ma is not None and halves_same_j and not same_rate_as_baseline:
+                state.reset_rate_dependent(cyc_i_med)
 
-            # Determine DC-offset reference for hard-short checks
-            if healthy_mids_v:
-                rolling_dc_v = float(np.median(healthy_mids_v[-5:]))
-                dc_ref_v = rolling_dc_v
-            else:
-                # Cycle 1 DC-offset guard: suppress single-polarity flat near-0V plateau when
-                # paired opposite-polarity plateau is large and DC-centered amplitude is healthy.
-                dc_ref_v = 0.0
-                if (
-                    overpotential_mv >= max(2.0 * effective_short_mv, 10.0)
-                    and max(abs(v_strip_med), abs(v_plate_med)) >= 3.0 * short_thresh_v
-                ):
-                    mid_drop_1 = self._find_sustained_short_onset(
-                        v_arr,
-                        int(starts[idx1]),
-                        int(p_froms[idx1]),
-                        int(p_tos[idx1]),
-                        int(ends[idx1]),
-                        short_thresh_v,
-                        allow_whole_plateau=False,
-                    )
-                    mid_drop_2 = self._find_sustained_short_onset(
-                        v_arr,
-                        int(starts[idx2]),
-                        int(p_froms[idx2]),
-                        int(p_tos[idx2]),
-                        int(ends[idx2]),
-                        short_thresh_v,
-                        allow_whole_plateau=False,
-                    )
-                    if mid_drop_1 is None and mid_drop_2 is None:
-                        dc_ref_v = v_mid_cycle
-
-            hard_cyc_num = cycle_idx
-            hard_reason = "hard_short"
-            hard_detail: Optional[str] = None
-            hard_onset_idx = self._find_sustained_short_onset(
-                v_arr,
-                int(starts[idx1]),
-                int(p_froms[idx1]),
-                int(p_tos[idx1]),
-                int(ends[idx1]),
-                short_thresh_v,
-                dc_offset_v=dc_ref_v,
+            dc_ref_v = self._resolve_dc_reference(
+                tw, idx1, idx2, v_strip_med, v_plate_med, overpotential_mv,
+                v_mid_cycle, effective_short_mv, short_thresh_v, state.healthy_mids_v,
             )
-            if hard_onset_idx is None:
-                hard_onset_idx = self._find_sustained_short_onset(
-                    v_arr,
-                    int(starts[idx2]),
-                    int(p_froms[idx2]),
-                    int(p_tos[idx2]),
-                    int(ends[idx2]),
-                    short_thresh_v,
-                    dc_offset_v=dc_ref_v,
-                )
-            if hard_onset_idx is None and overpotential_mv < effective_short_mv:
-                cyc_v = v_arr[int(starts[idx1]) : int(ends[idx2])]
-                low_pts = np.where(np.isfinite(cyc_v) & (np.abs(cyc_v - dc_ref_v) < short_thresh_v))[0]
-                hard_onset_idx = (
-                    int(starts[idx1] + low_pts[0]) if len(low_pts) > 0 else int(starts[idx1])
-                )
+            hard_onset_idx = self._detect_hard_short_in_cycle(
+                tw, idx1, idx2, overpotential_mv, effective_short_mv, short_thresh_v, dc_ref_v
+            )
 
             v1_med = v_strip_med if idx1 == s_idx else v_plate_med
             v2_med = v_plate_med if idx1 == s_idx else v_strip_med
             amp1_mv = abs(v1_med - dc_ref_v) * 1000.0
             amp2_mv = abs(v2_med - dc_ref_v) * 1000.0
+            shape1 = _compute_half_cycle_shape_variation(v_arr, int(starts[idx1]), int(ends[idx1]), dc_ref_v)
+            shape2 = _compute_half_cycle_shape_variation(v_arr, int(starts[idx2]), int(ends[idx2]), dc_ref_v)
 
-            # Constant-|j| resistive / partial ohmic short check (>= 60% sustained drop over >= 2 half-cycles)
-            rolling_eta_mv = float(np.median(healthy_etas_mv[-5:])) if healthy_etas_mv else 0.0
-            is_collapsing = False
-            if (
-                hard_onset_idx is None
-                and same_rate_as_baseline
-                and len(healthy_etas_mv) >= 2
-                and rolling_eta_mv >= 15.0
-            ):
-                collapse_thresh_mv = 0.40 * rolling_eta_mv
-                collapse_thresh_v = collapse_thresh_mv / 1000.0
-                for h_idx, h_amp_mv in ((idx1, amp1_mv), (idx2, amp2_mv)):
-                    if h_amp_mv <= collapse_thresh_mv:
-                        is_collapsing = True
-                        if collapsed_half_run == 0:
-                            drop_idx = self._find_sustained_short_onset(
-                                v_arr,
-                                int(starts[h_idx]),
-                                int(p_froms[h_idx]),
-                                int(p_tos[h_idx]),
-                                int(ends[h_idx]),
-                                collapse_thresh_v,
-                                dc_offset_v=dc_ref_v,
-                            )
-                            onset_i = int(drop_idx) if drop_idx is not None else int(starts[h_idx])
-                            drop_pct = max(0.0, (1.0 - h_amp_mv / rolling_eta_mv) * 100.0)
-                            detail_msg = (
-                                f"Overpotential collapsed {drop_pct:.0f}% "
-                                f"({rolling_eta_mv:.1f} -> {h_amp_mv:.1f} mV)"
-                            )
-                            collapsed_run_onset = (cycle_idx, onset_i, detail_msg)
-                        collapsed_half_run += 1
-                        if collapsed_half_run >= 2 and hard_onset_idx is None and collapsed_run_onset is not None:
-                            hard_cyc_num, hard_onset_idx, hard_detail = collapsed_run_onset
-                            hard_reason = "resistive_short"
-                    else:
-                        collapsed_half_run = 0
-                        collapsed_run_onset = None
-            else:
-                collapsed_half_run = 0
-                collapsed_run_onset = None
-
-            # Passivation check: sustained |V| >= cutoff_v OR constant-|j| sustained >5x runaway above threshold
-            pass_cyc_num = cycle_idx
-            pass_reason = "cutoff"
-            pass_detail: Optional[str] = None
-            pass_onset_idx = self._find_passivation_onset(
-                v_arr,
-                int(starts[idx1]),
-                int(ends[idx1]),
-                self.cutoff_v,
-                is_final_segment=(idx1 == n_halves - 1),
-            )
-            if pass_onset_idx is None:
-                pass_onset_idx = self._find_passivation_onset(
-                    v_arr,
-                    int(starts[idx2]),
-                    int(ends[idx2]),
-                    self.cutoff_v,
-                    is_final_segment=(idx2 == n_halves - 1),
+            hard_cyc_num, hard_onset_idx, hard_reason, hard_detail, is_collapsing = (
+                self._evaluate_resistive_short_in_cycle(
+                    tw=tw, cycle_idx=cycle_idx, idx1=idx1, idx2=idx2,
+                    amp1_mv=amp1_mv, amp2_mv=amp2_mv, shape1=shape1, shape2=shape2,
+                    same_rate_as_baseline=same_rate_as_baseline, hard_onset_idx=hard_onset_idx,
+                    state=state, dc_ref_v=dc_ref_v,
                 )
-
-            is_running_away = False
-            if pass_onset_idx is None and same_rate_as_baseline and initial_healthy_etas_mv:
-                initial_eta_mv = float(min(initial_healthy_etas_mv))
-                runaway_thresh_mv = max(runaway_abs_mv, 5.0 * initial_eta_mv)
-                runaway_thresh_v = runaway_thresh_mv / 1000.0
-                for h_idx, h_amp_mv in ((idx1, amp1_mv), (idx2, amp2_mv)):
-                    if h_amp_mv >= runaway_thresh_mv:
-                        is_running_away = True
-                        if runaway_half_run == 0:
-                            onset_i = _first_exceedance_idx(
-                                v_arr, int(starts[h_idx]), int(ends[h_idx]), runaway_thresh_v, dc_ref_v
-                            )
-                            growth_x = h_amp_mv / max(initial_eta_mv, 1e-6)
-                            detail_msg = (
-                                f"Overpotential grew {growth_x:.1f}x "
-                                f"({initial_eta_mv:.1f} -> {h_amp_mv:.1f} mV)"
-                            )
-                            runaway_run_onset = (cycle_idx, onset_i, detail_msg)
-                        runaway_half_run += 1
-                        if runaway_half_run >= 2 and pass_onset_idx is None and runaway_run_onset is not None:
-                            pass_cyc_num, pass_onset_idx, pass_detail = runaway_run_onset
-                            pass_reason = "runaway"
-                    elif (
-                        h_amp_mv >= 0.70 * runaway_thresh_mv
-                        and _has_sustained_runaway_tail(
-                            v_arr, int(starts[h_idx]), int(ends[h_idx]), runaway_thresh_v, dc_ref_v
-                        )
-                    ):
-                        # Exponential ramp crossed runaway_thresh_v in this half-cycle's tail;
-                        # count as onset=1 so sustained exceedance in the next half-cycle locks cleanly.
-                        is_running_away = True
-                        if runaway_half_run == 0:
-                            onset_i = _first_exceedance_idx(
-                                v_arr, int(starts[h_idx]), int(ends[h_idx]), runaway_thresh_v, dc_ref_v
-                            )
-                            growth_x = runaway_thresh_mv / max(initial_eta_mv, 1e-6)
-                            detail_msg = (
-                                f"Overpotential grew >={growth_x:.1f}x "
-                                f"({initial_eta_mv:.1f} -> >={runaway_thresh_mv:.1f} mV)"
-                            )
-                            runaway_run_onset = (cycle_idx, onset_i, detail_msg)
-                            runaway_half_run = 1
-                    else:
-                        runaway_half_run = 0
-                        runaway_run_onset = None
-            else:
-                runaway_half_run = 0
-                runaway_run_onset = None
-
+            )
+            pass_cyc_num, pass_onset_idx, pass_reason, pass_detail, is_running_away = (
+                self._evaluate_passivation_in_cycle(
+                    tw=tw, cycle_idx=cycle_idx, idx1=idx1, idx2=idx2,
+                    amp1_mv=amp1_mv, amp2_mv=amp2_mv, same_rate_as_baseline=same_rate_as_baseline,
+                    runaway_abs_mv=runaway_abs_mv, state=state, dc_ref_v=dc_ref_v,
+                )
+            )
             soft_onset_idx = self._detect_soft_short_onset(
-                cycle_idx=cycle_idx,
-                v_strip_fluct_v=v_strip_fluct,
-                v_plate_fluct_v=v_plate_fluct,
-                overpotential_mv=overpotential_mv,
-                healthy_flucts_mv=healthy_flucts_mv,
-                healthy_etas_mv=healthy_etas_mv,
-                idx1=idx1,
-                idx2=idx2,
-                s_idx=s_idx,
-                starts=starts,
+                cycle_idx=cycle_idx, v_strip_fluct_v=v_strip_fluct, v_plate_fluct_v=v_plate_fluct,
+                overpotential_mv=overpotential_mv, healthy_flucts_mv=state.healthy_flucts_mv,
+                healthy_etas_mv=state.healthy_etas_mv, idx1=idx1, idx2=idx2, s_idx=s_idx, starts=starts,
                 has_hard_or_pass=(hard_onset_idx is not None or pass_onset_idx is not None),
                 passivation_locked=(tracker.failure_mode == "polarization_cut_off"),
             )
 
             tracker.record_events(
-                cycle_idx,
-                hard_onset_idx,
-                pass_onset_idx,
-                soft_onset_idx,
-                t_arr,
-                t_start,
-                hard_cyc_num=hard_cyc_num,
-                pass_cyc_num=pass_cyc_num,
-                hard_reason=hard_reason,
-                hard_detail=hard_detail,
-                pass_reason=pass_reason,
-                pass_detail=pass_detail,
+                cycle_idx, hard_onset_idx, pass_onset_idx, soft_onset_idx, t_arr, t_start,
+                hard_cyc_num=hard_cyc_num, pass_cyc_num=pass_cyc_num,
+                hard_reason=hard_reason, hard_detail=hard_detail,
+                pass_reason=pass_reason, pass_detail=pass_detail,
             )
 
-            # Update rolling healthy references only on clean, non-failing, non-anomalous cycles
             if (
                 hard_onset_idx is None
                 and pass_onset_idx is None
@@ -951,100 +1306,21 @@ class SymmetricCellAnalyzer:
                 and not is_collapsing
                 and not is_running_away
             ):
-                if healthy_i_ma is None and halves_same_j:
-                    healthy_i_ma = cyc_i_med
-                init_ref = min(initial_healthy_etas_mv) if initial_healthy_etas_mv else overpotential_mv
-                if not initial_healthy_etas_mv:
-                    # On fast Cycle-1 passivation ramps, anchor to the lower half-cycle amplitude
-                    seed_eta = min(amp1_mv, overpotential_mv) if amp2_mv > 1.3 * max(amp1_mv, 1e-6) else overpotential_mv
-                    initial_healthy_etas_mv.append(seed_eta)
-                elif len(initial_healthy_etas_mv) < 3 and overpotential_mv <= 1.5 * init_ref:
-                    initial_healthy_etas_mv.append(overpotential_mv)
-
-                if not healthy_etas_mv or (
-                    overpotential_mv >= 0.5 * rolling_eta_mv and overpotential_mv <= 2.5 * init_ref
-                ):
-                    healthy_etas_mv.append(overpotential_mv)
-                if not healthy_mids_v or abs(v_mid_cycle - dc_ref_v) <= max(0.010, 0.35 * (overpotential_mv / 1000.0)):
-                    healthy_mids_v.append(v_mid_cycle)
-                if cycle_idx > 3:
-                    healthy_flucts_mv.append(max(v_strip_fluct, v_plate_fluct) * 1000.0)
+                state.update_healthy(
+                    cycle_idx=cycle_idx, overpotential_mv=overpotential_mv,
+                    amp1_mv=amp1_mv, amp2_mv=amp2_mv, v_mid_cycle=v_mid_cycle, dc_ref_v=dc_ref_v,
+                    v_strip_fluct_v=v_strip_fluct, v_plate_fluct_v=v_plate_fluct,
+                    shape1=shape1, shape2=shape2, cyc_i_med=cyc_i_med, halves_same_j=halves_same_j,
+                )
 
             cycle_idx += 1
             i_half += 2
 
-        # Check trailing unpaired half-cycle for cycler-aborted passivation, hard short, or sustained collapse/runaway
         if tracker.failure_mode is None and i_half == n_halves - 1:
-            t_idx = i_half
-            dc_tail = float(np.median(healthy_mids_v[-5:])) if healthy_mids_v else 0.0
-            t_hard_cyc = cycle_idx
-            t_hard_reason = "hard_short"
-            t_hard_detail: Optional[str] = None
-            hard_onset_idx = self._find_sustained_short_onset(
-                v_arr,
-                int(starts[t_idx]),
-                int(p_froms[t_idx]),
-                int(p_tos[t_idx]),
-                int(ends[t_idx]),
-                short_thresh_v,
-                dc_offset_v=dc_tail,
-            )
-            t_pass_cyc = cycle_idx
-            t_pass_reason = "cutoff"
-            t_pass_detail: Optional[str] = None
-            pass_onset_idx = self._find_passivation_onset(
-                v_arr,
-                int(starts[t_idx]),
-                int(ends[t_idx]),
-                self.cutoff_v,
-                is_final_segment=True,
-            )
-
-            tail_stats = _extract_plateau_stats(
-                v_arr, int(p_froms[t_idx]), int(p_tos[t_idx]), int(starts[t_idx]), int(ends[t_idx])
-            )
-            tail_i_med = _segment_median_abs_current(i_arr, int(starts[t_idx]), int(ends[t_idx]))
-            tail_same_rate = (
-                healthy_i_ma is not None
-                and healthy_i_ma > 0.0
-                and 0.85 <= (tail_i_med / healthy_i_ma) <= 1.15
-            )
-            if tail_stats is not None and tail_same_rate:
-                tail_amp_mv = abs(tail_stats[0] - dc_tail) * 1000.0
-                rolling_eta_mv = float(np.median(healthy_etas_mv[-5:])) if healthy_etas_mv else 0.0
-                if (
-                    hard_onset_idx is None
-                    and collapsed_half_run == 1
-                    and collapsed_run_onset is not None
-                    and rolling_eta_mv >= 15.0
-                    and tail_amp_mv <= 0.40 * rolling_eta_mv
-                ):
-                    t_hard_cyc, hard_onset_idx, t_hard_detail = collapsed_run_onset
-                    t_hard_reason = "resistive_short"
-                if (
-                    pass_onset_idx is None
-                    and runaway_half_run == 1
-                    and runaway_run_onset is not None
-                    and initial_healthy_etas_mv
-                ):
-                    runaway_thresh_mv = max(runaway_abs_mv, 5.0 * float(min(initial_healthy_etas_mv)))
-                    if tail_amp_mv >= runaway_thresh_mv:
-                        t_pass_cyc, pass_onset_idx, t_pass_detail = runaway_run_onset
-                        t_pass_reason = "runaway"
-
-            tracker.record_events(
-                cycle_idx,
-                hard_onset_idx,
-                pass_onset_idx,
-                None,
-                t_arr,
-                t_start,
-                hard_cyc_num=t_hard_cyc,
-                pass_cyc_num=t_pass_cyc,
-                hard_reason=t_hard_reason,
-                hard_detail=t_hard_detail,
-                pass_reason=t_pass_reason,
-                pass_detail=t_pass_detail,
+            self._evaluate_trailing_half_cycle(
+                tw=tw, cycle_idx=cycle_idx, t_idx=i_half,
+                short_thresh_v=short_thresh_v, runaway_abs_mv=runaway_abs_mv,
+                state=state, tracker=tracker,
             )
 
         mean_overpotential = (
