@@ -23,23 +23,24 @@ Une plateforme de recherche interactive conçue pour aider les chercheurs en **b
 Aucune expérience en programmation n'est requise pour utiliser cette plateforme. Tout fonctionne à travers une interface web interactive organisée en cinq onglets :
 
 * **Onglet 1 — Exécution d'expérience automatisée (Mode Démo) :**  
-  Cliquez sur **🚀 Run Autonomous Optimization Experiment** (Lancer l'expérience d'optimisation autonome) pour observer une démonstration complète d'un flux de recherche automatisé de bout en bout. La plateforme transfère un additif issu de la littérature, vérifie les limites de solubilité, conçoit une matrice expérimentale en plusieurs cycles, calcule les volumes de pipetage robotisé, analyse les données de cyclage et identifie la formulation d'électrolyte gagnante — en un seul clic et **100 % hors ligne**, sans avoir besoin de vos propres fichiers ni de clés API.
+  Cliquez sur **🚀 Lancer l'Expérience Autonome en Boucle Fermée** pour observer une démonstration complète d'un flux de recherche automatisé de bout en bout. La plateforme transfère un additif issu de la littérature, vérifie les limites de solubilité, conçoit une matrice expérimentale en plusieurs cycles, calcule les volumes de pipetage robotisé, analyse les données de cyclage et identifie la formulation d'électrolyte gagnante — en un seul clic et **100 % hors ligne**, sans avoir besoin de vos propres fichiers ni de clés API.
 * **Onglet 2 — Recherche bibliographique et découverte d'additifs (Étape 1) :**  
   Recherchez des articles scientifiques évalués par des pairs (via Semantic Scholar et OpenAlex) ou importez des manuscrits PDF afin d'extraire automatiquement les additifs d'électrolyte testés, leurs concentrations optimales, les sels de zinc de référence et leurs mécanismes de protection. L'application crible ensuite des molécules candidates chimiquement similaires et calcule leurs limites de solubilité dans l'eau via RDKit afin que vous sachiez ce qui peut réellement être dissous au laboratoire.  
-  > 💡 **Fortement recommandé pour l'Étape 1 — Utilisez une clé API Google Gemini gratuite :** Bien que la simulation d'optimisation en boucle fermée de l'Onglet 1, les calculs de solubilité/similarité RDKit, la planification DoE, les plans de pipetage OT-2 et l'analyse des données de cycleurs de l'Étape 3 fonctionnent **100 % hors ligne**, **l'obtention d'une clé API Google Gemini gratuite est fortement recommandée pour la recherche bibliographique et l'extraction PDF de l'Étape 1**. Les heuristiques hors ligne basées sur des expressions régulières ne constituent qu'un mode de secours basique et ne permettent pas d'extraire de manière fiable les électrolytes de base, les concentrations optimales et les mécanismes à partir d'articles scientifiques quelconques. Avec une clé API Gemini gratuite ([obtenez-en une en moins d'une minute sur Google AI Studio](https://aistudio.google.com/app/apikey)), la plateforme regroupe les articles par lots de 5 sur **gemini-3.5-flash-lite** / **gemini-3.1-flash-lite** pour analyser avec précision **jusqu'à 2 500 articles par jour gratuitement** (voir le [Guide de configuration en 1 minute](#gemini-api-key) ci-dessous).
+  > 💡 **Fortement recommandé pour l'Étape 1 — Utilisez une clé API Google Gemini gratuite :** Bien que la simulation d'optimisation en boucle fermée de l'Onglet 1, les calculs de solubilité/similarité RDKit, la planification DoE, les plans de pipetage OT-2 et l'analyse des données de cycleurs de l'Étape 3 fonctionnent **100 % hors ligne**, **l'obtention d'une clé API Google Gemini gratuite est fortement recommandée pour la recherche bibliographique et l'extraction PDF de l'Étape 1**. Les heuristiques hors ligne basées sur des expressions régulières ne constituent qu'un mode de secours basique et ne permettent pas d'extraire de manière fiable les électrolytes de base, les concentrations optimales et les mécanismes à partir d'articles scientifiques quelconques. Avec une clé API Gemini gratuite ([obtenez-en une en moins d'une minute sur Google AI Studio](https://aistudio.google.com/app/apikey)), la plateforme regroupe **5 articles par requête API** et propose **5 préréglages intégrés + un ID de modèle personnalisé** (**`gemini-3.5-flash-lite`** par défaut, **`gemini-3.1-flash-lite`** en secours gratuit, **`gemini-helium`**, **`gemini-4-neon`**, **`gemini-4-carbon`** ou un ID personnalisé) afin de préserver votre quota (voir le [Guide de configuration en 1 minute](#gemini-api-key) ci-dessous).
 * **Onglet 3 — Formulation d'électrolytes et plan de pipetage (Étape 2) :**  
-  Choisissez votre sel de zinc cible (tel que **ZnSO₄**, **Zn(OTf)₂** ou **ZnCl₂**) et générez une grille expérimentale équilibrée (Plan d'expériences / DoE) croisant la concentration d'additif et la molarité du sel. L'application calcule automatiquement les volumes exacts de solutions mères et d'eau (**µL**) à pipeter pour chaque flacon et peut exporter un protocole prêt à exécuter pour un robot manipulateur de liquides **Opentrons OT-2**.
+  Choisissez votre sel de zinc cible (tel que **ZnSO₄**, **Zn(OTf)₂** ou **ZnCl₂**) et générez une grille expérimentale équilibrée (Plan d'expériences / DoE) croisant la concentration d'additif et la molarité du sel. L'application calcule automatiquement les volumes exacts de solutions mères et d'eau (**µL**) à pipeter pour chaque flacon, exporte un protocole prêt à exécuter pour un robot manipulateur de liquides **Opentrons OT-2** et offre un registre interactif **Studio d'Optimisation Bayésienne (BO) en laboratoire** (incluant la saisie ou l'importation directe de valeurs **EIS** `R_ct`/`R_s` ajustées dans ZView ou RelaxIS avec le profil **Pré-criblage SIE**).
 * **Onglet 4 — Analyse des données de cycleurs de batteries (Étape 3) :**  
-  Importez directement vos fichiers de données brutes provenant de **BioLogic** (`.mpr`, `.mpt`), **Neware**, **Landt**, **Arbin** ou **Excel/CSV** pour cinq techniques courantes de caractérisation de batteries :
-  * Cellules symétriques **Zn//Zn** en mode galvanostatique
-  * Demi-cellules asymétriques **Zn//Cu** ou **Zn//Ti** en mode galvanostatique (rendement coulombique et surtension de nucléation)
-  * Cellules complètes en mode galvanostatique (rétention de capacité et rendement énergétique)
-  * Voltammétrie cyclique (CV) et voltammétrie à balayage linéaire (LSV)
-  * Spectroscopie d'impédance électrochimique (EIS)
+  Importez directement vos fichiers de données brutes provenant de **BioLogic** (`.mpr`, `.mpt`), **Neware**, **Landt**, **Arbin** ou **Excel/CSV** pour **cinq techniques électrochimiques prises en charge** (plus **`Auto-Detect`** avec garde-fou EIS intégré) :
+  * Cellules symétriques **Zn||Zn** en mode galvanostatique (dépôt/dissolution, diagnostic des courts-circuits francs/doux/partiels et de la passivation)
+  * Demi-cellules asymétriques **Zn||Cu** ou **Zn||Ti** en mode galvanostatique (rendement coulombique et surtension de nucléation)
+  * Cellules complètes **Zn||Cathode** en mode galvanostatique (rétention de capacité, rendement énergétique et détection de fin de vie/anomalies)
+  * **Voltammétrie cyclique (CV)**
+  * **Voltammétrie à balayage linéaire (LSV)** (fenêtre de stabilité électrochimique et courant de corrosion)
+  * *(Remarque sur l'EIS : L'ajustement automatique de Nyquist n'est volontairement pas effectué dans l'Onglet 4 ni en ligne de commande. Si un fichier brut EIS est importé, la détection automatique affiche un avertissement clair invitant à ajuster `R_ct` et `R_s` dans un logiciel dédié tel que **ZView** ou **RelaxIS**, puis à saisir ces valeurs dans le **Studio BO** de l'Onglet 3 via le profil **Pré-criblage SIE**.)*
 * **Onglet 5 — Rapport de synthèse et exportation (Étape 4) :**  
   Consultez la piste d'audit expérimentale complète, comparez côte à côte les formulations testées et téléchargez des rapports structurés aux formats **Word (`.docx`)**, **Excel (`.xlsx`)**, **Texte brut (`.txt`)** ou **HTML interactif** pour vos réunions d'équipe et la rédaction de manuscrits.
 
-*(Remarque : L'interface de l'application permet également de basculer entre l'**anglais**, le **français** et le **chinois simplifié** dans la barre latérale.)*
+*(Remarque : L'ensemble de la plateforme dispose d'une **localisation trilingue complète** en **anglais**, **français** et **chinois simplifié** — reposant sur **1 263 clés de traduction vérifiées en parité** couvrant tous les onglets, graphiques Plotly interactifs, registres et tableaux BO, cartes de compatibilité multi-électrolytes et Delaney ESOL, infobulles, textes d'accessibilité `alt` et explications du moteur.)*
 
 ---
 
@@ -80,10 +81,13 @@ Les chercheurs expérimentaux souhaitent à juste titre s'assurer qu'un outil lo
    Chaque fois que l'application extrait d'un article une concentration d'additif ou une métrique de cyclage, elle doit également extraire la **citation textuelle exacte** issue du document et normaliser les unités de concentration (**mM**, **M**, **wt%**, **vol%**). Vous pouvez toujours vérifier la phrase d'origine directement dans le tableau.
 3. **Règles chimiques intégrées spécifiques aux batteries zinc-ion :**  
    Le planificateur expérimental adapte les fenêtres d'exploration d'additifs selon le sel de zinc sélectionné (**ZnSO₄**, **Zn(OTf)₂**, **Zn(ClO₄)₂**, **Zn(TFSI)₂**, **ZnCl₂** ou **Zn(CH₃COO)₂**), plafonne les concentrations à **80 %** de la limite de solubilité aqueuse et réduit automatiquement de **50 %** les vitesses de pipetage de l'Opentrons OT-2 lors de la distribution d'électrolytes très visqueux comme **ZnCl₂** ou **Zn(TFSI)₂**.
-4. **Algorithmes validés et détection réelle des défaillances (basés sur cellpy et ampworks du NREL) :**  
-   Le décodage des fichiers de cycleurs ainsi que l'analyse de capacité incrémentale (**dQ/dV**) et de tension différentielle (**dV/dQ**) s'appuient sur des bibliothèques open source éprouvées (**cellpy** et **ampworks** du NREL). L'application résout en outre un biais fréquent des tests en cellules symétriques **Zn//Zn** : lorsqu'une cellule subit un court-circuit par dendrites (chute de tension proche de **0 mV**), le cycleur peut continuer à enregistrer des données pendant des centaines d'heures et gonfler artificiellement la durée de vie rapportée. La plateforme détecte automatiquement les **courts-circuits par dendrites** (**< 5 mV**) et les **pics de passivation par sous-produits** (**≥ 1,0 V**), supprime les périodes initiales de repos en circuit ouvert pour que **t = 0** démarre au passage réel du courant, et rapporte les **métriques de cyclage sain** séparément de la durée totale du test.
-5. **Vérifiée par plus de 291 contrôles qualité automatisés :**  
-   Chaque calcul de la plateforme — des conversions d'unités et dilutions de pipetage au rendement coulombique, à l'intégration du rendement énergétique et à la détection de défaillances — est vérifié par une suite de tests automatisés (`tests/`) garantissant des résultats cohérents et reproductibles.
+4. **Algorithmes validés et diagnostic renforcé des défaillances (basés sur cellpy et ampworks du NREL) :**  
+   Le décodage des fichiers de cycleurs ainsi que l'analyse de capacité incrémentale (**dQ/dV**) et de tension différentielle (**dV/dQ**) s'appuient sur des bibliothèques open source éprouvées (**cellpy** et **ampworks** du NREL). Pour chaque mode galvanostatique, l'analyseur protège contre les artefacts de mesure susceptibles de biaiser l'optimisation bayésienne :
+   * **Cellules symétriques (`Zn||Zn`) et suppression adaptative du repos :** Détecte automatiquement les courts-circuits francs par dendrites (**< 5 mV**), les **courts-circuits doux / effondrements de tension**, les **courts-circuits partiels résistifs** ainsi que les **pics de passivation par sous-produits** (**≥ 1,0 V**, robustes face aux pics de commutation isolés, à la dérive DC et aux faux déclenchements à faible courant). La détection adaptative des périodes de repos en circuit ouvert exclut les phases initiales et finales de repos de la **durée de vie active saine** afin que **t = 0** débute au passage réel et soutenu du courant.
+   * **Durcissement des cellules asymétriques (`Zn||Cu` / `Zn||Ti`) et complètes (`Zn||Cathode`) :** Empêche les faux scores par court-circuit franc, protège contre les demi-cycles terminaux incomplets, les anomalies de rendement coulombique/unités (**CE < 50 %** ou **> 105 %**), les chutes brutales / seuils de fin de vie 80 % (EoL-80 %) et les essais non viables afin que les cellules défaillantes ne gonflent jamais les scores BO.
+   * **Seuil minimal de censure à droite (`≥ 24 h`) :** Les cellules symétriques saines arrêtées avant défaillance ne sont automatiquement censurées à droite (modèle Tobit-EM amorti) qu'à partir du seuil par défaut de **`≥ 24 h`** de cyclage actif, évitant de censurer automatiquement les essais préliminaires trop courts.
+5. **Vérifiée par 597 contrôles qualité automatisés :**  
+   Chaque calcul et flux d'interface de la plateforme — des descripteurs RDKit/ESOL, de la parité i18n EN/FR/ZH sur 1 263 clés et des dilutions de pipetage jusqu'au diagnostic de défaillance, à l'intégration des rendements coulombique/énergétique et au scoring/censure BO — est vérifié par **597 tests `pytest` réussis** (`tests/`), validés sur **Python 3.12**, **Streamlit 1.68** et **`google-genai` 3.12**.
 
 ---
 
@@ -93,7 +97,7 @@ Que vous soyez étudiant en laboratoire batteries ou nouvel utilisateur de la pl
 
 ### 1. Mode de fonctionnement (Operating Mode)
 * **Mode Démo (données bibliographiques préchargées) :** Ouvre les **5 onglets**, préchargés avec des données de référence de la littérature ZIB, une sélection d'additifs et des campagnes de cyclage multi-cycles simulées. Tous les contrôles expérimentaux de la barre latérale y sont déverrouillés pour vous permettre d'ajuster le sel cible, l'additif ou les paramètres d'optimisation, de lancer une simulation complète en boucle fermée dans l'Onglet 1 et d'exporter des rapports complets dans l'Onglet 5.
-* **Mode Expérience personnalisée (Custom Experiment Mode) :** Bascule l'interface vers un **espace de travail expérimental épuré en 3 onglets** (*Étape 1 : Recherche bibliographique et découverte d'additifs*, *Étape 2 : Formulation d'électrolytes et planification*, *Étape 3 : Cyclage et analyse des défaillances*). Les données de démonstration sont masquées afin de repartir d'une feuille blanche pour vos propres articles, PDF importés, molécules SMILES personnalisées et fichiers de cycleurs bruts.
+* **Mode Expérimental Personnalisé (Custom Experiment Mode) :** Bascule l'interface vers un **espace de travail expérimental épuré en 3 onglets** (*Recherche bibliographique et découverte d'additifs*, *Formulation d'électrolytes et planification*, *Cyclage et analyse des défaillances*), et débloque automatiquement un 4e onglet **Dossier de Campagne BO & Exportation** dès que des observations d'optimisation bayésienne sont enregistrées. Les données de démonstration sont masquées afin de repartir d'une feuille blanche pour vos propres articles, PDF importés, molécules SMILES personnalisées et fichiers de cycleurs bruts.
 
 ### 2. Transfert de connaissances et configuration de formulation
 En recherche sur les batteries, un additif est souvent découvert dans un électrolyte standard (comme **2 M ZnSO₄**), mais vous pouvez souhaiter le tester dans un autre système salin. Copier exactement la même concentration fonctionne rarement, car chaque sel modifie le comportement des molécules d'eau et des ions zinc.
@@ -118,6 +122,12 @@ En recherche sur les batteries, un additif est souvent découvert dans un élect
 * **Formulations initiales (Lot 1 : 3–12) vs Formulations de suivi par cycle (1–6) :**
   * **Formulations initiales (3–12) :** Nombre de flacons d'électrolyte préparés et testés lors du Cycle 1 pour dresser la cartographie initiale.
   * **Formulations de suivi par cycle (1–6) :** *(Déverrouillé lorsque Cycles d'optimisation ≥ 2)* Nombre de nouveaux flacons guidés par IA préparés à chaque cycle suivant à partir des enseignements du cycle précédent.
+* **Objectifs d'optimisation cibles (Mode Expérimental Personnalisé) :** Sélectionne la technique électrochimique et la paire d'objectifs optimisés par le moteur d'optimisation bayésienne en laboratoire :
+  * **Zn||Zn Symétrique** *(Max Durée de Vie Active & Min Surtension)*
+  * **Zn||Cu Asymétrique** *(Max −log₁₀(1−CE) & Min η Nucléation)*
+  * **Cellule Complète** *(Max Rétention de Capacité & Max Efficacité Énergétique)*
+  * **Pré-criblage SIE** *(Min log₁₀(Rct·A) & Min log₁₀(Rs·A) — à partir de valeurs `R_ct` et `R_s` ajustées dans ZView/RelaxIS et saisies dans le Studio BO de l'Onglet 3)*
+  * **Stabilité LSV** *(Max Fenêtre ESW & Min log₁₀(j_corr))*
 * **Priorité d'apprentissage actif (Active Learning Focus) :** *(Déverrouillé lorsque Cycles d'optimisation ≥ 2)* Détermine comment l'algorithme choisit les recettes suivantes après avoir observé le meilleur flacon du Cycle 1 :
   * **Amélioration la plus rapide (Fastest Improvement) :** Avance par pas plus audacieux dans la direction de la recette gagnante pour voir rapidement si des concentrations plus élevées ou plus faibles apportent des gains encore plus importants.
   * **Affinage (Refinement) :** Se concentre étroitement autour de la meilleure recette actuelle avec de petits pas de concentration afin de trouver précisément le point optimal.
@@ -136,7 +146,7 @@ En recherche sur les batteries, un additif est souvent découvert dans un élect
 Si vous préférez exécuter la plateforme localement sur votre ordinateur plutôt qu'en ligne :
 
 ### Étape 1 : Installer Python
-Assurez-vous que **Python 3.11 ou 3.12** est installé depuis [python.org](https://www.python.org/downloads/). *(Sous Windows, cochez la case **« Add Python to PATH »** lors de l'installation.)*
+Assurez-vous que **Python 3.12** (version de référence testée ; compatible **Python 3.11+**) est installé depuis [python.org](https://www.python.org/downloads/). *(Sous Windows, cochez la case **« Add Python to PATH »** lors de l'installation.)* La pile logicielle principale est validée avec **Streamlit 1.68**, **`google-genai` 3.12** et **RDKit**.
 
 ### Étape 2 : Télécharger ce dépôt
 Cliquez sur le bouton vert **« Code »** en haut de cette page GitHub et sélectionnez **« Download ZIP »** (puis décompressez le dossier sur votre ordinateur), ou clonez le dépôt avec Git :
@@ -168,18 +178,34 @@ cd zinc-ion-battery-map
   ```
   L'application s'ouvrira automatiquement dans votre navigateur à l'adresse `http://localhost:8501`.
 
+### Optionnel : Analyse des données de cycleurs en ligne de commande (CLI)
+Vous pouvez également analyser vos fichiers bruts de cycleurs directement depuis le terminal (génération de rapports JSON structurés et de tableaux de bord HTML Plotly autonomes) :
+```bash
+python -m analysis.analyzer_cli --file chemin/vers/fichier_cycleur.mpt --technique auto
+```
+* **Valeurs `--technique` prises en charge :** `auto` (par défaut), `galvanostatic_symmetric`, `galvanostatic_asymmetric`, `galvanostatic_full_cell`, `cv` et `lsv`. *(L'ajustement EIS automatique n'est pas inclus dans la CLI ; les fichiers EIS sont signalés pour un ajustement externe dans ZView/RelaxIS.)*
+* **Options de seuils et de polarité :** `--polarization-cutoff-v` (seuil de passivation symétrique en V, `1.0` par défaut), `--short-circuit-threshold-mv` (seuil de court-circuit franc en mV pour cellules symétriques/asymétriques, `5.0` par défaut) et `--plating-polarity` (`-1` ou `1`).
+
 <a id="gemini-api-key"></a>
 
 ### 🔑 Obtenir une clé API Google Gemini gratuite en moins d'une minute (Fortement recommandé pour l'Étape 1)
 > [!IMPORTANT]
 > **Ce qui fonctionne 100 % hors ligne vs ce qui nécessite une clé API :**  
-> La simulation d'optimisation en boucle fermée de l'Onglet 1 (**🚀 Run Autonomous Optimization Experiment**), les calculs RDKit de solubilité et de similarité moléculaire, la planification DoE, les plans de pipetage Opentrons OT-2 ainsi que toutes les analyses de cycleurs et exports de rapports de l'Étape 3 fonctionnent **100 % hors ligne**, sans aucune clé API.  
+> La simulation d'optimisation en boucle fermée de l'Onglet 1 (**🚀 Lancer l'Expérience Autonome en Boucle Fermée**), les calculs RDKit de solubilité et de similarité moléculaire, la planification DoE, les plans de pipetage Opentrons OT-2 ainsi que toutes les analyses de cycleurs et exports de rapports de l'Étape 3 fonctionnent **100 % hors ligne**, sans aucune clé API.  
 > En revanche, **une clé API Google Gemini gratuite est fortement recommandée pour la recherche bibliographique et l'extraction PDF de l'Étape 1**. Sans clé API, l'Étape 1 bascule sur des heuristiques regex hors ligne basiques, insuffisantes pour extraire de façon fiable les électrolytes de référence, les concentrations optimales ou les mécanismes dans des articles scientifiques variés.
 
 Tout le monde peut obtenir une clé API Gemini gratuite en **moins d'une minute** (aucune carte bancaire requise) :
 1. **Générer une clé gratuite :** Rendez-vous sur **[Google AI Studio (https://aistudio.google.com/app/apikey)](https://aistudio.google.com/app/apikey)**, connectez-vous avec n'importe quel compte Google et cliquez sur **« Create API key »**.
-2. **Ouvrir la fenêtre de configuration à l'Étape 1 :** Dans l'application, ouvrez **Étape 1 : Recherche bibliographique et découverte d'additifs** et cliquez sur le bouton **🔑 Configure Gemini API Key** (**🔑 Gemini API Key**) à côté de la barre de recherche.
-3. **Coller et enregistrer :** Collez votre clé (`AIzaSy...`), conservez le modèle par défaut **gemini-3.5-flash-lite** (ou **gemini-3.1-flash-lite**) sélectionné et cliquez sur **💾 Save Key**. Comme l'application traite **5 articles par requête API**, une seule clé gratuite (500 requêtes/jour) permet d'analyser **jusqu'à 2 500 articles par jour gratuitement** !
+2. **Ouvrir la fenêtre de configuration à l'Étape 1 :** Dans l'application, ouvrez **Étape 1 : Recherche bibliographique et découverte d'additifs** et cliquez sur le bouton **🔑 Clé API Gemini** à côté de la barre de recherche.
+3. **Coller et enregistrer :** Collez votre clé (`AIzaSy...`), choisissez parmi **5 préréglages intégrés + un ID de modèle personnalisé**, puis cliquez sur **Enregistrer la clé** :
+   * **`gemini-3.5-flash-lite`** *(Par défaut — haut débit gratuit & payant pour l'extraction bibliographique)*
+   * **`gemini-3.1-flash-lite`** *(Quota gratuit supplémentaire & secours automatique croisé)*
+   * **`gemini-helium`** *(Modèle polyvalent rapide au quotidien pour une analyse approfondie de la chimie et des mécanismes)*
+   * **`gemini-4-neon`** *(Raisonnement rapide de pointe — clé API Payante / Tier 1+)*
+   * **`gemini-4-carbon`** *(Raisonnement approfondi phare — clé API Payante / Tier 1+)*
+   * **ID de modèle personnalisé** *(ex. `gemini-4-hydrogen`, `gemma-4-31b-it`)*
+
+   Comme l'application traite **5 articles par requête API** (cadencés à ≤ 15 req/min ≈ 75 articles/min), le criblage bibliographique préserve efficacement votre quota ; vérifiez vos limites actives RPM/RPD (Gratuit ou Payant) directement dans Google AI Studio.
 
 *(Optionnel pour les installations locales : vous pouvez également enregistrer votre clé de manière permanente sur votre ordinateur en copiant `.env.example` vers `.env` et en définissant `GEMINI_API_KEY=your_api_key_here`.)*
 
