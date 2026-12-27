@@ -62,7 +62,6 @@ from orchestration.scoring import (
     compute_cell_performance_score,
     compute_observation_score,
     compute_observations_hypervolume,
-    compute_pareto_frontier_cells,
     compute_pareto_indices,
     compute_pareto_observation_ids,
     extract_symmetric_failure_state,
