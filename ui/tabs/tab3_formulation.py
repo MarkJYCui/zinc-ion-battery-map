@@ -29,6 +29,7 @@ from ui.components import (
     _render_candidate_chemical_dossier,
     compute_similarity_ranking,
     get_all_additives,
+    get_similarity_pool_column_labels,
     render_two_tier_card_deck,
 )
 from ui.helpers import (
@@ -99,6 +100,15 @@ _DOE_SAMPLING_KEY_MAP: Dict[str, str] = {
 # -----------------------------------------------------------------------------
 
 
+def _format_rack_format_label(rack_format: str) -> str:
+    """Return localized display label for known OT-2 rack formats."""
+    if rack_format == "24-vial rack":
+        return tr("rack_24")
+    if rack_format == "96-well plate":
+        return tr("rack_96")
+    return rack_format
+
+
 def _render_ot2_dispensing_alerts(
     anchor: ConcentrationAnchor,
     schedule: DispensingSchedule,
@@ -106,22 +116,27 @@ def _render_ot2_dispensing_alerts(
 ) -> None:
     """Render unit conversion, co-solvent/solid dosing, and volumetric infeasibility alerts."""
     if getattr(anchor, "unit_conversion_warning", None):
-        st.warning(f"⚠️ **Concentration Unit Alert:** {anchor.unit_conversion_warning}")
+        st.warning(tr("tab3_unit_alert", warning=anchor.unit_conversion_warning))
 
     if getattr(schedule, "requires_cosolvent_or_solid_dosing", False):
         st.error(
-            f"🧪 **Co-Solvent or Solid Micro-Dosing Required:** Required additive stock "
-            f"({schedule.additive_stock_conc_mM:g} mM) exceeds the aqueous Delaney ESOL saturation "
-            f"limit for {anchor.additive_name}. Prepare a water-miscible co-solvent stock or use direct solid dosing."
+            tr(
+                "tab3_cosolvent_alert",
+                stock_conc=f"{schedule.additive_stock_conc_mM:g}",
+                additive=anchor.additive_name,
+            )
         )
 
     if infeasible_vials:
         bad_ids = ", ".join(f"{v.vial_id} ({v.sample_id or v.vial_id})" for v in infeasible_vials)
         st.error(
-            f"🚫 **Infeasible OT-2 Volumetric Balance ({len(infeasible_vials)} vial(s)):** "
-            f"{bad_ids} require stock volumes exceeding {schedule.total_volume_per_vial_uL:g} µL "
-            f"(dispense volumes zeroed to prevent overflow). Increase stock concentration or enable "
-            f"'Lock Stock Bottles (Volume Balance)' in the sidebar."
+            tr(
+                "tab3_infeasible_balance_alert",
+                count=len(infeasible_vials),
+                bad_ids=bad_ids,
+                total_vol=f"{schedule.total_volume_per_vial_uL:g}",
+                lock_label=tr("bo_enforce_stock_balance"),
+            )
         )
 
 
@@ -134,17 +149,20 @@ def _render_ot2_liquid_handling_metrics(
     render_section_title(tr("sec_liquid_handling"))
     c_rob1, c_rob2, c_rob3, c_rob4 = st.columns(4)
     with c_rob1:
-        st.metric("OT-2 Deck Slot", f"Slot {schedule.ot2_deck_slot}")
+        st.metric(tr("tab3_metric_ot2_deck_slot"), tr("tab3_metric_slot_value", slot=schedule.ot2_deck_slot))
     with c_rob2:
-        st.metric("Aspiration Rate", f"{schedule.default_aspiration_rate_ul_s:.1f} µL/s")
+        st.metric(tr("tab3_metric_aspiration_rate"), f"{schedule.default_aspiration_rate_ul_s:.1f} µL/s")
     with c_rob3:
-        st.metric("Dispense Rate", f"{schedule.default_dispense_rate_ul_s:.1f} µL/s")
+        st.metric(tr("tab3_metric_dispense_rate"), f"{schedule.default_dispense_rate_ul_s:.1f} µL/s")
     is_visc = (
         schedule.default_aspiration_rate_ul_s < 40.0
         or selected_target_salt in ("ZnCl2", "Zn(TFSI)2")
     )
     with c_rob4:
-        st.metric("Viscosity Throttle", "50% Slow Rate (25 µL/s)" if is_visc else "Standard (50 µL/s)")
+        st.metric(
+            tr("tab3_metric_viscosity_throttle"),
+            tr("tab3_viscosity_slow") if is_visc else tr("tab3_viscosity_standard"),
+        )
 
     if is_visc:
         st.info(tr("viscosity_throttle_info"))
@@ -184,18 +202,15 @@ def _render_tab3_ot2_dispensing_section(
         hide_index=True,
         width="stretch",
         height=sched_h,
-        alt=(
-            f"Opentrons OT-2 robotic dispensing schedule for {anchor.additive_name} in "
-            f"{selected_target_salt} showing sample-to-vial coordinates, stock volumes, and feasibility status"
+        alt=tr(
+            "alt_ot2_schedule_table",
+            additive=anchor.additive_name,
+            salt=selected_target_salt,
         ),
     )
 
     render_section_title(tr("sec_deck_layout"))
-    rack_disp = (
-        tr("rack_24")
-        if schedule.rack_format == "24-vial rack"
-        else (tr("rack_96") if schedule.rack_format == "96-well plate" else schedule.rack_format)
-    )
+    rack_disp = _format_rack_format_label(schedule.rack_format)
     fig_heatmap = create_ot2_heatmap_figure(schedule, vial_meta=vial_meta, lang=cur_lang)
     st.plotly_chart(
         fig_heatmap,
@@ -231,7 +246,7 @@ def _render_tab3_ledger_io_controls(
             help=tr("tab3_import_results_help"),
         )
         if up_results is not None and st.button(
-            "📥 Import Lab Results into Ledger",
+            tr("tab3_btn_import_results"),
             key=f"btn_tab3_import_results_{res_ver}",
             width="stretch",
         ):
@@ -246,13 +261,13 @@ def _render_tab3_ledger_io_controls(
                 ss["bo_campaign_ledger"] = updated_obs
                 ss["_bo_ledger_last_synced_digest"] = None
                 ss["_bo_results_upload_ver"] = res_ver + 1
-                msg = f"Imported {imp_n} lab result row(s) from {up_results.name}."
+                msg = tr("tab3_import_results_toast", count=imp_n, filename=up_results.name)
                 if imp_masked > 0:
-                    msg += f" ({imp_masked} Cycle-1 short overpotential masked)"
+                    msg += " " + tr("tab3_import_results_masked_suffix", masked=imp_masked)
                 st.toast(msg, icon="📊")
                 st.rerun()
             except Exception as imp_exc:
-                st.error(f"Failed to import lab results: {imp_exc}")
+                st.error(tr("tab3_import_results_error", error=imp_exc))
 
     with col_snap:
         snap_ver = int(ss.get("_bo_snapshot_upload_ver", 0))
@@ -263,7 +278,7 @@ def _render_tab3_ledger_io_controls(
             help=tr("tab3_load_snapshot_help"),
         )
         if up_snap is not None and st.button(
-            "📂 Restore Campaign Snapshot",
+            tr("tab3_btn_restore_snapshot"),
             key=f"btn_tab3_restore_snapshot_{snap_ver}",
             width="stretch",
         ):
@@ -277,7 +292,7 @@ def _render_tab3_ledger_io_controls(
                 )
                 st.rerun(scope="app")
             except Exception as snap_exc:
-                st.error(f"Invalid Campaign Snapshot JSON: {snap_exc}")
+                st.error(tr("tab3_invalid_snapshot_error", error=snap_exc))
 
 
 def _render_tab3_bo_suggestions_panel(
@@ -300,7 +315,10 @@ def _render_tab3_bo_suggestions_panel(
     col2_disp = get_bo_profile_column_label(col2_key, lang=cur_lang, default_label=col2_lbl)
 
     st.markdown("---")
-    st.markdown(f"**{escape_html(tr('tab3_bo_suggestions_title'))}** (Round {last_diag.iteration_round})")
+    st.markdown(
+        f"**{escape_html(tr('tab3_bo_suggestions_title'))}** "
+        f"{escape_html(tr('tab3_round_badge', round_num=last_diag.iteration_round))}"
+    )
 
     if last_diag.is_cold_start:
         st.info(tr("tab3_cold_start_notice", viable=last_diag.n_observations_viable, needed=3))
@@ -311,10 +329,7 @@ def _render_tab3_bo_suggestions_panel(
             pd.DataFrame(cand_rows),
             hide_index=True,
             width="stretch",
-            alt=(
-                f"Proposed Round {last_diag.iteration_round} Bayesian Optimization candidates "
-                f"with predicted posterior mean, uncertainty, viability probability, and rationale"
-            ),
+            alt=tr("alt_bo_candidates_table", round_num=last_diag.iteration_round),
         )
 
     if bo_objective_profile == "Zn||Zn":
@@ -330,9 +345,9 @@ def _render_tab3_bo_suggestions_panel(
         layer_opts = ["acquisition", f"mu:{col1_key}", f"sigma:{col1_key}", f"mu:{col2_key}", "p_viable"]
         layer_lbls = {
             "acquisition": tr("bo_layer_acquisition"),
-            f"mu:{col1_key}": f"μ({col1_disp})",
-            f"sigma:{col1_key}": f"σ({col1_disp})",
-            f"mu:{col2_key}": f"μ({col2_disp})",
+            f"mu:{col1_key}": tr("tab3_bo_layer_mu", metric=col1_disp),
+            f"sigma:{col1_key}": tr("tab3_bo_layer_sigma", metric=col1_disp),
+            f"mu:{col2_key}": tr("tab3_bo_layer_mu", metric=col2_disp),
             "p_viable": tr("bo_layer_p_viable"),
         }
 
@@ -392,8 +407,13 @@ def _execute_wetlab_bo_suggest_next_batch(
     """Invoke `MAPOrchestrator.suggest_next_batch` and persist new Round k plan, schedule & surface."""
     if free_wells <= 0:
         st.error(
-            f"OT-2 deck capacity reached ({len(schedule.vials)}/{max_wells} wells used in "
-            f"{schedule.rack_format}). Switch to '96-well plate' or start a new formulation round."
+            tr(
+                "tab3_ot2_capacity_reached_error",
+                used=len(schedule.vials),
+                max_wells=max_wells,
+                rack=_format_rack_format_label(schedule.rack_format),
+                rack_96=tr("rack_96"),
+            )
         )
         return
 
@@ -460,14 +480,18 @@ def _execute_wetlab_bo_suggest_next_batch(
             "profile": bo_objective_profile,
         }
         st.toast(
-            f"Round {next_round}: proposed {len(next_sched.vials)} feasible formulation(s) "
-            f"on OT-2 vials {', '.join(v.vial_id for v in next_sched.vials)}.",
+            tr(
+                "tab3_bo_proposed_toast",
+                round_num=next_round,
+                count=len(next_sched.vials),
+                vials=", ".join(v.vial_id for v in next_sched.vials),
+            ),
             icon="🧠",
         )
         st.rerun(scope="app")
     except Exception as bo_exc:
         logger.exception("Wet-lab suggest_next_batch failed")
-        st.error(f"Bayesian Optimization proposal failed: {bo_exc}")
+        st.error(tr("tab3_bo_proposal_failed_error", error=bo_exc))
 
 
 def _render_tab3_ledger_editor(
@@ -530,9 +554,11 @@ def _render_tab3_ledger_editor(
         column_config=editor_col_config,
         hide_index=True,
         width="stretch",
-        alt=(
-            f"Editable wet-lab Bayesian Optimization campaign ledger for {anchor.additive_name} "
-            f"in {selected_target_salt} using the {bo_objective_profile} objective profile"
+        alt=tr(
+            "alt_bo_ledger_editor",
+            additive=anchor.additive_name,
+            salt=selected_target_salt,
+            profile=bo_objective_profile,
         ),
     )
 
@@ -557,17 +583,22 @@ def _render_tab3_ledger_kpis(
 
     c_k1, c_k2, c_k3, c_k4 = st.columns(4)
     with c_k1:
-        st.metric("Observed / Total", f"{len(evaluated_obs)} / {len(synced_obs)}")
+        st.metric(tr("tab3_kpi_observed_total"), f"{len(evaluated_obs)} / {len(synced_obs)}")
     with c_k2:
         st.metric(
-            "Viable Cells",
+            tr("tab3_kpi_viable_cells"),
             str(len(viable_obs)),
-            delta=f"{len(censored_obs)} right-censored" if censored_obs else None,
+            delta=tr("bo_right_censored_delta", count=len(censored_obs)) if censored_obs else None,
         )
     with c_k3:
-        st.metric("Shorted / Failed", str(len(failed_obs)))
+        st.metric(tr("tab3_kpi_shorted_failed"), str(len(failed_obs)))
     with c_k4:
-        st.metric("Free OT-2 Wells", f"{free_wells} / {max_wells}", delta=schedule.rack_format, delta_color="off")
+        st.metric(
+            tr("tab3_kpi_free_ot2_wells"),
+            f"{free_wells} / {max_wells}",
+            delta=_format_rack_format_label(schedule.rack_format),
+            delta_color="off",
+        )
 
     has_masked_cycle1 = masked_count > 0 or any(
         (not o.is_viable) and o.status in ("shorted", "passivated") and o.objectives.get("mean_overpotential_mv") is None
@@ -932,34 +963,49 @@ def _render_tab3_dossier_and_similarity(
 
     if ctx.is_demo and target_smiles:
         render_section_title(tr("sec_additive_pool"))
-        df_sim = compute_similarity_ranking(target_smiles)
+        df_sim = compute_similarity_ranking(target_smiles, lang=ctx.cur_lang)
+        sim_labels = get_similarity_pool_column_labels(ctx.cur_lang)
         st.dataframe(
             df_sim,
             column_config={
-                "Candidate Molecule": st.column_config.TextColumn("Candidate Molecule", width="medium"),
-                "Chemical Formula": st.column_config.TextColumn("Chemical Formula", width="medium"),
+                "Candidate Molecule": st.column_config.TextColumn(
+                    sim_labels["Candidate Molecule"], width="medium"
+                ),
                 "Tanimoto Similarity": st.column_config.ProgressColumn(
-                    "Tanimoto Similarity",
+                    sim_labels["Tanimoto Similarity"],
                     format="%.3f",
                     min_value=0.0,
                     max_value=1.0,
                 ),
+                "Chemical Formula": st.column_config.TextColumn(
+                    sim_labels["Chemical Formula"], width="medium"
+                ),
+                "Delaney ESOL (LogS)": st.column_config.NumberColumn(
+                    sim_labels["Delaney ESOL (LogS)"],
+                    format="%.2f",
+                ),
                 "Aqueous Saturation (mM)": st.column_config.NumberColumn(
-                    "Aqueous Saturation (mM)",
+                    sim_labels["Aqueous Saturation (mM)"],
                     format="%.1f mM",
                 ),
                 "80% Ceiling (mM)": st.column_config.NumberColumn(
-                    "80% Ceiling (mM)",
+                    sim_labels["80% Ceiling (mM)"],
                     format="%.1f mM",
                 ),
-                "MW (g/mol)": st.column_config.NumberColumn("MW (g/mol)", format="%.2f"),
-                "cLogP": st.column_config.NumberColumn("cLogP", format="%.2f"),
-                "Primary Functional Group": st.column_config.TextColumn("Primary Functional Group", width="medium"),
+                "MW (g/mol)": st.column_config.NumberColumn(
+                    sim_labels["MW (g/mol)"], format="%.2f"
+                ),
+                "cLogP": st.column_config.NumberColumn(
+                    sim_labels["cLogP"], format="%.2f"
+                ),
+                "Primary Functional Group": st.column_config.TextColumn(
+                    sim_labels["Primary Functional Group"], width="medium"
+                ),
             },
             hide_index=True,
             width="stretch",
             height=280,
-            alt=f"Structural Tanimoto similarity and aqueous Delaney ESOL solubility ranking relative to {target_name}",
+            alt=tr("alt_similarity_pool_table", additive=target_name),
         )
 
 
@@ -1212,7 +1258,7 @@ def _sync_tab3_formulation_plan(
         st.session_state[lang_sig_key] = ctx.cur_lang
     except Exception as sync_exc:
         logger.exception("Tab 3 formulation sync failed")
-        st.error(f"Unable to synchronize formulation plan & OT-2 schedule: {sync_exc}")
+        st.error(tr("tab3_sync_plan_error", error=sync_exc))
 
     return plan, schedule, anchor
 
@@ -1234,7 +1280,7 @@ def _render_tab3_empty_snapshot_restore(is_demo: bool) -> None:
             label_visibility="collapsed",
         )
         if up_empty_snap is not None and st.button(
-            "📂 Restore Campaign Snapshot",
+            tr("tab3_btn_restore_snapshot"),
             key=f"btn_tab3_empty_restore_snapshot_{empty_snap_ver}",
             type="primary",
             width="content",
@@ -1251,7 +1297,7 @@ def _render_tab3_empty_snapshot_restore(is_demo: bool) -> None:
                 )
                 st.rerun()
             except Exception as snap_exc:
-                st.error(f"Invalid Campaign Snapshot JSON: {snap_exc}")
+                st.error(tr("tab3_invalid_snapshot_error", error=snap_exc))
 
 
 # -----------------------------------------------------------------------------
@@ -1308,7 +1354,7 @@ def _render_tab3_active_context_banner(
         anchor.target_electrolyte or f"{anchor.target_salt_molarity:.1f} M {anchor.target_electrolyte_salt}"
     )
     parent_conc_lbl = (
-        f"Assumed {anchor.published_concentration:.1f} mM"
+        tr("tab3_assumed_conc_label", conc=f"{anchor.published_concentration:.1f}")
         if is_baseline_unspecified
         else f"{anchor.published_concentration:.1f} mM"
     )
@@ -1378,14 +1424,15 @@ def _render_tab3_anchor_metrics(anchor: ConcentrationAnchor, is_baseline_unspeci
     col_anc1, col_anc2, col_anc3, col_anc4 = st.columns(4)
     with col_anc1:
         if is_baseline_unspecified:
+            std_ref_lbl = f"({tr('standard_ref_label', salt=parent_elyte_clean)})"
             card_label = (
                 f"{tr('metric_assumed_baseline')}: {anchor.published_concentration:.1f} mM "
-                f"({tr('standard_ref_label', salt=parent_elyte_clean)})"
+                f"{std_ref_lbl}"
             )
             st.metric(
                 card_label,
                 f"{anchor.published_concentration:.1f} mM",
-                f"(Standard {parent_elyte_clean} Reference)",
+                std_ref_lbl,
                 help=card_label,
             )
             badge = render_badge_html(
@@ -1395,31 +1442,43 @@ def _render_tab3_anchor_metrics(anchor: ConcentrationAnchor, is_baseline_unspeci
             )
             st.markdown(f'<div style="margin-top: 4px;">{badge}</div>', unsafe_allow_html=True)
         else:
+            in_salt_lbl = tr("in_salt_label", salt=parent_elyte_clean)
             card_label = (
                 f"{tr('metric_lit_baseline')}: {anchor.published_concentration:.1f} mM "
-                f"{tr('in_salt_label', salt=parent_elyte_clean)}"
+                f"{in_salt_lbl}"
             )
             st.metric(
                 card_label,
                 f"{anchor.published_concentration:.1f} mM",
-                f"in {parent_elyte_clean}",
-                help=f"{tr('metric_lit_baseline')}: {anchor.published_concentration:.1f} mM in {parent_elyte_clean}",
+                in_salt_lbl,
+                help=card_label,
             )
     with col_anc2:
-        st.metric(tr("metric_scaling_factor"), f"{anchor.scaling_factor:.2f}x", f"Shift to {target_elyte_clean}")
+        st.metric(
+            tr("metric_scaling_factor"),
+            f"{anchor.scaling_factor:.2f}x",
+            tr("tab3_shift_to_salt", salt=target_elyte_clean),
+        )
     with col_anc3:
         st.metric(
             tr("metric_target_ref_conc"),
             f"{anchor.shifted_anchor_conc:.2f} mM",
-            f"Range: [{anchor.min_conc:.1f}, {anchor.max_conc:.1f}] mM",
+            tr(
+                "tab3_conc_range_delta",
+                min_conc=f"{anchor.min_conc:.1f}",
+                max_conc=f"{anchor.max_conc:.1f}",
+            ),
         )
     with col_anc4:
+        esol_cap_delta = (
+            (tr("tab3_esol_capped_yes") if anchor.is_capped_by_solubility else tr("tab3_esol_capped_no"))
+            if anchor.solubility_ceiling_mM is not None
+            else tr("esol_reason_outside_domain")
+        )
         st.metric(
             tr("metric_safety_cap"),
             format_solubility_conc(anchor.solubility_ceiling_mM) if anchor.solubility_ceiling_mM is not None else "N/A",
-            "Capped: " + str(anchor.is_capped_by_solubility)
-            if anchor.solubility_ceiling_mM is not None
-            else "Outside ESOL domain",
+            esol_cap_delta,
         )
 
     render_callout_box(
@@ -1584,7 +1643,7 @@ def _render_tab3_doe_space_and_table(
             fallback_vial = schedule.vials[idx_f].vial_id if idx_f < len(schedule.vials) else "—"
             rec: Dict[str, Any] = {
                 tr("col_sample_id"): form_pt.sample_id,
-                "Vial": vial_by_sample.get(form_pt.sample_id, fallback_vial),
+                tr("bo_col_vial"): vial_by_sample.get(form_pt.sample_id, fallback_vial),
                 f"{anchor.additive_name} (mM)": round(float(form_pt.additive_conc_mM), 3),
                 f"{format_chem_formula(anchor.target_electrolyte_salt)} (M)": round(float(form_pt.salt_conc_M), 3),
                 tr("col_point_type"): form_pt.point_type.upper(),
@@ -1599,9 +1658,10 @@ def _render_tab3_doe_space_and_table(
             hide_index=True,
             width="stretch",
             height=calc_table_height,
-            alt=(
-                f"Planned electrolyte formulation matrix for {anchor.additive_name} in "
-                f"{target_elyte_clean} with sample IDs, OT-2 vials, concentrations, and design point types"
+            alt=tr(
+                "alt_doe_formulation_table",
+                additive=anchor.additive_name,
+                electrolyte=target_elyte_clean,
             ),
         )
         _render_tab3_doe_rationale(plan, anchor, is_baseline_unspecified)

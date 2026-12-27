@@ -20,6 +20,7 @@ Draw: Any = _RDKitDraw
 from discovery.additive_importer import generate_template_csv, generate_template_xlsx
 from discovery.formula_utils import get_chemical_formula
 from discovery.similarity import RDKitSimilarityEngine, get_morgan_fingerprint, is_esol_applicable
+from localization import get_text
 from ui.deck.candidate_state import (
     PAGE_SIZE,
     _EDIT_UNIT_OPTIONS,
@@ -44,8 +45,26 @@ from ui.deck.dialogs import (
 )
 from ui.deck.dossier import _render_candidate_chemical_dossier
 from ui.helpers import compute_esol_saturation_bounds, escape_with_safe_bold as _escape_with_safe_bold
+from ui.i18n import format_fg_label
 
 logger = logging.getLogger(__name__)
+
+SIMILARITY_POOL_COLUMN_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("Candidate Molecule", "sim_col_candidate_molecule"),
+    ("Tanimoto Similarity", "sim_col_tanimoto_similarity"),
+    ("Chemical Formula", "sim_col_chemical_formula"),
+    ("Delaney ESOL (LogS)", "sim_col_delaney_esol"),
+    ("Aqueous Saturation (mM)", "sim_col_aqueous_saturation"),
+    ("80% Ceiling (mM)", "sim_col_esol_ceiling_80"),
+    ("MW (g/mol)", "sim_col_mw"),
+    ("cLogP", "sim_col_clogp"),
+    ("Primary Functional Group", "sim_col_primary_fg"),
+)
+
+
+def get_similarity_pool_column_labels(lang: str = "en") -> Dict[str, str]:
+    """Return localized display labels for all 9 Curated Similarity Pool columns."""
+    return {col_key: get_text(loc_key, lang=lang) for col_key, loc_key in SIMILARITY_POOL_COLUMN_SPECS}
 
 
 def _pool_item_esol(item: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -74,12 +93,15 @@ def cached_generate_template_xlsx() -> bytes:
     return generate_template_xlsx()
 
 
-@st.cache_data(max_entries=4, ttl=3600)
-def get_curated_molecules_df() -> pd.DataFrame:
+@st.cache_data(max_entries=12, ttl=3600)
+def get_curated_molecules_df(lang: str = "en") -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
     for item in get_similarity_engine().pool_mols:
         desc, fg = item["descriptors"], item["functional_groups"]
         esol, sat_mm, ceiling_mm = _pool_item_esol(item)
+        fg_labels = (
+            [format_fg_label(g, lang=lang) for g in fg] if fg else [format_fg_label("general", lang=lang)]
+        )
         rows.append({
             "Name": item["name"],
             "Chemical Formula": get_chemical_formula(item["smiles"], item["name"]),
@@ -92,7 +114,7 @@ def get_curated_molecules_df() -> pd.DataFrame:
             "HBD": desc["hbd"] if desc else 0,
             "HBA": desc["hba"] if desc else 0,
             "Rotatable Bonds": desc["rotatable_bonds"] if desc else 0,
-            "Functional Groups": ", ".join(fg) if fg else "general",
+            "Functional Groups": ", ".join(fg_labels),
         })
     return pd.DataFrame(rows)
 
@@ -110,7 +132,7 @@ def render_rdkit_mol_image(smiles: str, width: int = 420, height: int = 240) -> 
 
 
 @st.cache_data(max_entries=128, ttl=3600)
-def compute_similarity_ranking(target_smiles: str) -> pd.DataFrame:
+def compute_similarity_ranking(target_smiles: str, lang: str = "en") -> pd.DataFrame:
     target_mol = Chem.MolFromSmiles(target_smiles)
     if target_mol is None:
         return pd.DataFrame()
@@ -119,6 +141,7 @@ def compute_similarity_ranking(target_smiles: str) -> pd.DataFrame:
     for item in get_similarity_engine().pool_mols:
         desc, fg = item["descriptors"], item["functional_groups"]
         esol, sat_mm, ceiling_mm = _pool_item_esol(item)
+        primary_fg_key = fg[0] if fg else "general"
         records.append({
             "Candidate Molecule": item["name"],
             "Tanimoto Similarity": round(float(TanimotoSimilarity(target_fp, item["fp"])), 4),
@@ -128,13 +151,14 @@ def compute_similarity_ranking(target_smiles: str) -> pd.DataFrame:
             "80% Ceiling (mM)": ceiling_mm,
             "MW (g/mol)": desc["molecular_weight"] if desc else 0.0,
             "cLogP": desc["logp"] if desc else 0.0,
-            "Primary Functional Group": fg[0] if fg else "general",
+            "Primary Functional Group": format_fg_label(primary_fg_key, lang=lang),
         })
     return pd.DataFrame(records).sort_values(by="Tanimoto Similarity", ascending=False).reset_index(drop=True)
 
 
 __all__ = [
     "PAGE_SIZE", "_EDIT_UNIT_OPTIONS", "_VALID_PROVENANCES", "_VERIFIED_SAMPLE_EXTRACTION_PATH",
+    "SIMILARITY_POOL_COLUMN_SPECS", "get_similarity_pool_column_labels",
     "_escape_with_safe_bold", "_ensure_candidate_provenance", "_resolve_candidate_concentration_mM",
     "_load_verified_demo_candidates", "get_all_additives", "get_similarity_engine",
     "cached_generate_template_csv", "cached_generate_template_xlsx", "get_curated_molecules_df",
