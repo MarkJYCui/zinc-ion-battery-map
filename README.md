@@ -30,16 +30,17 @@ You do not need any programming experience to use this platform. Everything runs
 * **Tab 3 — Electrolyte Formulation & Pipetting Plan (Step 2):**  
   Choose your target zinc salt (such as **ZnSO₄**, **Zn(OTf)₂**, or **ZnCl₂**) and generate a balanced experimental grid (Design of Experiments) comparing additive concentration against salt molarity. The app automatically calculates exact stock-solution and water pipetting volumes (**µL**) for each vial, exports a ready-to-run schedule for an **Opentrons OT-2** liquid-handling robot, and provides an interactive **Wet-Lab Bayesian Optimization (BO) Studio** (including direct entry/import of externally ZView/RelaxIS-fitted **EIS** R<sub>ct</sub>/R<sub>s</sub> parameters when using the **EIS Pre-Screening** objective profile).
 * **Tab 4 — Battery Cycler Data Analysis (Step 3):**  
-  Upload raw data files directly from **BioLogic** (`.mpr`, `.mpt`), **Neware**, **Landt**, **Arbin**, or **Excel/CSV** across **five supported electrochemical testing techniques** (plus **`Auto-Detect`** with a built-in EIS guard):
-  * Galvanostatic **Zn||Zn** symmetric cells (plating/stripping, hard/soft/partial short-circuit & passivation diagnosis)
+  Upload single or batch raw data files directly from **BioLogic** (`.mpr`, `.mpt`), **Neware**, **Landt**, **Arbin**, or **Excel/CSV** across **five supported electrochemical testing techniques** (plus **`Auto-Detect`** with a built-in EIS guard):
+  * Galvanostatic **Zn||Zn** symmetric cells (plating/stripping, hard/soft/resistive short-circuit & passivation diagnosis)
   * Galvanostatic **Zn||Cu** or **Zn||Ti** asymmetric half-cells (Coulombic efficiency & nucleation overpotential)
   * Galvanostatic **Zn||Cathode** full cells (capacity retention, energy efficiency & end-of-life/anomaly checks)
   * **Cyclic Voltammetry (CV)**
   * **Linear Sweep Voltammetry (LSV)** (electrochemical stability window & corrosion current)
+  * **Multi-File Batch Workflow:** When analyzing multiple files together, Tab 4 displays a top **Batch QA Summary** card with **1-click multi-sheet Excel (`.xlsx`)** and **`.zip`** batch exports, a **Compare All Files** interactive Plotly overlay panel across shared techniques (with technique switcher for mixed batches, file multiselect, and view-mode toggles such as overpotential vs. voltage envelope for symmetric cells or capacity/retention views for full cells), and **1-click per-file inspection pills** to inspect any individual cell and send results to Bayesian Optimization.
 * **Tab 5 — Summary Report & Export (Step 4):**  
   Review the complete experimental audit trail, compare tested formulations side by side, and download structured summary reports in **Word (`.docx`)**, **Excel (`.xlsx`)**, **Plain Text (`.txt`)**, or **Interactive HTML** formats for group meetings and manuscript preparation.
 
-*(Note: The entire platform features **full trilingual localization** in **English**, **French (Français)**, and **Simplified Chinese (简体中文)**—backed by **1,263 parity-verified translation keys** spanning all UI tabs, interactive Plotly charts, BO experiment tables, multi-electrolyte compatibility and Delaney ESOL cards, tooltips, `alt` accessibility labels, and backend explanations.)*
+*(Note: The entire platform features **full trilingual localization** in **English**, **French (Français)**, and **Simplified Chinese (简体中文)**—backed by **1,306 parity-verified translation keys** spanning all UI tabs, interactive Plotly charts, BO experiment tables, multi-electrolyte compatibility and Delaney ESOL cards, tooltips, `alt` accessibility labels, and backend explanations.)*
 
 ---
 
@@ -69,7 +70,7 @@ While **Demo Mode (Tab 1)** illustrates how this complete closed-loop workflow o
 ### How It Saves You Time in the Lab
 * **Less Time Hunting Through Papers:** Quickly pull out exact additive concentrations, base electrolytes, current densities, and lifespans from literature PDFs without manually copying tables into spreadsheets.
 * **No More Manual Dilution Math:** Automatically converts target molarities (**M** and **mM**) into exact microliter (**µL**) pipetting tables for 24-vial racks or 96-well plates, flagging any volumes below **5 µL** where pipetting accuracy drops.
-* **Instant Cycler Data Processing:** Eliminates hours of repetitive spreadsheet work by reading native cycler files directly, normalizing current and capacity by electrode area, and generating publication-ready interactive plots in seconds.
+* **Instant Single- & Multi-File Cycler Processing:** Eliminates hours of repetitive spreadsheet work by reading native cycler files directly, normalizing current and capacity by electrode area, overlaying multi-cell comparison charts, and exporting publication-ready plots and multi-sheet batch summaries in seconds.
 
 ### Why You Can Trust the Results (Scientific Reliability)
 Wet-lab researchers rightly want to know that a software tool is grounded in real chemistry and electrochemistry rather than guesswork:
@@ -82,11 +83,11 @@ Wet-lab researchers rightly want to know that a software tool is grounded in rea
    The experimental planner adjusts additive exploration windows based on the specific zinc salt you select (**ZnSO₄**, **Zn(OTf)₂**, **Zn(ClO₄)₂**, **Zn(TFSI)₂**, **ZnCl₂**, or **Zn(CH₃COO)₂**), caps concentrations at **80%** of the aqueous solubility ceiling, and automatically reduces Opentrons OT-2 pipetting speeds by **50%** when dispensing high-viscosity electrolytes like **ZnCl₂** or **Zn(TFSI)₂**.
 4. **Validated Battery Math & Hardened Failure Diagnosis (Built on cellpy & NREL's ampworks):**  
    Cycler file decoding and differential capacity analysis (**dQ/dV** and **dV/dQ**) build upon established open-source battery libraries (**cellpy** and NREL's **ampworks**). Across all galvanostatic cell types, the analyzer guards against misleading cycler artifacts that would otherwise distort Bayesian Optimization:
-   * **Symmetric (`Zn||Zn`) & Adaptive Rest Trimming:** Automatically detects hard dendrite short-circuits (**< 5 mV**), **soft-short / voltage-collapse** anomalies, **resistive partial shorts**, and **byproduct passivation spikes** (**≥ 1.0 V**, robust against single-sample switching spikes, DC-offset drift, and low-rate false triggers). Adaptive open-circuit rest detection excludes leading/trailing rest from **healthy active lifespan** so **t = 0** starts when sustained current flows.
+   * **Symmetric (`Zn||Zn`) & Adaptive Rest Trimming:** Automatically detects hard dendrite short-circuits (**< 5 mV**), **soft-short / voltage-collapse** anomalies, **flat-curve resistive short-circuits** (combining dual baselines—local and frozen post-conditioning—with a self-normalized waveform-flatness score, while retaining standalone **≥ 60%** voltage-drop detection and avoiding false positives during benign SEI conditioning), and **byproduct passivation spikes** (**≥ 1.0 V**, robust against single-sample switching spikes, DC-offset drift, and low-rate false triggers). Adaptive open-circuit rest detection excludes leading/trailing rest from **healthy active lifespan** so **t = 0** starts when sustained current flows.
    * **Asymmetric (`Zn||Cu` / `Zn||Ti`) & Full-Cell (`Zn||Cathode`) Hardening:** Guards against dead-short false positives, incomplete trailing half-cycles, CE/unit anomalies (**CE < 50%** or **> 105%**), sudden-death failures, capacity fade below 80% retention (end of life), and unviable runs so failed cells never inflate optimization scores.
    * **Unfailed-Cell Handling (`≥ 24 h` Minimum Active Cycling):** Healthy symmetric cells stopped before failure are treated by the optimizer as surviving *at least* that tested duration rather than failing at stop time. This is enabled automatically once active cycling reaches **`≥ 24 h`** so brief preliminary runs are not over-credited.
-5. **Verified by 597 Automated Quality Checks:**  
-   Every core calculation and UI workflow in the platform—from RDKit/ESOL descriptors, 1,263-key EN/FR/ZH i18n parity, and pipetting dilutions to cycling failure diagnosis, Coulombic/energy efficiency integration, and BO scoring/unfailed-cell handling—is verified by **597 passing `pytest` tests** (`tests/`), validated on **Python 3.12**, **Streamlit 1.68**, and **`google-genai` 3.12**.
+5. **Verified by 642 Automated Quality Checks:**  
+   Every core calculation and UI workflow in the platform—from RDKit/ESOL descriptors, 1,306-key EN/FR/ZH i18n parity, and pipetting dilutions to multi-file comparison overlays, batch exports, dual-baseline resistive short diagnosis, Coulombic/energy efficiency integration, and BO scoring/unfailed-cell handling—is verified by **642 passing `pytest` tests** (`tests/`), validated on **Python 3.12**, **Streamlit 1.68**, and **`google-genai` 3.12**.
 
 ---
 
