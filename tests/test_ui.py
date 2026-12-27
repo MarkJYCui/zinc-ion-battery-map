@@ -596,6 +596,8 @@ def test_ui_tab2_online_search_form_pagination_append_rsc_and_merge():
     rsc_badge = get_text("badge_rsc_partial_abstract", lang="en")
     assert rsc_badge not in full_card
     assert rsc_badge in short_card
+    assert "⚠️ ⚠️" not in short_card
+    assert "**Royal Society of Chemistry" not in short_card
     assert "No liquid additive tested" in full_card or "Unspecified in Abstract" in full_card
     assert "Unspecified in Abstract" in _all_md(at)
 

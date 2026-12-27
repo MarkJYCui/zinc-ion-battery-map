@@ -1199,7 +1199,7 @@ def _render_online_search_page_cards(
             with exp_abs:
                 if card_view.is_rsc_short:
                     render_inline_notice_banner(
-                        f'⚠️ <strong>{escape_html(tr("badge_rsc_partial_abstract"))}:</strong> '
+                        f'<strong>{escape_html(tr("badge_rsc_partial_abstract"))}</strong> — '
                         f'{escape_html(tr("rsc_abstract_notice"))}',
                         variant="amber",
                         font_size="0.86rem",

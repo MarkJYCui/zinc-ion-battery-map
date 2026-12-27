@@ -707,3 +707,36 @@ def test_conftest_run_analysis_positional_isolation_preserves_active_mass_mg(tmp
     assert html_pos_out.exists()
     assert (tmp_path / "isolated_reports" / "nested_guard_ref01").resolve() in html_pos_out.parents
     assert not nested_workspace.exists()
+
+
+def test_render_stage_metric_card_renders_inline_code_and_escapes_html(monkeypatch):
+    """Stage 1/2 cards must render backtick formulas as <code> while escaping raw HTML."""
+    import streamlit as st
+    from localization import get_text
+    from ui.tabs.shared import render_stage_metric_card
+
+    captured: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        st,
+        "markdown",
+        lambda body, unsafe_allow_html=False, **_kwargs: captured.append((str(body), bool(unsafe_allow_html))),
+    )
+
+    for lang in ("en", "fr", "zh"):
+        captured.clear()
+        desc = get_text("stage1_desc", lang=lang)
+        assert "<code>" not in desc and "`" in desc
+        render_stage_metric_card(1, get_text("stage1_header", lang=lang), desc)
+        assert len(captured) == 1
+        html_out, is_html = captured[0]
+        assert is_html is True
+        assert "<code>" in html_out and "</code>" in html_out
+        assert "&lt;code&gt;" not in html_out
+
+    captured.clear()
+    render_stage_metric_card(1, "<img src=x>", "Formula `a < b` & <script>alert(1)</script>")
+    html_xss = captured[0][0]
+    assert "&lt;img src=x&gt;" in html_xss
+    assert "<code>a &lt; b</code>" in html_xss
+    assert "<script>" not in html_xss
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_xss

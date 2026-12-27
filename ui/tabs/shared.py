@@ -459,7 +459,7 @@ def _build_paper_badges_html(
     )
     rsc_badge = (
         render_badge_html(
-            f"⚠️ {tr('badge_rsc_partial_abstract')}",
+            tr("badge_rsc_partial_abstract"),
             "amber",
             title=tr("rsc_abstract_notice"),
         )
@@ -877,12 +877,16 @@ def render_tech_file_banner(
     )
 
 
+_INLINE_BACKTICK_CODE_RE = re.compile(r"`([^`]+)`")
+
+
 def render_stage_metric_card(stage: Literal[1, 2], title: str, desc: str) -> None:
     """Render a Tab 4 symmetric-cell Stage 1 or Stage 2 metric card header."""
+    desc_html = _INLINE_BACKTICK_CODE_RE.sub(r"<code>\1</code>", escape_html(desc))
     st.markdown(
         f'<div class="metric-card stage{stage}-card" style="margin-bottom: 12px;">'
         f'<h4 class="stage{stage}-title">{escape_html(title)}</h4>'
-        f'<p class="stage-desc">{escape_html(desc)}</p>'
+        f'<p class="stage-desc">{desc_html}</p>'
         "</div>",
         unsafe_allow_html=True,
     )

@@ -1443,6 +1443,7 @@ def test_rsc_paper_detection_and_localization():
 
         assert badge and not badge.startswith("[")
         assert notice and not notice.startswith("[")
+        assert "**" not in notice and "<code>" not in notice and not notice.startswith("⚠️")
         assert unspec_conc and not unspec_conc.startswith("[")
         assert err_msg and not err_msg.startswith("[")
 
