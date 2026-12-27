@@ -9,8 +9,13 @@ from exports.campaign import (
     has_bo_trace,
 )
 from exports.electrochemistry import (
+    BATCH_SUMMARY_HEADERS,
+    BatchExportItem,
+    build_batch_summary_rows,
     build_cycle_summary_rows,
     build_timeseries_rows,
+    export_batch_electrochemistry_xlsx,
+    export_batch_electrochemistry_zip,
     extract_technique_diagnostic_rows,
     generate_electrochemical_dataset_csv,
     generate_electrochemical_dataset_xlsx,
@@ -48,9 +53,14 @@ from exports.openxml import (
 )
 
 __all__ = [
+    "BATCH_SUMMARY_HEADERS",
+    "BatchExportItem",
     "analyze_schedule_safety",
+    "build_batch_summary_rows",
     "build_cycle_summary_rows",
     "build_timeseries_rows",
+    "export_batch_electrochemistry_xlsx",
+    "export_batch_electrochemistry_zip",
     "extract_bo_trace_data",
     "extract_cell_summary_columns",
     "extract_technique_diagnostic_rows",

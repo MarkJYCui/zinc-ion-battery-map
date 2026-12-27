@@ -8,11 +8,17 @@ previously missing CV onset vlines, LSV `E_corr`/HER vlines, and hardcoded templ
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+
+import plotly.graph_objects as go
 
 from analysis.visualization.bo_figures import (
     create_bo_convergence_figure,
     create_bo_surface_figure,
+)
+from analysis.visualization.comparison_figures import (
+    ComparisonItem,
+    build_technique_comparison_figure,
 )
 from analysis.visualization.common import (
     esc,
@@ -47,6 +53,28 @@ class ElectrochemicalPlotEngine:
     def __init__(self, output_dir: Union[str, Path] = "reports") -> None:
         # Defer directory creation until render_report() actually writes to disk (A6-07)
         self.output_dir = Path(output_dir)
+
+    @staticmethod
+    def build_technique_comparison_figure(
+        technique: Union[str, ElectrochemicalTechnique],
+        items: Sequence[ComparisonItem],
+        *,
+        lang: str = "en",
+        labels: Optional[Mapping[str, str]] = None,
+        title: Optional[str] = None,
+        height: int = 440,
+        **kwargs: Any,
+    ) -> go.Figure:
+        """Build a localized multi-file overlay comparison figure for a supported technique."""
+        return build_technique_comparison_figure(
+            technique,
+            items,
+            lang=lang,
+            labels=labels,
+            title=title,
+            height=height,
+            **kwargs,
+        )
 
     def render_html(self, report: ElectrochemicalAnalysisReport) -> str:
         """Render an interactive HTML dashboard completely in memory (zero disk writes)."""

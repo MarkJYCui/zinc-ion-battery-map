@@ -16,6 +16,8 @@ from exports.campaign import (
 )
 from exports.electrochemistry import (
     _build_timeseries_rows as _build_timeseries_rows,
+    export_batch_electrochemistry_xlsx,
+    export_batch_electrochemistry_zip,
     generate_electrochemical_dataset_csv,
     generate_electrochemical_dataset_xlsx,
 )
@@ -73,6 +75,8 @@ __all__ = [
     "generate_campaign_summary_txt",
     "generate_electrochemical_dataset_csv",
     "generate_electrochemical_dataset_xlsx",
+    "export_batch_electrochemistry_xlsx",
+    "export_batch_electrochemistry_zip",
     "generate_mined_literature_csv",
     "generate_mined_literature_xlsx",
 ]

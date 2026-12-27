@@ -24,6 +24,16 @@ from analysis.visualization.common import (
     _sanitize_filename_stem,
     _sanitize_json_payload,
 )
+from analysis.visualization.comparison_figures import (
+    COMPARISON_PALETTE,
+    SUPPORTED_COMPARISON_TECHNIQUES,
+    build_technique_comparison_figure,
+    create_asymmetric_comparison_figure,
+    create_cv_comparison_figure,
+    create_full_cell_comparison_figure,
+    create_lsv_comparison_figure,
+    create_symmetric_comparison_figure,
+)
 from analysis.visualization.html_dashboards import ElectrochemicalPlotEngine
 from analysis.visualization.technique_figures import (
     create_asymmetric_figures,
@@ -39,15 +49,23 @@ from analysis.visualization.technique_figures import (
 )
 
 __all__ = [
+    "COMPARISON_PALETTE",
     "ElectrochemicalPlotEngine",
+    "SUPPORTED_COMPARISON_TECHNIQUES",
+    "build_technique_comparison_figure",
     "create_cv_figure",
+    "create_cv_comparison_figure",
     "create_lsv_figures",
+    "create_lsv_comparison_figure",
     "create_dqdv_figure",
     "create_bo_surface_figure",
     "create_bo_convergence_figure",
     "create_symmetric_figures",
+    "create_symmetric_comparison_figure",
     "create_asymmetric_figures",
+    "create_asymmetric_comparison_figure",
     "create_full_cell_figures",
+    "create_full_cell_comparison_figure",
     "create_generic_figures",
     "create_doe_design_figure",
     "create_ot2_heatmap_figure",

@@ -9,17 +9,21 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 import io
-from typing import Any, List, Literal, Optional, Tuple
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+import zipfile
 
 from exports.formatting import (
     fmt_num,
     format_failure_mode,
     is_finite_number,
+    neutralize_csv_cell,
     neutralize_csv_row,
     round_or_na,
 )
-from exports.openxml import make_multi_sheet_xlsx
-from models import ElectrochemicalAnalysisReport
+from exports.openxml import make_multi_sheet_xlsx, sanitize_sheet_names, xml_clean
+from models import ElectrochemicalAnalysisReport, ElectrochemicalTechnique
 from orchestration.scoring import (
     resolve_active_symmetric_metric,
     resolve_full_cell_ee,
@@ -652,11 +656,444 @@ def generate_electrochemical_dataset_xlsx(report: ElectrochemicalAnalysisReport)
     })
 
 
+# -----------------------------------------------------------------------------
+# Multi-File Batch Export Builders (.xlsx multi-sheet & .zip archive)
+# -----------------------------------------------------------------------------
+
+BatchExportItem = Union[
+    Tuple[str, Optional[ElectrochemicalAnalysisReport]],
+    Mapping[str, Any],
+    ElectrochemicalAnalysisReport,
+]
+
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_ARCHIVE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_FORMULA_PREFIX_CHARS = "=+@-\t\r"
+
+BATCH_SUMMARY_HEADERS: List[str] = [
+    "File",
+    "Sample ID",
+    "Technique",
+    "Cycles",
+    "Primary Metric",
+    "Secondary Metric",
+    "Failure Mode",
+    "QA Flags",
+    "Data Reference",
+]
+
+
+@dataclass(frozen=True)
+class _NormalizedBatchEntry:
+    label: str
+    report: Optional[ElectrochemicalAnalysisReport]
+    matched_sample: Optional[str] = None
+    qa_flags_override: Optional[str] = None
+    error: Optional[str] = None
+
+
+def _normalize_batch_items(items: Sequence[BatchExportItem]) -> List[_NormalizedBatchEntry]:
+    """Normalize `(label, report)` pairs, report objects, or Tab 4 batch dicts."""
+    normalized: List[_NormalizedBatchEntry] = []
+    for idx, item in enumerate(items, 1):
+        if isinstance(item, ElectrochemicalAnalysisReport):
+            lbl = item.file_source or item.sample_id or f"sample_{idx}"
+            normalized.append(_NormalizedBatchEntry(label=str(lbl), report=item))
+        elif isinstance(item, Mapping):
+            rep = item.get("report")
+            raw_lbl = (
+                item.get("filename")
+                or item.get("label")
+                or (rep.file_source if isinstance(rep, ElectrochemicalAnalysisReport) else None)
+                or (rep.sample_id if isinstance(rep, ElectrochemicalAnalysisReport) else None)
+                or f"sample_{idx}"
+            )
+            matched = item.get("matched_sample") or item.get("sample_id")
+            qa_flags = item.get("qa_flags")
+            err = item.get("error")
+            normalized.append(
+                _NormalizedBatchEntry(
+                    label=str(raw_lbl),
+                    report=rep if isinstance(rep, ElectrochemicalAnalysisReport) else None,
+                    matched_sample=str(matched) if matched is not None else None,
+                    qa_flags_override=str(qa_flags) if qa_flags is not None else None,
+                    error=str(err) if err is not None else None,
+                )
+            )
+        else:
+            raw_lbl, rep = item
+            lbl_txt = str(raw_lbl).strip() if raw_lbl is not None else ""
+            if not lbl_txt and isinstance(rep, ElectrochemicalAnalysisReport):
+                lbl_txt = rep.file_source or rep.sample_id or f"sample_{idx}"
+            normalized.append(
+                _NormalizedBatchEntry(
+                    label=lbl_txt or f"sample_{idx}",
+                    report=rep if isinstance(rep, ElectrochemicalAnalysisReport) else None,
+                )
+            )
+    return normalized
+
+
+def _strip_basename_and_extension(raw_name: str) -> str:
+    """Extract the final path component across POSIX/Windows separators and strip file extension."""
+    parts = [p for p in _PATH_SEP_RE.split(xml_clean(raw_name)) if p and p not in (".", "..")]
+    base = parts[-1] if parts else ""
+    if not base:
+        return ""
+    p = Path(base)
+    if p.suffix and 1 <= len(p.suffix) <= 7 and p.suffix[1:].isalnum():
+        return p.stem
+    return base
+
+
+def _sanitize_batch_sheet_stem(raw_name: str, fallback_idx: int) -> str:
+    """Produce a formula-safe raw worksheet stem before `sanitize_sheet_names` 31-char dedup."""
+    stem = _strip_basename_and_extension(raw_name).strip()
+    stem = stem.lstrip(_FORMULA_PREFIX_CHARS).strip()
+    return stem or f"File_{fallback_idx}"
+
+
+def _sanitize_archive_stem(raw_name: str, used_lower: set[str], fallback_idx: int) -> str:
+    """Produce a path-traversal-safe, formula-safe, unique archive filename stem."""
+    stem = _strip_basename_and_extension(raw_name)
+    cleaned = _ARCHIVE_UNSAFE_RE.sub("_", stem)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._-").lstrip(_FORMULA_PREFIX_CHARS).strip("._-")
+    if not cleaned:
+        cleaned = f"sample_{fallback_idx}"
+    base = cleaned[:80]
+    candidate = base
+    suffix_num = 2
+    while candidate.lower() in used_lower:
+        suffix = f"_{suffix_num}"
+        candidate = f"{base[: max(1, 80 - len(suffix))]}{suffix}"
+        suffix_num += 1
+    used_lower.add(candidate.lower())
+    return candidate
+
+
+def _report_tech_value(report: ElectrochemicalAnalysisReport) -> str:
+    return report.technique.value if hasattr(report.technique, "value") else str(report.technique)
+
+
+def _is_exportable_report(report: Optional[ElectrochemicalAnalysisReport]) -> bool:
+    if report is None:
+        return False
+    return _report_tech_value(report).strip().lower() != ElectrochemicalTechnique.EIS.value
+
+
+def _summarize_symmetric_entry(report: ElectrochemicalAnalysisReport) -> Tuple[Any, str, str, str, str]:
+    symm = report.symmetric_cell
+    assert symm is not None
+    tts = symm.total_test_summary
+    act_h = resolve_active_symmetric_metric(symm, "active_lifespan_hours", "total_lifespan_hours")
+    mean_op = resolve_active_symmetric_metric(symm, "mean_overpotential_mv", "mean_overpotential_mv")
+    fm_raw = (tts.get("failure_mode") if tts is not None and tts.get("failure_mode") else None) or symm.failure_mode
+    short_sc = (
+        tts.get("short_circuit_detected")
+        if tts is not None and tts.get("short_circuit_detected") is not None
+        else symm.short_circuit_detected
+    )
+    flags: List[str] = []
+    if short_sc:
+        flags.append("Short circuit detected")
+    if symm.soft_short_detected:
+        flags.append("Soft short detected")
+    if not symm.cycle_metrics:
+        flags.append("No cycle metrics")
+    return (
+        symm.total_cycles,
+        f"Active Lifespan: {fmt_num(act_h, '.2f', ' h')}",
+        f"Mean Overpotential: {fmt_num(mean_op, '.2f', ' mV')}",
+        format_failure_mode(fm_raw),
+        "; ".join(flags) if flags else "OK",
+    )
+
+
+def _summarize_asymmetric_entry(report: ElectrochemicalAnalysisReport) -> Tuple[Any, str, str, str, str]:
+    asym = report.asymmetric_cell
+    assert asym is not None
+    flags: List[str] = list(asym.warnings or [])
+    if asym.anomalous_ce_detected and not any("anomalous" in f.lower() for f in flags):
+        flags.append("Anomalous CE detected")
+    if asym.short_circuit_detected and not any("short" in f.lower() for f in flags):
+        flags.append("Short circuit detected")
+    return (
+        asym.total_cycles,
+        f"Avg CE: {fmt_num(asym.average_ce_percent, '.2f', '%')}",
+        f"Nucleation Overpotential: {fmt_num(asym.mean_nucleation_overpotential_mv, '.2f', ' mV')}",
+        format_failure_mode(asym.failure_mode),
+        "; ".join(flags) if flags else "OK",
+    )
+
+
+def _summarize_full_cell_entry(report: ElectrochemicalAnalysisReport) -> Tuple[Any, str, str, str, str]:
+    fc = report.full_cell
+    assert fc is not None
+    cap_unit = getattr(fc, "capacity_unit", None) or "mAh/g"
+    ee_val = resolve_full_cell_ee(fc)
+    flags: List[str] = list(fc.warnings or [])
+    if fc.anomalous_ce_detected and not any("anomalous" in f.lower() for f in flags):
+        flags.append("Anomalous CE detected")
+    if fc.overcharge_short_detected and not any("overcharge" in f.lower() or "short" in f.lower() for f in flags):
+        flags.append("Overcharge short detected")
+    return (
+        fc.total_cycles,
+        f"Retention: {fmt_num(fc.capacity_retention_percent, '.2f', '%')} ({fmt_num(fc.final_discharge_capacity_mah_g, '.1f')} {cap_unit})",
+        f"Avg CE: {fmt_num(fc.average_coulombic_efficiency_percent, '.2f', '%')} | Avg EE: {fmt_num(ee_val, '.2f', '%')}",
+        format_failure_mode(fc.failure_mode),
+        "; ".join(flags) if flags else "OK",
+    )
+
+
+def _summarize_lsv_entry(report: ElectrochemicalAnalysisReport) -> Tuple[Any, str, str, str, str]:
+    lsv = report.lsv
+    assert lsv is not None
+    primary = (
+        f"E_corr: {fmt_num(lsv.corrosion_potential_ecorr_v, '.4f', ' V')} | "
+        f"j_corr: {fmt_num(lsv.corrosion_current_jcorr_ma_cm2, '.4f', ' mA/cm²')}"
+    )
+    secondary = (
+        f"HER Onset: {fmt_num(lsv.her_onset_potential_v, '.4f', ' V')} | "
+        f"ESW: {fmt_num(lsv.electrochemical_stability_window_v, '.3f', ' V')}"
+    )
+    return 1, primary, secondary, "None", "OK"
+
+
+def _summarize_cv_entry(report: ElectrochemicalAnalysisReport) -> Tuple[Any, str, str, str, str]:
+    cv = report.cv
+    assert cv is not None
+    d = report.processed_data
+    cyc_count = (
+        len({int(round(float(c))) for c in d.cycle_number if is_finite_number(c)})
+        if d.cycle_number
+        else 1
+    )
+    primary = f"ΔEp: {fmt_num(cv.peak_separation_delta_ep_mv, '.2f', ' mV')}"
+    secondary = (
+        f"|Ipa/Ipc|: {fmt_num(cv.current_ratio_ipa_ipc, '.3f')} | "
+        f"Nucleation η: {fmt_num(cv.nucleation_overpotential_mv, '.2f', ' mV')}"
+    )
+    return max(1, cyc_count), primary, secondary, "None", "OK"
+
+
+def _summarize_batch_entry(entry: _NormalizedBatchEntry) -> Tuple[str, str, Any, str, str, str, str]:
+    """Return `(sample_id, technique, cycles, primary, secondary, failure_mode, qa_flags)`."""
+    report = entry.report
+    if report is None:
+        return (
+            entry.matched_sample or "N/A",
+            "parse_error",
+            "N/A",
+            "N/A",
+            "N/A",
+            "Parse Error",
+            entry.qa_flags_override or entry.error or "Parse failed",
+        )
+
+    tech_val = _report_tech_value(report)
+    sample_id = entry.matched_sample or report.sample_id or "N/A"
+    if tech_val.strip().lower() == ElectrochemicalTechnique.EIS.value:
+        return (
+            sample_id,
+            tech_val,
+            "N/A",
+            "N/A",
+            "N/A",
+            "Unsupported Technique",
+            entry.qa_flags_override or "Unsupported raw EIS file",
+        )
+
+    if report.symmetric_cell is not None:
+        cycles, primary, secondary, f_mode, flags = _summarize_symmetric_entry(report)
+    elif report.asymmetric_cell is not None:
+        cycles, primary, secondary, f_mode, flags = _summarize_asymmetric_entry(report)
+    elif report.full_cell is not None:
+        cycles, primary, secondary, f_mode, flags = _summarize_full_cell_entry(report)
+    elif report.lsv is not None:
+        cycles, primary, secondary, f_mode, flags = _summarize_lsv_entry(report)
+    elif report.cv is not None:
+        cycles, primary, secondary, f_mode, flags = _summarize_cv_entry(report)
+    else:
+        cycles, primary, secondary, f_mode, flags = "N/A", "N/A", "N/A", "None", "No technique metrics"
+
+    return (
+        sample_id,
+        tech_val,
+        cycles,
+        primary,
+        secondary,
+        f_mode,
+        entry.qa_flags_override or flags,
+    )
+
+
+def build_batch_summary_rows(
+    items: Sequence[BatchExportItem],
+    *,
+    data_refs: Optional[Sequence[str]] = None,
+) -> List[List[Any]]:
+    """Build formula-neutralized `Batch Summary` rows across a multi-file batch."""
+    entries = _normalize_batch_items(items)
+    rows: List[List[Any]] = [list(BATCH_SUMMARY_HEADERS)]
+    for idx, entry in enumerate(entries):
+        sample_id, tech_val, cycles, primary, secondary, f_mode, qa_flags = _summarize_batch_entry(entry)
+        ref_val = data_refs[idx] if (data_refs is not None and idx < len(data_refs)) else "N/A"
+        raw_row: List[Any] = [
+            entry.label,
+            sample_id,
+            tech_val,
+            cycles,
+            primary,
+            secondary,
+            f_mode,
+            qa_flags,
+            ref_val,
+        ]
+        rows.append(neutralize_csv_row(raw_row))
+    return rows
+
+
+def _build_batch_file_sheet_rows(
+    report: ElectrochemicalAnalysisReport,
+    *,
+    sheet_mode: Literal["auto", "cycle_summary", "timeseries"] = "auto",
+) -> List[List[Any]]:
+    """Build formula-neutralized per-file worksheet rows for a batch `.xlsx` workbook."""
+    if sheet_mode == "timeseries":
+        raw_rows = build_timeseries_rows(report)
+    elif sheet_mode == "cycle_summary":
+        raw_rows = build_cycle_summary_rows(report)
+    else:
+        is_cycling = any(
+            getattr(report, attr, None) is not None
+            for attr in ("symmetric_cell", "asymmetric_cell", "full_cell")
+        )
+        if is_cycling:
+            cyc_rows = build_cycle_summary_rows(report)
+            raw_rows = cyc_rows if len(cyc_rows) > 1 else build_timeseries_rows(report)
+        else:
+            raw_rows = build_timeseries_rows(report)
+
+    if not raw_rows:
+        return []
+    return [raw_rows[0], *(neutralize_csv_row(r) for r in raw_rows[1:])]
+
+
+def _neutralize_report_metadata_for_export(
+    report: ElectrochemicalAnalysisReport,
+) -> ElectrochemicalAnalysisReport:
+    """Return a shallow copy of `report` with formula-neutralized metadata identifiers."""
+    safe_sid = str(neutralize_csv_cell(report.sample_id))
+    safe_src = str(neutralize_csv_cell(report.file_source))
+    if safe_sid == report.sample_id and safe_src == report.file_source:
+        return report
+    return report.model_copy(update={"sample_id": safe_sid, "file_source": safe_src})
+
+
+def export_batch_electrochemistry_xlsx(
+    items: Sequence[BatchExportItem],
+    *,
+    sheet_mode: Literal["auto", "cycle_summary", "timeseries"] = "auto",
+) -> bytes:
+    """Generate a multi-sheet `.xlsx` workbook for a batch of electrochemical files.
+
+    Sheet 1 is always `Batch Summary` (formula-neutralized QA metrics across all items),
+    followed by sanitized, unique-name per-file data worksheets (`<= 31` chars, deduplicated).
+    """
+    entries = _normalize_batch_items(items)
+    exportable_indices: List[int] = []
+    raw_sheet_stems: List[str] = []
+    for idx, entry in enumerate(entries):
+        if _is_exportable_report(entry.report):
+            exportable_indices.append(idx)
+            raw_sheet_stems.append(_sanitize_batch_sheet_stem(entry.label, idx + 1))
+
+    sanitized_names = sanitize_sheet_names(["Batch Summary", *raw_sheet_stems])
+    per_file_sheet_names = sanitized_names[1:]
+
+    idx_to_sheet: Dict[int, str] = {
+        orig_idx: sheet_name
+        for orig_idx, sheet_name in zip(exportable_indices, per_file_sheet_names)
+    }
+    data_refs = [idx_to_sheet.get(idx, "N/A") for idx in range(len(entries))]
+
+    sheets: Dict[str, List[List[Any]]] = {
+        "Batch Summary": build_batch_summary_rows(items, data_refs=data_refs),
+    }
+    for orig_idx, sheet_name in zip(exportable_indices, per_file_sheet_names):
+        rep = entries[orig_idx].report
+        if rep is not None:
+            sheets[sheet_name] = _build_batch_file_sheet_rows(rep, sheet_mode=sheet_mode)
+
+    return make_multi_sheet_xlsx(sheets)
+
+
+def export_batch_electrochemistry_zip(
+    items: Sequence[BatchExportItem],
+    *,
+    include_csv: bool = True,
+    include_xlsx: bool = True,
+    include_batch_xlsx: bool = False,
+) -> bytes:
+    """Generate a hardened `.zip` batch archive containing `batch_summary.csv` and per-file datasets.
+
+    All archive member paths are strictly relative with path-traversal stripping and
+    case-insensitive deduplication; all CSV/summary rows are neutralized against spreadsheet
+    formula injection.
+    """
+    entries = _normalize_batch_items(items)
+    used_stems: set[str] = {"batch_summary", "batch_electrochemistry"}
+    data_refs: List[str] = []
+    per_file_entries: List[Tuple[str, ElectrochemicalAnalysisReport]] = []
+
+    for idx, entry in enumerate(entries):
+        if not _is_exportable_report(entry.report) or entry.report is None:
+            data_refs.append("N/A")
+            continue
+        safe_stem = _sanitize_archive_stem(entry.label, used_stems, idx + 1)
+        written_paths: List[str] = []
+        if include_csv:
+            written_paths.append(f"datasets/{safe_stem}.csv")
+        if include_xlsx:
+            written_paths.append(f"datasets/{safe_stem}.xlsx")
+        data_refs.append("; ".join(written_paths) if written_paths else "N/A")
+        per_file_entries.append((safe_stem, entry.report))
+
+    summary_rows = build_batch_summary_rows(items, data_refs=data_refs)
+    summary_buf = io.StringIO()
+    writer = csv.writer(summary_buf, lineterminator="\n")
+    for row in summary_rows:
+        writer.writerow(row)
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("batch_summary.csv", summary_buf.getvalue().encode("utf-8"))
+        if include_batch_xlsx:
+            zf.writestr("batch_electrochemistry.xlsx", export_batch_electrochemistry_xlsx(items))
+        for safe_stem, rep in per_file_entries:
+            safe_rep = _neutralize_report_metadata_for_export(rep)
+            if include_csv:
+                csv_text = generate_electrochemical_dataset_csv(safe_rep)
+                zf.writestr(f"datasets/{safe_stem}.csv", csv_text.encode("utf-8"))
+            if include_xlsx:
+                xlsx_bytes = generate_electrochemical_dataset_xlsx(safe_rep)
+                zf.writestr(f"datasets/{safe_stem}.xlsx", xlsx_bytes)
+
+    return zip_buf.getvalue()
+
+
 _build_timeseries_rows = build_timeseries_rows
 
 __all__ = [
+    "BATCH_SUMMARY_HEADERS",
+    "BatchExportItem",
+    "build_batch_summary_rows",
     "build_cycle_summary_rows",
     "build_timeseries_rows",
+    "export_batch_electrochemistry_xlsx",
+    "export_batch_electrochemistry_zip",
     "extract_technique_diagnostic_rows",
     "generate_electrochemical_dataset_csv",
     "generate_electrochemical_dataset_xlsx",
