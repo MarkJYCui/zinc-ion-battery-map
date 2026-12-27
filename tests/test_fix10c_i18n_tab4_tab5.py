@@ -503,9 +503,9 @@ def test_tab4_batch_qa_tell_and_other_technique_panels_localized(lang: str):
         assert get_text("alt_tab4_batch_qa_table", lang=lang) in captured_df_alts
         assert get_text("alt_tab4_batch_tell_editor", lang=lang) in captured_ed_alts
 
-        # Batch file inspection selectbox & file count header localized
-        inspect_sb = next(sb for sb in at.selectbox if sb.key == "tab4_active_batch_file_select")
-        assert inspect_sb.label == get_text("tab4_inspect_analyzed_file_label", lang=lang)
+        # Batch file inspection 1-click pills & file count header localized
+        inspect_pills = next(p for p in at.pills if p.key == "tab4_active_batch_file_select")
+        assert inspect_pills.label == get_text("tab4_inspect_analyzed_file_label", lang=lang)
         md_all = "\n".join(str(m.value) for m in at.markdown)
         assert get_text("tab4_batch_files_count", lang=lang, count=2) in md_all
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 from pathlib import Path
 import tempfile
@@ -12,6 +13,8 @@ import streamlit as st
 
 from analysis.analyzer_cli import run_analysis
 from analysis.visualization import (
+    SUPPORTED_COMPARISON_TECHNIQUES,
+    build_technique_comparison_figure,
     create_asymmetric_figures,
     create_cv_figure,
     create_dqdv_figure,
@@ -47,6 +50,8 @@ from ui.services.bo_ledger import (
     build_tell_vial_choices,
 )
 from ui.state import (
+    cached_export_batch_electrochemistry_xlsx,
+    cached_export_batch_electrochemistry_zip,
     cached_generate_electrochemical_dataset_csv,
     cached_generate_electrochemical_dataset_xlsx,
 )
@@ -656,7 +661,7 @@ def _build_batch_qa_rows(
 
 
 def _format_batch_file_option(item: Dict[str, Any], *, lang: Optional[str] = None) -> str:
-    """Format an uploaded batch file entry for Tab 4's active-file inspection selectbox."""
+    """Format an uploaded batch file entry for Tab 4's active-file inspection pills."""
     eff_lang = lang or get_current_lang()
     fname = str(item["filename"])
     if _is_unsupported_eis_report(item.get("report")):
@@ -666,12 +671,367 @@ def _format_batch_file_option(item: Dict[str, Any], *, lang: Optional[str] = Non
     return f"{fname} ({profile})"
 
 
+def _compute_batch_fingerprint(parsed_batch: List[Dict[str, Any]]) -> str:
+    """Return a short deterministic fingerprint for an uploaded batch list."""
+    raw = "|".join(f"{it.get('filename', '')}:{it.get('sha256', '')}" for it in parsed_batch)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _build_batch_export_items(
+    parsed_batch: List[Dict[str, Any]],
+    qa_rows: List[Dict[str, Any]],
+) -> Tuple[Mapping[str, Any], ...]:
+    """Build deterministic batch export entries pairing each report with resolved QA metadata."""
+    export_items: List[Mapping[str, Any]] = []
+    for idx, item in enumerate(parsed_batch):
+        qa_row = qa_rows[idx] if idx < len(qa_rows) else {}
+        matched = str(qa_row.get("Matched Sample") or "").strip()
+        qa_flags = str(qa_row.get("QA Flags") or "").strip()
+        export_items.append(
+            {
+                "filename": str(item.get("filename") or ""),
+                "report": item.get("report"),
+                "matched_sample": None if matched in ("", "—") else matched,
+                "qa_flags": qa_flags or None,
+                "error": item.get("error"),
+            }
+        )
+    return tuple(export_items)
+
+
+def _render_batch_export_controls(
+    parsed_batch: List[Dict[str, Any]],
+    qa_rows: List[Dict[str, Any]],
+) -> None:
+    """Render 1-click multi-sheet .xlsx and bundled .zip download buttons for the batch."""
+    export_items = _build_batch_export_items(parsed_batch, qa_rows)
+    st.caption(tr("tab4_batch_export_label"))
+    col_bx1, col_bx2 = st.columns(2)
+    with col_bx1:
+        st.download_button(
+            tr("tab4_btn_batch_export_xlsx"),
+            data=cached_export_batch_electrochemistry_xlsx(export_items),
+            file_name="ZIB_MAP_Batch_Analysis.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            icon=":material/table_view:",
+            width="stretch",
+            key="tab4_btn_batch_export_xlsx",
+            help=tr("tab4_help_batch_export_xlsx"),
+            on_click="ignore",
+        )
+    with col_bx2:
+        st.download_button(
+            tr("tab4_btn_batch_export_zip"),
+            data=cached_export_batch_electrochemistry_zip(export_items),
+            file_name="ZIB_MAP_Batch_Datasets.zip",
+            mime="application/zip",
+            icon=":material/folder_zip:",
+            width="stretch",
+            key="tab4_btn_batch_export_zip",
+            help=tr("tab4_help_batch_export_zip"),
+            on_click="ignore",
+        )
+
+
+def _group_comparable_batch_files(
+    parsed_batch: List[Dict[str, Any]],
+) -> Tuple[Dict[str, List[Tuple[int, Dict[str, Any]]]], int]:
+    """Group valid non-EIS batch entries by supported comparison technique (`>= 2` files per group)."""
+    by_tech: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    valid_supported_count = 0
+    for idx, item in enumerate(parsed_batch):
+        rep = item.get("report")
+        if rep is None or _is_unsupported_eis_report(rep):
+            continue
+        tech_val = rep.technique.value if hasattr(rep.technique, "value") else str(rep.technique)
+        tech_norm = str(tech_val).strip().lower()
+        if tech_norm not in SUPPORTED_COMPARISON_TECHNIQUES:
+            continue
+        valid_supported_count += 1
+        by_tech.setdefault(tech_norm, []).append((idx, item))
+    comparable = {tech: entries for tech, entries in by_tech.items() if len(entries) >= 2}
+    return comparable, valid_supported_count
+
+
+def _build_unique_file_labels(entries: List[Tuple[int, Dict[str, Any]]]) -> Dict[int, str]:
+    """Build clean, deduplicated file labels for comparison multiselect and chart legends."""
+    counts: Dict[str, int] = {}
+    for _, item in entries:
+        fname = str(item.get("filename") or "file").strip() or "file"
+        counts[fname] = counts.get(fname, 0) + 1
+    seen: Dict[str, int] = {}
+    labels: Dict[int, str] = {}
+    for idx, item in entries:
+        fname = str(item.get("filename") or "file").strip() or "file"
+        if counts[fname] > 1:
+            seen[fname] = seen.get(fname, 0) + 1
+            labels[idx] = f"{fname} ({seen[fname]})"
+        else:
+            labels[idx] = fname
+    return labels
+
+
+def _sync_session_widget_value(widget_key: str, shadow_key: str) -> None:
+    """Mirror a single-select widget value into a sticky shadow session-state key."""
+    val = st.session_state.get(widget_key)
+    if val is not None:
+        st.session_state[shadow_key] = val
+
+
+def _render_sticky_segmented_choice(
+    *,
+    label: str,
+    options: List[str],
+    format_func: Any,
+    widget_key: str,
+    shadow_key: str,
+) -> str:
+    """Render a single-select segmented control that stays sticky across reruns and language switches."""
+    cur_val = st.session_state.get(shadow_key, options[0])
+    if cur_val not in options:
+        cur_val = options[0]
+    st.session_state[shadow_key] = cur_val
+    if widget_key not in st.session_state or st.session_state.get(widget_key) not in options:
+        st.session_state[widget_key] = cur_val
+
+    raw_val = st.segmented_control(
+        label,
+        options=options,
+        format_func=format_func,
+        selection_mode="single",
+        required=True,
+        key=widget_key,
+        on_change=_sync_session_widget_value,
+        args=(widget_key, shadow_key),
+        persist_state="session",
+    )
+    chosen = str(raw_val) if (raw_val is not None and str(raw_val) in options) else str(cur_val)
+    st.session_state[shadow_key] = chosen
+    return chosen
+
+
+def _render_compare_mode_controls(active_tech: str) -> Dict[str, Any]:
+    """Render technique-specific comparison mode toggles for symmetric and full-cell overlays."""
+    if active_tech == "galvanostatic_symmetric":
+        symm_labels = {
+            "overpotential": tr("tab4_compare_symm_mode_overpotential"),
+            "voltage_envelope": tr("tab4_compare_symm_mode_voltage"),
+        }
+        symm_mode = _render_sticky_segmented_choice(
+            label=tr("tab4_compare_symm_mode_label"),
+            options=["overpotential", "voltage_envelope"],
+            format_func=lambda k: symm_labels.get(k, k),
+            widget_key="tab4_compare_symm_mode",
+            shadow_key="_tab4_compare_symm_mode",
+        )
+        return {"mode": symm_mode}
+
+    if active_tech == "galvanostatic_full_cell":
+        fc_labels = {
+            "both": tr("tab4_compare_fc_mode_both"),
+            "capacity": tr("tab4_compare_fc_mode_capacity"),
+            "retention": tr("tab4_compare_fc_mode_retention"),
+        }
+        fc_mode = _render_sticky_segmented_choice(
+            label=tr("tab4_compare_fc_mode_label"),
+            options=["both", "capacity", "retention"],
+            format_func=lambda k: fc_labels.get(k, k),
+            widget_key="tab4_compare_fc_mode",
+            shadow_key="_tab4_compare_fc_mode",
+        )
+        return {"mode": fc_mode}
+
+    return {}
+
+
+def _sync_compare_multiselect_state(
+    *,
+    scope_sig: str,
+    group_indices: List[int],
+    ms_key: str,
+    ms_shadow_key: str,
+) -> None:
+    """Keep comparison multiselect defaulted to all files on batch/technique switch and valid across reruns."""
+    if st.session_state.get("_tab4_compare_scope_sig") != scope_sig:
+        st.session_state["_tab4_compare_scope_sig"] = scope_sig
+        st.session_state[ms_shadow_key] = list(group_indices)
+        st.session_state[ms_key] = list(group_indices)
+        return
+
+    cur_widget_val = st.session_state.get(ms_key)
+    if ms_key not in st.session_state or not isinstance(cur_widget_val, list):
+        saved_sel = [i for i in (st.session_state.get(ms_shadow_key) or []) if i in group_indices]
+        st.session_state[ms_key] = saved_sel if saved_sel else list(group_indices)
+        return
+
+    cleaned = [i for i in cur_widget_val if i in group_indices]
+    if len(cleaned) != len(cur_widget_val):
+        st.session_state[ms_key] = cleaned
+
+
+def _render_batch_comparison_panel(
+    parsed_batch: List[Dict[str, Any]],
+    *,
+    cur_lang: str,
+) -> None:
+    """Render 'Compare All Files' overlay chart panel when >=2 valid non-EIS files share a technique."""
+    comparable_groups, valid_supported_count = _group_comparable_batch_files(parsed_batch)
+    if not comparable_groups:
+        if valid_supported_count >= 2:
+            st.caption(tr("tab4_compare_no_shared_technique_hint"))
+        return
+
+    technique_labels = _get_technique_labels()
+    tech_options = list(comparable_groups.keys())
+    batch_sig = _compute_batch_fingerprint(parsed_batch)
+
+    with st.container(border=True):
+        render_section_title(tr("tab4_compare_title"), margin_top="0")
+        st.caption(tr("tab4_compare_desc"))
+
+        if len(tech_options) > 1:
+            active_tech = _render_sticky_segmented_choice(
+                label=tr("tab4_compare_technique_label"),
+                options=tech_options,
+                format_func=lambda k: f"{technique_labels.get(k, k)} ({len(comparable_groups[k])})",
+                widget_key="tab4_compare_technique_select",
+                shadow_key="_tab4_compare_technique",
+            )
+        else:
+            active_tech = tech_options[0]
+            st.session_state["_tab4_compare_technique"] = active_tech
+            st.caption(
+                tr(
+                    "tab4_compare_group_caption",
+                    count=len(comparable_groups[active_tech]),
+                    technique=technique_labels.get(active_tech, active_tech),
+                )
+            )
+
+        group_entries = comparable_groups[active_tech]
+        group_indices = [idx for idx, _ in group_entries]
+        file_labels = _build_unique_file_labels(group_entries)
+        ms_key = "tab4_compare_files_multiselect"
+        ms_shadow_key = "_tab4_compare_selected_files"
+        _sync_compare_multiselect_state(
+            scope_sig=f"{batch_sig}:{active_tech}",
+            group_indices=group_indices,
+            ms_key=ms_key,
+            ms_shadow_key=ms_shadow_key,
+        )
+
+        selected_indices = [
+            int(idx)
+            for idx in (
+                st.multiselect(
+                    tr("tab4_compare_files_label"),
+                    options=group_indices,
+                    format_func=lambda idx: file_labels.get(idx, str(idx)),
+                    key=ms_key,
+                    help=tr("tab4_compare_files_help"),
+                    placeholder=tr("tab4_compare_files_placeholder"),
+                    persist_state="session",
+                )
+                or []
+            )
+            if int(idx) in file_labels
+        ]
+        st.session_state[ms_shadow_key] = list(selected_indices)
+
+        mode_kwargs = _render_compare_mode_controls(active_tech)
+        if not selected_indices:
+            st.info(tr("tab4_compare_select_files_prompt"))
+            return
+        if len(selected_indices) == 1:
+            st.caption(tr("tab4_compare_min_two_hint"))
+
+        comparison_items = [
+            (file_labels[idx], parsed_batch[idx]["report"])
+            for idx in selected_indices
+            if parsed_batch[idx].get("report") is not None
+        ]
+        fig_cmp = build_technique_comparison_figure(
+            active_tech,
+            comparison_items,
+            lang=cur_lang,
+            **mode_kwargs,
+        )
+        tech_disp = technique_labels.get(active_tech, active_tech)
+        st.plotly_chart(
+            fig_cmp,
+            width="stretch",
+            config={
+                "toImageButtonOptions": {
+                    "format": "svg",
+                    "scale": 3,
+                    "filename": f"zib_map_compare_{active_tech}",
+                }
+            },
+            alt=tr("alt_tab4_compare_chart", technique=tech_disp, count=len(comparison_items)),
+        )
+
+
+def _sync_active_batch_idx_from_pills() -> None:
+    """Mirror the selected per-file pill index into canonical `tab4_active_batch_idx`."""
+    picked = st.session_state.get("tab4_active_batch_file_select")
+    if picked is not None:
+        st.session_state["tab4_active_batch_idx"] = int(picked)
+
+
+def _render_active_file_pills(
+    parsed_batch: List[Dict[str, Any]],
+    valid_indices: List[int],
+    *,
+    cur_lang: str,
+) -> int:
+    """Render 1-click per-file pills to switch active single-file inspection in a multi-file batch."""
+    pills_key = "tab4_active_batch_file_select"
+    batch_sig = _compute_batch_fingerprint(parsed_batch)
+    cur_idx = int(st.session_state.get("tab4_active_batch_idx", valid_indices[0]))
+    if cur_idx not in valid_indices:
+        cur_idx = valid_indices[0]
+
+    prev_sig = st.session_state.get("_tab4_active_batch_pills_sig")
+    prev_synced = st.session_state.get("_tab4_active_batch_last_idx")
+    widget_val = st.session_state.get(pills_key)
+    external_idx_change = (
+        prev_synced is not None
+        and cur_idx != prev_synced
+        and widget_val == prev_synced
+    )
+    if (
+        prev_sig != batch_sig
+        or pills_key not in st.session_state
+        or widget_val not in valid_indices
+        or external_idx_change
+    ):
+        st.session_state[pills_key] = cur_idx
+        st.session_state["_tab4_active_batch_pills_sig"] = batch_sig
+
+    raw_sel = st.pills(
+        tr("tab4_inspect_analyzed_file_label"),
+        options=valid_indices,
+        format_func=lambda idx: _format_batch_file_option(parsed_batch[idx], lang=cur_lang),
+        selection_mode="single",
+        required=True,
+        key=pills_key,
+        help=tr("tab4_inspect_file_pills_help"),
+        on_change=_sync_active_batch_idx_from_pills,
+        wrap=True,
+        persist_state="session",
+    )
+    sel_idx = int(raw_sel) if (raw_sel is not None and int(raw_sel) in valid_indices) else cur_idx
+    st.session_state["tab4_active_batch_idx"] = sel_idx
+    st.session_state["_tab4_active_batch_last_idx"] = sel_idx
+    return sel_idx
+
+
 def _render_batch_qa_summary(
     parsed_batch: List[Dict[str, Any]],
     *,
     cur_lang: str = "en",
 ) -> Tuple[Optional[ElectrochemicalAnalysisReport], str, str]:
-    """Render multi-file QA review summary & active file selector; return active report metadata."""
+    """Render multi-file QA review, 1-click batch export, Compare All Files overlay, & per-file pills."""
     if len(parsed_batch) == 1 and parsed_batch[0].get("report") is not None:
         return parsed_batch[0]["report"], str(parsed_batch[0]["filename"]), str(parsed_batch[0]["sha256"])
 
@@ -715,24 +1075,16 @@ def _render_batch_qa_summary(
             },
             alt=tr("alt_tab4_batch_qa_table"),
         )
-        valid_indices = [idx for idx, it in enumerate(parsed_batch) if it.get("report") is not None]
-        if valid_indices:
-            cur_idx = int(st.session_state.get("tab4_active_batch_idx", valid_indices[0]))
-            if cur_idx not in valid_indices:
-                cur_idx = valid_indices[0]
-            sel_idx = int(
-                st.selectbox(
-                    tr("tab4_inspect_analyzed_file_label"),
-                    options=valid_indices,
-                    index=valid_indices.index(cur_idx),
-                    format_func=lambda idx: _format_batch_file_option(parsed_batch[idx], lang=cur_lang),
-                    key="tab4_active_batch_file_select",
-                )
-            )
-            st.session_state["tab4_active_batch_idx"] = sel_idx
-            active_report = parsed_batch[sel_idx]["report"]
-            active_filename = str(parsed_batch[sel_idx]["filename"])
-            active_sha256 = str(parsed_batch[sel_idx]["sha256"])
+        _render_batch_export_controls(parsed_batch, qa_rows)
+
+    _render_batch_comparison_panel(parsed_batch, cur_lang=cur_lang)
+
+    valid_indices = [idx for idx, it in enumerate(parsed_batch) if it.get("report") is not None]
+    if valid_indices:
+        sel_idx = _render_active_file_pills(parsed_batch, valid_indices, cur_lang=cur_lang)
+        active_report = parsed_batch[sel_idx]["report"]
+        active_filename = str(parsed_batch[sel_idx]["filename"])
+        active_sha256 = str(parsed_batch[sel_idx]["sha256"])
 
     return active_report, active_filename, active_sha256
 

@@ -8,12 +8,13 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import streamlit as st
 
 import export_engine
 from analysis.visualization import ElectrochemicalPlotEngine
+from exports.electrochemistry import BatchExportItem
 from models import (
     CampaignResult,
     DispensingSchedule,
@@ -231,6 +232,33 @@ def cached_generate_electrochemical_dataset_csv(report: ElectrochemicalAnalysisR
     return export_engine.generate_electrochemical_dataset_csv(report)
 
 
+@st.cache_data(hash_funcs=EXPORT_HASH_FUNCS, max_entries=8, ttl="30m")
+def cached_export_batch_electrochemistry_xlsx(
+    items: Sequence[BatchExportItem],
+    *,
+    sheet_mode: Literal["auto", "cycle_summary", "timeseries"] = "auto",
+) -> bytes:
+    """Generate and cache a multi-sheet batch analysis Excel workbook."""
+    return export_engine.export_batch_electrochemistry_xlsx(items, sheet_mode=sheet_mode)
+
+
+@st.cache_data(hash_funcs=EXPORT_HASH_FUNCS, max_entries=8, ttl="30m")
+def cached_export_batch_electrochemistry_zip(
+    items: Sequence[BatchExportItem],
+    *,
+    include_csv: bool = True,
+    include_xlsx: bool = True,
+    include_batch_xlsx: bool = False,
+) -> bytes:
+    """Generate and cache a batch ZIP archive (batch_summary.csv + per-file datasets)."""
+    return export_engine.export_batch_electrochemistry_zip(
+        items,
+        include_csv=include_csv,
+        include_xlsx=include_xlsx,
+        include_batch_xlsx=include_batch_xlsx,
+    )
+
+
 @st.cache_data(hash_funcs=EXPORT_HASH_FUNCS, max_entries=16, ttl="30m")
 def cached_generate_campaign_summary_xlsx(campaign: CampaignResult) -> bytes:
     return export_engine.generate_campaign_summary_xlsx(campaign)
@@ -362,6 +390,8 @@ __all__ = [
     "cached_campaign_summary_json",
     "cached_dispensing_schedule_json",
     "cached_doe_plan_json",
+    "cached_export_batch_electrochemistry_xlsx",
+    "cached_export_batch_electrochemistry_zip",
     "cached_generate_campaign_summary_docx",
     "cached_generate_campaign_summary_txt",
     "cached_generate_campaign_summary_xlsx",
