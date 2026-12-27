@@ -28,19 +28,18 @@
   通过 Semantic Scholar 与 OpenAlex 检索经同行评审的学术论文，或直接上传 PDF 文献，自动提取已测试的电解液添加剂、最佳浓度、基础锌盐及保护机制。随后，平台会基于 RDKit 筛选化学结构相似的候选分子，并计算其理论水溶性上限，助您在动手配液前就清楚哪些候选分子能真正溶解于水。  
   > 💡 **步骤 1 强烈推荐 — 使用免费的 Google Gemini API 密钥：** 虽然标签页 1 的闭环优化模拟（<strong>🚀 运行自动化实验</strong>）、RDKit 溶解度/相似度计算、DoE 配方规划、OT-2 移液方案以及步骤 3 的电池循环数据分析均可 **100% 离线运行**，但<strong>强烈建议为步骤 1 的文献检索与 PDF 提取配置免费的 Google Gemini API 密钥</strong>。基于正则表达式的离线规则仅作为基础兜底方案，难以从不同版式和表述的科研论文中稳定提取基础电解液、最佳浓度和作用机制。只需免费申请一个 Gemini API 密钥（[在 Google AI Studio 1 分钟内免费获取](https://aistudio.google.com/app/apikey)），平台即可以<strong>每次 API 请求批量处理 5 篇论文</strong>的模式调用 <strong>5 个内置模型预设 + 自定义模型 ID</strong>（默认 **`gemini-3.5-flash-lite`**、免费备用 **`gemini-3.1-flash-lite`**、**`gemini-helium`**、**`gemini-4-neon`**、**`gemini-4-carbon`** 或自定义模型 ID），高效节约配额（详见下方的 [1 分钟快速配置指南](#gemini-api-key)）。
 * **标签页 3 — 电解液配方与移液计划（步骤 2）：**  
-  选择目标锌盐（如 **ZnSO₄**、**Zn(OTf)₂** 或 **ZnCl₂**），生成均衡的实验设计（DoE）矩阵，系统考察添加剂浓度与锌盐摩尔浓度的配比组合。平台会自动计算每个样品瓶所需的母液与去离子水精确移液体积（**µL**），支持导出可直接导入 **Opentrons OT-2** 自动移液工作站的执行方案，并内置交互式<strong>湿实验贝叶斯优化（BO）台账</strong>（支持在切换至 **EIS 阻抗预筛** 目标配置后，直接录入或导入由 ZView / RelaxIS 外部拟合得到的 `R_ct` 与 `R_s` 数值）。
+  选择目标锌盐（如 **ZnSO₄**、**Zn(OTf)₂** 或 **ZnCl₂**），生成均衡的实验设计（DoE）矩阵，系统考察添加剂浓度与锌盐摩尔浓度的配比组合。平台会自动计算每个样品瓶所需的母液与去离子水精确移液体积（**µL**），支持导出可直接导入 **Opentrons OT-2** 自动移液工作站的执行方案，并内置交互式<strong>湿实验贝叶斯优化（BO）工作台</strong>（支持在切换至 **EIS 阻抗预筛** 目标配置后，直接录入或导入由 ZView / RelaxIS 外部拟合得到的 R<sub>ct</sub> 与 R<sub>s</sub> 数值）。
 * **标签页 4 — 电池循环数据分析（步骤 3）：**  
   直接上传来自 **BioLogic**（`.mpr`、`.mpt`）、<strong>新威（Neware）</strong>、<strong>蓝电（Landt）</strong>、**Arbin** 或 **Excel/CSV** 的原始测试数据，覆盖<strong>五种受支持的电化学测试技术</strong>（并支持带内置 EIS 防护提示的 **`Auto-Detect` 自动识别**）：
   * **Zn||Zn** 对称电池恒流循环测试（沉积/剥离、硬/软/部分短路与钝化失效诊断）
   * **Zn||Cu** 或 **Zn||Ti** 非对称半电池恒流测试（库仑效率与成核过电位）
-  * **Zn||正极** 全电池恒流充放电测试（容量保持率、能量效率与 EoL/异常检测）
+  * **Zn||正极** 全电池恒流充放电测试（容量保持率、能量效率与寿命终止/异常检测）
   * **循环伏安法（CV）**
   * **线性扫描伏安法（LSV）**（电化学稳定窗口与腐蚀电流）
-  * *（关于 EIS 阻抗谱的说明：标签页 4 与命令行工具均不执行 EIS 原始谱图的自动 Nyquist 拟合。若上传原始 EIS 文件，自动识别将给出清晰提示，建议先使用 **ZView** 或 **RelaxIS** 等专业阻抗软件完成等效电路拟合得到 `R_ct` 与 `R_s`，再在侧边栏选择 **EIS 阻抗预筛** 目标配置并于标签页 3 湿实验 BO 台账中录入或导入。）*
 * **标签页 5 — 总结报告与导出（步骤 4）：**  
   回顾完整的实验溯源记录，横向对比各测试配方的性能表现，并将结构化总结报告导出为 <strong>Word（<code>.docx</code>）</strong>、<strong>Excel（<code>.xlsx</code>）</strong>、<strong>纯文本（<code>.txt</code>）</strong> 或 **交互式 HTML** 格式，方便用于组会汇报与论文撰写。
 
-*(注：整个平台支持<strong>英语（English）</strong>、<strong>法语（Français）</strong>与<strong>简体中文</strong><strong>全量三语本地化</strong>——由 **1,263 项经过一致性校验的翻译键**驱动，全面覆盖所有 UI 标签页、交互式 Plotly 图表、BO 台账与数据表、多电解液兼容性与 Delaney ESOL 卡片、悬浮提示、`alt` 无障碍文本以及后端分析说明。)*
+*(注：整个平台支持<strong>英语（English）</strong>、<strong>法语（Français）</strong>与<strong>简体中文</strong><strong>全量三语本地化</strong>——由 **1,263 项经过一致性校验的翻译键**驱动，全面覆盖所有 UI 标签页、交互式 Plotly 图表、BO 实验记录表、多电解液兼容性与 Delaney ESOL 卡片、悬浮提示、`alt` 无障碍文本以及后端分析说明。)*
 
 ---
 
@@ -84,10 +83,10 @@ flowchart TD
 4. **经验证的电池数学算法与强化失效诊断（基于 cellpy 与 NREL 的 ampworks）：**  
    测试仪原始文件解码及微分容量/微分电压分析（**dQ/dV** 与 **dV/dQ**）均建立在成熟的开源电池分析库（**cellpy** 与美国国家可再生能源实验室 NREL 的 **ampworks**）之上。针对各类恒流循环体系，分析引擎系统性地消除了会误导贝叶斯优化的测试伪影：
    * **对称电池（`Zn||Zn`）与自适应静置剔除：** 自动识别硬枝晶短路（<strong>&lt; 5 mV</strong>）、<strong>软短路 / 电压骤降异常</strong>、<strong>电阻性部分短路</strong>以及<strong>副产物钝化极化骤升</strong>（<strong>≥ 1.0 V</strong>，可抵御单点切换尖峰、直流偏置漂移与低倍率误触发）。通过自适应开路静置检测剔除首尾静置段，使 **t = 0** 精确对齐持续通电时刻并独立统计<strong>健康有效循环寿命</strong>。
-   * **非对称电池（`Zn||Cu` / `Zn||Ti`）与全电池（`Zn||正极`）鲁棒性强化：** 防范死短路虚高 BO 评分、屏蔽末尾残缺半周、拦截库仑效率与单位异常（<strong>CE &lt; 50%</strong> 或 <strong>&gt; 105%</strong>）、检测容量骤降与 EoL-80% 失效，并确保不可行测试不会虚增优化得分。
-   * **右删失存活时长下限（`≥ 24 h`）：** 对于在失效前正常停止的健康对称电池，仅当有效循环时长达到默认 **`≥ 24 h`** 下限时才启用阻尼 Tobit-EM 自动右删失，避免将短暂的预测试记录误标为右删失样本。
+   * **非对称电池（`Zn||Cu` / `Zn||Ti`）与全电池（`Zn||正极`）鲁棒性强化：** 防范死短路虚高 BO 评分、屏蔽末尾残缺半周、拦截库仑效率与单位异常（<strong>CE &lt; 50%</strong> 或 <strong>&gt; 105%</strong>）、检测容量骤降与容量保持率跌破 80%（寿命终止）失效，并确保不可行测试不会虚增优化得分。
+   * **未失效电池的时长处理（有效循环 `≥ 24 h` 起生效）：** 对于在发生失效前正常停止测试的健康对称电池，优化器会将其视为*至少*已稳定运行了该测试时长，而不会按停机时刻判定为失效。该机制会在有效循环达到 **`≥ 24 h`** 后自动启用，以免短暂的预测试被过度高估。
 5. **经 597 项自动化测试用例严格校验：**  
-   平台中的每一项核心计算与交互流程——涵盖 RDKit/ESOL 描述符、1,263 项 EN/FR/ZH 三语一致性校验、配液稀释计算、循环失效诊断、库仑/能量效率积分及 BO 评分与删失逻辑——均已通过 **597 项 `pytest` 自动化测试**（`tests/`），并在 **Python 3.12**、**Streamlit 1.68** 与 **`google-genai` 3.12** 环境下完成验证。
+   平台中的每一项核心计算与交互流程——涵盖 RDKit/ESOL 描述符、1,263 项 EN/FR/ZH 三语一致性校验、配液稀释计算、循环失效诊断、库仑/能量效率积分及 BO 评分与未失效电池时长处理——均已通过 **597 项 `pytest` 自动化测试**（`tests/`），并在 **Python 3.12**、**Streamlit 1.68** 与 **`google-genai` 3.12** 环境下完成验证。
 
 ---
 
@@ -126,8 +125,8 @@ flowchart TD
   * **Zn||Zn 对称电池**（*最大化有效寿命 & 最小化过电位*）
   * **Zn||Cu 非对称电池**（*最大化 −log₁₀(1−CE) & 最小化成核过电位*）
   * **全电池**（*最大化容量保持率 & 最大化能量效率*）
-  * **EIS 阻抗预筛**（*最小化 log₁₀(Rct·A) & 最小化 log₁₀(Rs·A) — 使用经 ZView / RelaxIS 外部拟合后录入标签页 3 BO 台账的 `R_ct` 与 `R_s`*）
-  * **LSV 电化学窗口**（*最大化稳定窗口 ESW & 最小化 log₁₀(j_corr)*）
+  * **EIS 阻抗预筛**（*最小化 log₁₀(R<sub>ct</sub>·A) & 最小化 log₁₀(R<sub>s</sub>·A) — 使用经 ZView / RelaxIS 外部拟合后录入标签页 3 BO 工作台的 R<sub>ct</sub> 与 R<sub>s</sub> 数值*）
+  * **LSV 电化学窗口**（*最大化稳定窗口 ESW & 最小化 log₁₀(j<sub>corr</sub>)*）
 * **主动学习优化策略（Active Learning Optimization Focus）：** <em>（优化轮次 ≥ 2 时解锁）</em> 决定算法在获知第 1 轮表现最佳的样品瓶后，如何规划后续配方：
   * **最快提升（围绕最优配方外探 / Fastest Improvement）：** 沿当前表现最佳的配方方向迈出更大幅度的探索步长，快速试探更高或更低浓度能否带来进一步的性能跃升。
   * **精细调优（加密高表现区域 / Refinement）：** 在当前最优配方附近以较小的浓度步长密集采样，精准锁定最佳配比区间。
@@ -183,7 +182,7 @@ cd zinc-ion-battery-map
 ```bash
 python -m analysis.analyzer_cli --file path/to/cycler_data.mpt --technique auto
 ```
-* **支持的 `--technique` 选项：** `auto`（默认）、`galvanostatic_symmetric`、`galvanostatic_asymmetric`、`galvanostatic_full_cell`、`cv` 与 `lsv`。（命令行工具不含自动 EIS 拟合；EIS 文件会提示前往 ZView / RelaxIS 完成外部等效电路拟合。）
+* **支持的 `--technique` 选项：** `auto`（默认）、`galvanostatic_symmetric`、`galvanostatic_asymmetric`、`galvanostatic_full_cell`、`cv` 与 `lsv`。
 * **可选的失效阈值与极性参数：** `--polarization-cutoff-v`（对称电池钝化极化截止电压，单位 V，默认 `1.0`）、`--short-circuit-threshold-mv`（对称/非对称电池硬短路判定阈值，单位 mV，默认 `5.0`）以及 `--plating-polarity`（电沉积极性，可选 `-1` 或 `1`）。
 
 <a id="gemini-api-key"></a>

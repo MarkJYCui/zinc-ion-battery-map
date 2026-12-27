@@ -28,19 +28,18 @@ You do not need any programming experience to use this platform. Everything runs
   Search peer-reviewed academic papers (via Semantic Scholar & OpenAlex) or upload PDF manuscripts to automatically extract tested electrolyte additives, optimal concentrations, baseline zinc salts, and protective mechanisms. The app then screens chemically similar candidate molecules and computes their water solubility limits via RDKit so you know what can actually be dissolved in the lab.  
   > 💡 **Strongly Recommended for Step 1 — Use a Free Google Gemini API Key:** While the Tab 1 closed-loop optimization simulation (**🚀 Run Autonomous Optimization Experiment**), RDKit solubility/similarity calculations, DoE formulation planning, OT-2 pipetting schedules, and Step 3 cycler data analysis all work **100% offline**, **getting a free Google Gemini API key is strongly recommended for Step 1 Literature Search & PDF Extraction**. Rule-based offline regex heuristics are only a basic fallback and cannot reliably extract baseline electrolytes, optimal concentrations, and mechanisms from arbitrary research papers. With a free Gemini API key ([get one in under 1 minute at Google AI Studio](https://aistudio.google.com/app/apikey)), the platform batches **5 papers per API request** across **5 built-in presets + Custom Model ID** (**`gemini-3.5-flash-lite`** default, **`gemini-3.1-flash-lite`** Free-tier fallback, **`gemini-helium`**, **`gemini-4-neon`**, **`gemini-4-carbon`**, or a custom model ID) to conserve quota (see the [1-Minute Setup Guide](#gemini-api-key) below).
 * **Tab 3 — Electrolyte Formulation & Pipetting Plan (Step 2):**  
-  Choose your target zinc salt (such as **ZnSO₄**, **Zn(OTf)₂**, or **ZnCl₂**) and generate a balanced experimental grid (Design of Experiments) comparing additive concentration against salt molarity. The app automatically calculates exact stock-solution and water pipetting volumes (**µL**) for each vial, exports a ready-to-run schedule for an **Opentrons OT-2** liquid-handling robot, and provides an interactive **Wet-Lab Bayesian Optimization (BO) Studio** ledger (including direct entry/import of externally ZView/RelaxIS-fitted **EIS** `R_ct`/`R_s` parameters when using the **EIS Pre-Screening** objective profile).
+  Choose your target zinc salt (such as **ZnSO₄**, **Zn(OTf)₂**, or **ZnCl₂**) and generate a balanced experimental grid (Design of Experiments) comparing additive concentration against salt molarity. The app automatically calculates exact stock-solution and water pipetting volumes (**µL**) for each vial, exports a ready-to-run schedule for an **Opentrons OT-2** liquid-handling robot, and provides an interactive **Wet-Lab Bayesian Optimization (BO) Studio** (including direct entry/import of externally ZView/RelaxIS-fitted **EIS** R<sub>ct</sub>/R<sub>s</sub> parameters when using the **EIS Pre-Screening** objective profile).
 * **Tab 4 — Battery Cycler Data Analysis (Step 3):**  
   Upload raw data files directly from **BioLogic** (`.mpr`, `.mpt`), **Neware**, **Landt**, **Arbin**, or **Excel/CSV** across **five supported electrochemical testing techniques** (plus **`Auto-Detect`** with a built-in EIS guard):
   * Galvanostatic **Zn||Zn** symmetric cells (plating/stripping, hard/soft/partial short-circuit & passivation diagnosis)
   * Galvanostatic **Zn||Cu** or **Zn||Ti** asymmetric half-cells (Coulombic efficiency & nucleation overpotential)
-  * Galvanostatic **Zn||Cathode** full cells (capacity retention, energy efficiency & EoL/anomaly checks)
+  * Galvanostatic **Zn||Cathode** full cells (capacity retention, energy efficiency & end-of-life/anomaly checks)
   * **Cyclic Voltammetry (CV)**
   * **Linear Sweep Voltammetry (LSV)** (electrochemical stability window & corrosion current)
-  * *(Note on EIS: Automated EIS Nyquist fitting is intentionally not performed in Tab 4 or the CLI. If an uploaded file is detected as raw EIS data, `Auto-Detect` shows a clear notice directing you to fit equivalent-circuit `R_ct` and `R_s` parameters in dedicated impedance software such as **ZView** or **RelaxIS**, which can then be entered into Tab 3's **Wet-Lab BO Studio** under the **EIS Pre-Screening** objective profile.)*
 * **Tab 5 — Summary Report & Export (Step 4):**  
   Review the complete experimental audit trail, compare tested formulations side by side, and download structured summary reports in **Word (`.docx`)**, **Excel (`.xlsx`)**, **Plain Text (`.txt`)**, or **Interactive HTML** formats for group meetings and manuscript preparation.
 
-*(Note: The entire platform features **full trilingual localization** in **English**, **French (Français)**, and **Simplified Chinese (简体中文)**—backed by **1,263 parity-verified translation keys** spanning all UI tabs, interactive Plotly charts, BO ledgers and tables, multi-electrolyte compatibility and Delaney ESOL cards, tooltips, `alt` accessibility labels, and backend explanations.)*
+*(Note: The entire platform features **full trilingual localization** in **English**, **French (Français)**, and **Simplified Chinese (简体中文)**—backed by **1,263 parity-verified translation keys** spanning all UI tabs, interactive Plotly charts, BO experiment tables, multi-electrolyte compatibility and Delaney ESOL cards, tooltips, `alt` accessibility labels, and backend explanations.)*
 
 ---
 
@@ -84,10 +83,10 @@ Wet-lab researchers rightly want to know that a software tool is grounded in rea
 4. **Validated Battery Math & Hardened Failure Diagnosis (Built on cellpy & NREL's ampworks):**  
    Cycler file decoding and differential capacity analysis (**dQ/dV** and **dV/dQ**) build upon established open-source battery libraries (**cellpy** and NREL's **ampworks**). Across all galvanostatic cell types, the analyzer guards against misleading cycler artifacts that would otherwise distort Bayesian Optimization:
    * **Symmetric (`Zn||Zn`) & Adaptive Rest Trimming:** Automatically detects hard dendrite short-circuits (**< 5 mV**), **soft-short / voltage-collapse** anomalies, **resistive partial shorts**, and **byproduct passivation spikes** (**≥ 1.0 V**, robust against single-sample switching spikes, DC-offset drift, and low-rate false triggers). Adaptive open-circuit rest detection excludes leading/trailing rest from **healthy active lifespan** so **t = 0** starts when sustained current flows.
-   * **Asymmetric (`Zn||Cu` / `Zn||Ti`) & Full-Cell (`Zn||Cathode`) Hardening:** Guards against dead-short false positives, incomplete trailing half-cycles, CE/unit anomalies (**CE < 50%** or **> 105%**), sudden-death / EoL-80% failures, and unviable runs so failed cells never inflate optimization scores.
-   * **Right-Censoring Survival Floor (`≥ 24 h`):** Healthy symmetric cells stopped before failure are automatically right-censored (via damped Tobit-EM) only once active cycling meets the **`≥ 24 h`** default survival floor, preventing brief preliminary runs from being auto-censored.
+   * **Asymmetric (`Zn||Cu` / `Zn||Ti`) & Full-Cell (`Zn||Cathode`) Hardening:** Guards against dead-short false positives, incomplete trailing half-cycles, CE/unit anomalies (**CE < 50%** or **> 105%**), sudden-death failures, capacity fade below 80% retention (end of life), and unviable runs so failed cells never inflate optimization scores.
+   * **Unfailed-Cell Handling (`≥ 24 h` Minimum Active Cycling):** Healthy symmetric cells stopped before failure are treated by the optimizer as surviving *at least* that tested duration rather than failing at stop time. This is enabled automatically once active cycling reaches **`≥ 24 h`** so brief preliminary runs are not over-credited.
 5. **Verified by 597 Automated Quality Checks:**  
-   Every core calculation and UI workflow in the platform—from RDKit/ESOL descriptors, 1,263-key EN/FR/ZH i18n parity, and pipetting dilutions to cycling failure diagnosis, Coulombic/energy efficiency integration, and BO scoring/censoring—is verified by **597 passing `pytest` tests** (`tests/`), validated on **Python 3.12**, **Streamlit 1.68**, and **`google-genai` 3.12**.
+   Every core calculation and UI workflow in the platform—from RDKit/ESOL descriptors, 1,263-key EN/FR/ZH i18n parity, and pipetting dilutions to cycling failure diagnosis, Coulombic/energy efficiency integration, and BO scoring/unfailed-cell handling—is verified by **597 passing `pytest` tests** (`tests/`), validated on **Python 3.12**, **Streamlit 1.68**, and **`google-genai` 3.12**.
 
 ---
 
@@ -126,8 +125,8 @@ In battery research, an additive is often discovered in a standard electrolyte (
   * **Zn||Zn Symmetric** *(Max Active Lifespan & Min Overpotential)*
   * **Zn||Cu Asymmetric** *(Max −log₁₀(1−CE) & Min Nucleation η)*
   * **Full Cell** *(Max Capacity Retention & Max Energy Efficiency)*
-  * **EIS Pre-Screening** *(Min log₁₀(Rct·A) & Min log₁₀(Rs·A) — using externally ZView/RelaxIS-fitted `R_ct` and `R_s` entered in Tab 3 BO Studio)*
-  * **LSV Stability** *(Max ESW & Min log₁₀(j_corr))*
+  * **EIS Pre-Screening** *(Min log₁₀(R<sub>ct</sub>·A) & Min log₁₀(R<sub>s</sub>·A) — using externally ZView/RelaxIS-fitted R<sub>ct</sub> and R<sub>s</sub> entered in Tab 3 BO Studio)*
+  * **LSV Stability** *(Max ESW & Min log₁₀(j<sub>corr</sub>))*
 * **Active Learning Optimization Focus:** *(Unlocked when Optimization Rounds ≥ 2)* Controls how the algorithm chooses follow-up recipes after seeing which Round 1 vial performed best:
   * **Fastest Improvement (Near Top Performer):** Takes bolder steps outward in the direction of the winning recipe to quickly see if higher or lower concentrations unlock even bigger gains.
   * **Refinement (Fill High-Performing Region):** Zooms in tightly around the current best recipe with small concentration steps to fine-tune the exact sweet spot.
@@ -183,7 +182,7 @@ You can also analyze raw cycler files directly from the terminal (producing stru
 ```bash
 python -m analysis.analyzer_cli --file path/to/cycler_data.mpt --technique auto
 ```
-* **Supported `--technique` values:** `auto` (default), `galvanostatic_symmetric`, `galvanostatic_asymmetric`, `galvanostatic_full_cell`, `cv`, and `lsv`. *(Automated EIS fitting is not included in the CLI; EIS exports are flagged for external fitting in ZView/RelaxIS.)*
+* **Supported `--technique` values:** `auto` (default), `galvanostatic_symmetric`, `galvanostatic_asymmetric`, `galvanostatic_full_cell`, `cv`, and `lsv`.
 * **Optional failure-diagnosis & polarity overrides:** `--polarization-cutoff-v` (symmetric passivation cutoff in V, default `1.0`), `--short-circuit-threshold-mv` (hard short-circuit threshold in mV for symmetric/asymmetric cells, default `5.0`), and `--plating-polarity` (`-1` or `1`).
 
 <a id="gemini-api-key"></a>
